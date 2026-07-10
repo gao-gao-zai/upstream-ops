@@ -177,6 +177,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
 		return err
 	}
+	keyCounts, keyCountsErr := listAPIKeyGroupCounts(ctx, conn, resolved, session)
 
 	now := time.Now()
 	existing, err := s.rates.ListByChannel(c.ID)
@@ -224,6 +225,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		_ = s.rates.AppendChange(&storage.RateChangeLog{
 			ChannelID:          c.ID,
 			ModelName:          r.ModelName,
+			InitialRatio:       prev.InitialRatio,
 			OldRatio:           &oldRatio,
 			NewRatio:           r.Ratio,
 			OldCompletionRatio: &oldComp,
@@ -255,6 +257,11 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 			ChangedAt: now,
 		})
 	}
+	if keyCountsErr != nil {
+		s.log.Debug("rate key presence sync skipped", "channel", c.Name, "err", keyCountsErr)
+	} else if err := s.rates.ReplaceKeyCounts(c.ID, keyCounts); err != nil {
+		s.log.Warn("rate key presence update failed", "channel", c.Name, "err", err)
+	}
 	// 一次扫描的所有变化打包推送：去抖策略（合并 / 涨跌幅过滤）由 Dispatcher.Policy 决定。
 	if len(changes) > 0 {
 		_ = s.dispatcher.DispatchRateBatch(ctx, c, changes)
@@ -271,6 +278,33 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	progress.OK(ctx, progress.StageRates, fmt.Sprintf("拉到 %d 个分组", len(results)),
 		map[string]any{"count": len(results)})
 	return nil
+}
+
+func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *connector.Channel, session *connector.AuthSession) (map[string]int, error) {
+	const pageSize = 100
+	counts := make(map[string]int)
+	for page := 1; page <= 1000; page++ {
+		result, err := conn.ListAPIKeys(ctx, ch, session, connector.APIKeyQuery{
+			Page:     page,
+			PageSize: pageSize,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range result.Items {
+			group := strings.TrimSpace(key.GroupName)
+			if group == "" {
+				group = strings.TrimSpace(key.Group)
+			}
+			if group != "" {
+				counts[group]++
+			}
+		}
+		if page >= result.Pages || len(result.Items) == 0 {
+			return counts, nil
+		}
+	}
+	return nil, fmt.Errorf("api key pagination exceeded limit")
 }
 
 func (s *Service) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.Channel) error {

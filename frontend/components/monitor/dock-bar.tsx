@@ -5,6 +5,7 @@ import { useLocation, useNavigate } from "react-router-dom"
 import {
   Bell,
   LayoutDashboard,
+  Network,
   Plus,
   Settings,
   ShieldCheck,
@@ -158,6 +159,12 @@ export function DockBar() {
       label: "添加渠道",
       onAction: openAdd,
       gradient: "from-emerald-400 via-emerald-500 to-teal-600",
+    },
+    {
+      icon: Network,
+      label: "下游 NewAPI",
+      path: "/downstream",
+      gradient: "from-cyan-400 via-cyan-500 to-blue-600",
     },
     {
       icon: ShieldCheck,

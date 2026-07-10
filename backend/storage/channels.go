@@ -26,6 +26,7 @@ func (r *Channels) Delete(id uint) error {
 		for _, model := range []any{
 			&RateSnapshot{},
 			&RateChangeLog{},
+			&DownstreamChannelBinding{},
 			&BalanceSnapshot{},
 			&CostSnapshot{},
 			&MonitorLog{},

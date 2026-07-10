@@ -51,13 +51,13 @@ import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
-import { useChannels, useChannelsPage, useChannelRates } from "@/lib/queries"
+import { useChannels, useChannelsPage, useChannelRates, useRateGroups } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, decimal, formatRatio, money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { syncAllChannelsStream, syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
-import type { Channel, ChannelRedeemResult, RateSnapshot } from "@/lib/api-types"
+import type { Channel, ChannelRedeemResult, RateScope, RateSnapshot } from "@/lib/api-types"
 import { ChannelFormDialog } from "@/components/monitor/channel-form-dialog"
 import { ChannelRedeemDialog } from "@/components/monitor/channel-redeem-dialog"
 import { ChannelRechargeDialog } from "@/components/monitor/channel-recharge-dialog"
@@ -65,6 +65,7 @@ import { ChannelAPIKeysDialog } from "@/components/monitor/channel-api-keys-dial
 import {
   ChannelSubscriptionUsageMetricTiles,
 } from "@/components/monitor/channel-subscription-usage-dialog"
+import { RateScopeControl } from "@/components/monitor/rate-view-controls"
 
 type Status = "healthy" | "low" | "failed" | "idle"
 type ChannelPageSize = 9 | 18 | 36 | 72 | 81 | "all"
@@ -218,88 +219,53 @@ function InlineRates({ channelID }: { channelID: number }) {
   )
 }
 
-interface ChannelGroupRow {
-  key: string
-  channel: Channel
-  rate: RateSnapshot
-}
-
 function ChannelGroupsDialog({
   open,
   onOpenChange,
-  channels,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  channels: Channel[]
 }) {
   const [query, setQuery] = useState("")
   const [sortMode, setSortMode] = useState<GroupSortMode>("channel-asc")
-  const [rows, setRows] = useState<ChannelGroupRow[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [scope, setScope] = useState<RateScope>(() => {
+    if (typeof window === "undefined") return "all"
+    const saved = window.localStorage.getItem("rate-groups.scope")
+    return saved === "with_key" || saved === "bound" ? saved : "all"
+  })
+  const result = useRateGroups(scope)
+  const rows = result.data ?? []
 
   useEffect(() => {
-    if (!open) return
-    let cancelled = false
-    setLoading(true)
-    setError(null)
-
-    Promise.all(
-      channels.map(async (channel) => {
-        const rates = await apiFetch<RateSnapshot[]>(`/channels/${channel.id}/rates`)
-        return { channel, rates }
-      }),
-    )
-      .then((result) => {
-        if (cancelled) return
-        setRows(
-          result.flatMap(({ channel, rates }) =>
-            rates.map((rate) => ({
-              key: `${channel.id}-${rate.id}`,
-              channel,
-              rate,
-            })),
-          ),
-        )
-      })
-      .catch((e: Error) => {
-        if (!cancelled) setError(e.message || "加载分组失败")
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [open, channels])
+    window.localStorage.setItem("rate-groups.scope", scope)
+  }, [scope])
 
   const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase()
     return rows
-      .filter(({ channel, rate }) => {
+      .filter((rate) => {
         if (!q) return true
         return [
-          channel.name,
-          channelTypeLabel(channel.type),
+          rate.upstream_name,
+          channelTypeLabel(rate.upstream_type),
           rate.model_name,
           rate.description ?? "",
           formatRatio(rate.ratio),
+          ...rate.bindings.flatMap((binding) => [binding.downstream_channel_name, ...binding.groups]),
         ].some((value) => value.toLowerCase().includes(q))
       })
       .sort((a, b) => {
         if (sortMode === "ratio-asc" || sortMode === "ratio-desc") {
-          const diff = a.rate.ratio - b.rate.ratio
+          const diff = a.ratio - b.ratio
           return sortMode === "ratio-asc" ? diff : -diff
         }
-        const diff = a.channel.name.localeCompare(b.channel.name, "zh-CN")
-          || a.rate.model_name.localeCompare(b.rate.model_name, "zh-CN")
+        const diff = a.upstream_name.localeCompare(b.upstream_name, "zh-CN")
+          || a.model_name.localeCompare(b.model_name, "zh-CN")
         return sortMode === "channel-asc" ? diff : -diff
       })
   }, [query, rows, sortMode])
 
-  const channelCount = new Set(rows.map((row) => row.channel.id)).size
+  const channelCount = new Set(rows.map((row) => row.channel_id)).size
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -307,7 +273,7 @@ function ChannelGroupsDialog({
         <DialogHeader>
           <DialogTitle className="text-base font-medium">{"分组"}</DialogTitle>
           <DialogDescription className="text-xs">
-            {loading ? "正在加载全部渠道分组" : `${rows.length} 个分组 · ${channelCount} 个渠道`}
+            {result.loading ? "正在加载渠道分组" : `${rows.length} 个分组 · ${channelCount} 个渠道`}
           </DialogDescription>
         </DialogHeader>
 
@@ -335,6 +301,8 @@ function ChannelGroupsDialog({
           </Select>
         </div>
 
+        <RateScopeControl value={scope} onValueChange={setScope} />
+
         <ScrollArea className="h-[60vh] rounded-md border">
           <Table className="text-xs">
             <TableHeader>
@@ -342,43 +310,44 @@ function ChannelGroupsDialog({
                 <TableHead className="h-9 font-medium text-muted-foreground">{"渠道"}</TableHead>
                 <TableHead className="h-9 font-medium text-muted-foreground">{"类型"}</TableHead>
                 <TableHead className="h-9 font-medium text-muted-foreground">{"分组"}</TableHead>
+                <TableHead className="h-9 font-medium text-muted-foreground">{"下游渠道"}</TableHead>
                 <TableHead className="h-9 text-right font-medium text-muted-foreground">{"倍率"}</TableHead>
                 <TableHead className="h-9 text-right font-medium text-muted-foreground">{"更新"}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {loading ? (
+              {result.loading ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="h-24 text-center text-xs text-muted-foreground">
+                  <TableCell colSpan={6} className="h-24 text-center text-xs text-muted-foreground">
                     {"加载中…"}
                   </TableCell>
                 </TableRow>
-              ) : error ? (
+              ) : result.error ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="h-24 text-center text-xs text-danger">
-                    {error}
+                  <TableCell colSpan={6} className="h-24 text-center text-xs text-danger">
+                    {result.error}
                   </TableCell>
                 </TableRow>
               ) : filteredRows.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5} className="h-24 text-center text-xs text-muted-foreground">
+                  <TableCell colSpan={6} className="h-24 text-center text-xs text-muted-foreground">
                     {rows.length === 0 ? "暂无分组数据" : "没有匹配的分组"}
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredRows.map(({ key, channel, rate }) => (
-                  <TableRow key={key}>
-                    <TableCell>{channel.name}</TableCell>
+                filteredRows.map((rate) => (
+                  <TableRow key={`${rate.channel_id}-${rate.id}`}>
+                    <TableCell>{rate.upstream_name}</TableCell>
                     <TableCell>
                       <span
                         className={cn(
                           "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-normal ring-1 ring-inset",
-                          channel.type === "newapi"
+                          rate.upstream_type === "newapi"
                             ? "bg-brand/10 text-brand ring-brand/20"
                             : "bg-sky-500/10 text-sky-700 ring-sky-500/25 dark:text-sky-300",
                         )}
                       >
-                        {channelTypeLabel(channel.type)}
+                        {channelTypeLabel(rate.upstream_type)}
                       </span>
                     </TableCell>
                     <TableCell className="min-w-60 whitespace-normal">
@@ -388,6 +357,20 @@ function ChannelGroupsDialog({
                           {rate.description}
                         </div>
                       ) : null}
+                    </TableCell>
+                    <TableCell className="max-w-56 whitespace-normal">
+                      {rate.bindings.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {rate.bindings.map((binding) => (
+                            <span
+                              key={binding.downstream_channel_id}
+                              className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"
+                            >
+                              {binding.downstream_channel_name}
+                            </span>
+                          ))}
+                        </div>
+                      ) : <span className="text-muted-foreground">—</span>}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">
                       <span className={cn("rounded px-1.5 py-0.5 ring-1 ring-inset", ratioTone(rate.ratio))}>
@@ -1146,7 +1129,6 @@ export function ChannelCards() {
       <ChannelGroupsDialog
         open={groupsOpen}
         onOpenChange={setGroupsOpen}
-        channels={channels ?? []}
       />
 
       <ChannelRedeemDialog

@@ -17,6 +17,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/logger"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/notify"
@@ -93,6 +94,7 @@ func main() {
 	}
 
 	channels := storage.NewChannels(db)
+	downstreams := storage.NewDownstreams(db)
 	authSessions := storage.NewAuthSessions(db)
 	captchas := storage.NewCaptchas(db)
 	notifies := storage.NewNotifications(db)
@@ -101,6 +103,7 @@ func main() {
 	monLogs := storage.NewMonitorLogs(db)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
+	downstreamSvc := downstream.NewService(downstreams, cipher)
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	dispatcher := notify.NewDispatcher(notifies, cipher, log, notify.Policy{
@@ -170,6 +173,7 @@ func main() {
 		Rates:         rates,
 		MonLogs:       monLogs,
 		ChannelSvc:    channelSvc,
+		DownstreamSvc: downstreamSvc,
 		Monitor:       monitorSvc,
 		Dispatcher:    dispatcher,
 		Log:           log,

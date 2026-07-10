@@ -118,12 +118,14 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := dropDeletedAtColumns(db); err != nil {
 		return err
 	}
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&Channel{},
 		&AuthSession{},
 		&CaptchaConfig{},
 		&RateSnapshot{},
 		&RateChangeLog{},
+		&Downstream{},
+		&DownstreamChannelBinding{},
 		&UpstreamAnnouncement{},
 		&BalanceSnapshot{},
 		&CostSnapshot{},
@@ -131,7 +133,70 @@ func AutoMigrate(db *gorm.DB) error {
 		&NotificationLog{},
 		&NotificationCooldown{},
 		&MonitorLog{},
-	)
+	); err != nil {
+		return err
+	}
+	return backfillInitialRatios(db)
+}
+
+func backfillInitialRatios(db *gorm.DB) error {
+	var snapshots []RateSnapshot
+	if err := db.Where("initial_ratio IS NULL").Find(&snapshots).Error; err != nil {
+		return err
+	}
+	for _, snapshot := range snapshots {
+		initial := snapshot.Ratio
+		var first RateChangeLog
+		err := db.Where("channel_id = ? AND model_name = ?", snapshot.ChannelID, snapshot.ModelName).
+			Order("changed_at ASC, id ASC").First(&first).Error
+		if err == nil && first.OldRatio != nil {
+			initial = *first.OldRatio
+		} else if err != nil && err != gorm.ErrRecordNotFound {
+			return err
+		}
+		if err := db.Model(&RateSnapshot{}).Where("id = ?", snapshot.ID).
+			Update("initial_ratio", initial).Error; err != nil {
+			return err
+		}
+	}
+	type groupKey struct {
+		ChannelID uint
+		Name      string
+	}
+	var missingLogs int64
+	if err := db.Model(&RateChangeLog{}).Where("initial_ratio IS NULL").Count(&missingLogs).Error; err != nil {
+		return err
+	}
+	if missingLogs == 0 {
+		return nil
+	}
+	var logs []RateChangeLog
+	if err := db.Order("channel_id ASC, model_name ASC, changed_at ASC, id ASC").Find(&logs).Error; err != nil {
+		return err
+	}
+	initials := make(map[groupKey]float64)
+	for _, log := range logs {
+		key := groupKey{ChannelID: log.ChannelID, Name: log.ModelName}
+		if _, ok := initials[key]; ok {
+			continue
+		}
+		switch {
+		case log.InitialRatio != nil:
+			initials[key] = *log.InitialRatio
+		case log.OldRatio != nil:
+			initials[key] = *log.OldRatio
+		default:
+			initials[key] = log.NewRatio
+		}
+	}
+	for key, initial := range initials {
+		if err := db.Model(&RateChangeLog{}).
+			Where("channel_id = ? AND model_name = ? AND initial_ratio IS NULL", key.ChannelID, key.Name).
+			Update("initial_ratio", initial).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func dropDeletedAtColumns(db *gorm.DB) error {

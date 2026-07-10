@@ -99,9 +99,25 @@ export interface RateSnapshot {
   model_name: string
   description?: string
   ratio: number
+  initial_ratio?: number | null
   completion_ratio: number
+  key_count: number
   first_seen_at: string
   last_seen_at: string
+}
+
+export type RateScope = "all" | "with_key" | "bound"
+
+export interface DownstreamBindingRef {
+  downstream_channel_id: number
+  downstream_channel_name: string
+  groups: string[]
+}
+
+export interface RateGroupView extends RateSnapshot {
+  upstream_name: string
+  upstream_type: string
+  bindings: DownstreamBindingRef[]
 }
 
 export interface RateChangeLog {
@@ -113,6 +129,12 @@ export interface RateChangeLog {
   old_completion_ratio?: number | null
   new_completion_ratio?: number
   changed_at: string
+  initial_ratio?: number | null
+  current_ratio?: number | null
+  key_count: number
+  upstream_name: string
+  upstream_type: string
+  bindings: DownstreamBindingRef[]
 }
 
 export interface RateChangeLogPage {
@@ -303,6 +325,27 @@ export interface AppVersion {
   repo_url?: string
   release_url?: string
   update_error?: string
+}
+
+export interface Downstream {
+  id: number
+  name: string
+  type: "newapi"
+  site_url: string
+  user_id: string
+  enabled: boolean
+  has_access_token: boolean
+  remote_version?: string
+  remote_role?: number
+  last_test_at?: string | null
+  last_error?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface DownstreamProbeResult {
+  version?: string
+  role?: number
 }
 
 export interface ApplyConfigResult {

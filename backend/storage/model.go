@@ -115,12 +115,14 @@ func (CaptchaConfig) TableName() string { return "captcha_configs" }
 // RateSnapshot 渠道当前观察到的模型 / 分组倍率快照。upsert per (channel_id, model_name)。
 // 实际的"变化历史"在 RateChangeLog；此表只保存当前状态。
 type RateSnapshot struct {
-	ID              uint    `gorm:"primaryKey" json:"id"`
-	ChannelID       uint    `gorm:"not null;uniqueIndex:idx_rate_chan_model" json:"channel_id"`
-	ModelName       string  `gorm:"size:256;not null;uniqueIndex:idx_rate_chan_model" json:"model_name"`
-	Description     string  `gorm:"size:512" json:"description,omitempty"`
-	Ratio           float64 `gorm:"not null" json:"ratio"`
-	CompletionRatio float64 `json:"completion_ratio"`
+	ID              uint     `gorm:"primaryKey" json:"id"`
+	ChannelID       uint     `gorm:"not null;uniqueIndex:idx_rate_chan_model" json:"channel_id"`
+	ModelName       string   `gorm:"size:256;not null;uniqueIndex:idx_rate_chan_model" json:"model_name"`
+	Description     string   `gorm:"size:512" json:"description,omitempty"`
+	Ratio           float64  `gorm:"not null" json:"ratio"`
+	InitialRatio    *float64 `json:"initial_ratio,omitempty"`
+	CompletionRatio float64  `json:"completion_ratio"`
+	KeyCount        int      `gorm:"not null;default:0" json:"key_count"`
 
 	FirstSeenAt time.Time `json:"first_seen_at"`
 	LastSeenAt  time.Time `json:"last_seen_at"`
@@ -133,6 +135,7 @@ type RateChangeLog struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
 	ChannelID          uint      `gorm:"not null;index" json:"channel_id"`
 	ModelName          string    `gorm:"size:256;not null;index" json:"model_name"`
+	InitialRatio       *float64  `json:"-"`
 	OldRatio           *float64  `json:"old_ratio,omitempty"`
 	NewRatio           float64   `gorm:"not null" json:"new_ratio"`
 	OldCompletionRatio *float64  `json:"old_completion_ratio,omitempty"`
@@ -141,6 +144,46 @@ type RateChangeLog struct {
 }
 
 func (RateChangeLog) TableName() string { return "rate_change_logs" }
+
+// DownstreamChannelBinding records the current relationship between an
+// upstream rate group and a channel in the configured downstream NewAPI.
+type DownstreamChannelBinding struct {
+	ID                    uint   `gorm:"primaryKey" json:"id"`
+	DownstreamID          uint   `gorm:"not null;default:1;index;uniqueIndex:idx_downstream_binding" json:"downstream_id"`
+	ChannelID             uint   `gorm:"not null;index;uniqueIndex:idx_downstream_binding" json:"channel_id"`
+	GroupName             string `gorm:"size:256;not null;index;uniqueIndex:idx_downstream_binding" json:"group_name"`
+	DownstreamChannelID   int64  `gorm:"not null;uniqueIndex:idx_downstream_binding" json:"downstream_channel_id"`
+	DownstreamChannelName string `gorm:"size:256;not null" json:"downstream_channel_name"`
+	DownstreamGroups      string `gorm:"type:text" json:"-"`
+	Active                bool   `gorm:"not null;default:true;index" json:"active"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (DownstreamChannelBinding) TableName() string { return "downstream_channel_bindings" }
+
+// Downstream is the singleton NewAPI instance managed by this installation.
+// AccessTokenCipher stores the NewAPI system access token encrypted at rest.
+type Downstream struct {
+	ID                uint   `gorm:"primaryKey" json:"id"`
+	Name              string `gorm:"size:128;not null" json:"name"`
+	Type              string `gorm:"size:32;not null;default:'newapi'" json:"type"`
+	SiteURL           string `gorm:"size:512;not null" json:"site_url"`
+	UserID            string `gorm:"size:64;not null" json:"user_id"`
+	AccessTokenCipher string `gorm:"type:text;not null" json:"-"`
+	Enabled           bool   `gorm:"not null" json:"enabled"`
+
+	RemoteVersion string     `gorm:"size:64" json:"remote_version,omitempty"`
+	RemoteRole    int        `json:"remote_role,omitempty"`
+	LastTestAt    *time.Time `json:"last_test_at,omitempty"`
+	LastError     string     `gorm:"type:text" json:"last_error,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (Downstream) TableName() string { return "downstreams" }
 
 // UpstreamAnnouncement 保存从上游渠道同步到的公告。
 type UpstreamAnnouncement struct {

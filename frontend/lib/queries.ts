@@ -11,11 +11,14 @@ import type {
   ChannelPage,
   CostTrendPoint,
   DashboardSummary,
+  Downstream,
   NotificationChannel,
   NotificationLog,
   NotificationLogPage,
   RateChangeLog,
   RateChangeLogPage,
+  RateGroupView,
+  RateScope,
   RateSnapshot,
   SystemConfigResponse,
   UpstreamAnnouncementPage,
@@ -139,6 +142,10 @@ export function useAppVersion() {
   return useApi<AppVersion>("/version", false)
 }
 
+export function useDownstream() {
+  return useApi<Downstream | null>("/downstream")
+}
+
 export function useBalanceTrend(days = 7) {
   return useApi<BalanceTrendPoint[]>(`/dashboard/balance-trend?days=${days}`)
 }
@@ -205,11 +212,16 @@ export function useMultiChannelRates(channelIDs: number[]) {
   return { data, loading, refetch: () => setBump((b) => b + 1) }
 }
 
-export function useRateChanges(page = 1, pageSize = 20, channelID?: number) {
+export function useRateGroups(scope: RateScope = "all") {
+  return useApi<RateGroupView[]>(`/rate-groups?scope=${scope}`)
+}
+
+export function useRateChanges(page = 1, pageSize = 20, channelID?: number, scope: RateScope = "all") {
   const q = new URLSearchParams()
   q.set("page", String(page))
   q.set("page_size", String(pageSize))
   if (channelID != null) q.set("channel_id", String(channelID))
+  q.set("scope", scope)
   return useApi<RateChangeLogPage>(`/rate-changes?${q.toString()}`)
 }
 

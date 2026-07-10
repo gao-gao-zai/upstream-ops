@@ -4,11 +4,30 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
 
 func registerRates(g *gin.RouterGroup, d *Deps) {
+	g.GET("/rate-groups", func(c *gin.Context) {
+		scope, err := storage.ParseRateScope(c.Query("scope"))
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		list, err := d.Rates.ListRateGroups(scope)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": list})
+	})
 	g.GET("/rate-changes", func(c *gin.Context) {
+		scope, err := storage.ParseRateScope(c.Query("scope"))
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
 		var channelID uint
 		if s := c.Query("channel_id"); s != "" {
 			id, err := strconv.ParseUint(s, 10, 64)
@@ -23,7 +42,7 @@ func registerRates(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, total, err := d.Rates.ListChangesPage(channelID, page, pageSize)
+		list, total, err := d.Rates.ListChangeViewsPage(channelID, scope, page, pageSize)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return

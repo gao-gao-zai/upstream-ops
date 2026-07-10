@@ -745,6 +745,7 @@ func TestDeleteChannelCleansScopedState(t *testing.T) {
 		{"auth_sessions", &AuthSession{}},
 		{"rate_snapshots", &RateSnapshot{}},
 		{"rate_change_logs", &RateChangeLog{}},
+		{"downstream_channel_bindings", &DownstreamChannelBinding{}},
 		{"balance_snapshots", &BalanceSnapshot{}},
 		{"cost_snapshots", &CostSnapshot{}},
 		{"monitor_logs", &MonitorLog{}},

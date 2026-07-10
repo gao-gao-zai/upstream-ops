@@ -105,6 +105,8 @@ func TestRefreshRatesSyncAnnouncementsAndNotify(t *testing.T) {
 			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":1000000,"used_quota":500000}}`))
 		case "/api/user/self/groups":
 			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"default":{"ratio":1,"desc":"default"}}}`))
+		case "/api/token/":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"items":[{"id":1,"name":"key","status":1,"group":"default"}],"total":1,"page":1,"page_size":100,"pages":1}}`))
 		case "/api/notice":
 			_, _ = w.Write([]byte(`{"success":true,"message":"","data":""}`))
 		default:
@@ -152,6 +154,10 @@ func TestRefreshRatesSyncAnnouncementsAndNotify(t *testing.T) {
 	}
 	if len(logs) != 1 || logs[0].Event != storage.EventAnnouncement || !logs[0].Success {
 		t.Fatalf("logs = %#v", logs)
+	}
+	snapshots, err := rates.ListByChannel(ch.ID)
+	if err != nil || len(snapshots) != 1 || snapshots[0].KeyCount != 1 {
+		t.Fatalf("rate key count snapshots=%#v err=%v", snapshots, err)
 	}
 }
 

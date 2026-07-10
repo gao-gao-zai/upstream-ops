@@ -505,6 +505,87 @@ func TestRateChangesPageFiltersChannel(t *testing.T) {
 	}
 }
 
+func TestRateViewsFilterByKeyAndBinding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	rates := storage.NewRates(db)
+	if err := channels.Create(&storage.Channel{
+		Name: "upstream-a", Type: storage.ChannelTypeNewAPI, SiteURL: "https://a.example.com",
+		Username: "u", PasswordCipher: "x", MonitorEnabled: true,
+	}); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	now := time.Now()
+	initialA, initialB := 0.8, 1.0
+	if _, err := rates.Upsert(&storage.RateSnapshot{
+		ChannelID: 1, ModelName: "keyed", Ratio: 1.2, InitialRatio: &initialA, KeyCount: 2, LastSeenAt: now,
+	}); err != nil {
+		t.Fatalf("upsert keyed: %v", err)
+	}
+	if _, err := rates.Upsert(&storage.RateSnapshot{
+		ChannelID: 1, ModelName: "bound", Ratio: 0.9, InitialRatio: &initialB, LastSeenAt: now,
+	}); err != nil {
+		t.Fatalf("upsert bound: %v", err)
+	}
+	if err := db.Create(&storage.DownstreamChannelBinding{
+		DownstreamID: 1, ChannelID: 1, GroupName: "bound", DownstreamChannelID: 18,
+		DownstreamChannelName: "downstream-bound", DownstreamGroups: `["vip","svip"]`, Active: true,
+	}).Error; err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+	for _, change := range []storage.RateChangeLog{
+		{ChannelID: 1, ModelName: "keyed", OldRatio: &initialA, NewRatio: 1.2, ChangedAt: now},
+		{ChannelID: 1, ModelName: "bound", OldRatio: &initialB, NewRatio: 0.9, ChangedAt: now.Add(time.Minute)},
+	} {
+		if err := rates.AppendChange(&change); err != nil {
+			t.Fatalf("append change: %v", err)
+		}
+	}
+
+	r := gin.New()
+	api := r.Group("/api")
+	registerRates(api, &Deps{Rates: rates})
+
+	for scope, wantGroup := range map[string]string{"with_key": "keyed", "bound": "bound"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/rate-changes?page=1&page_size=10&scope="+scope, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("scope %s status = %d, body = %s", scope, rec.Code, rec.Body.String())
+		}
+		var response struct {
+			Data struct {
+				Items []storage.RateChangeView `json:"items"`
+				Total int64                    `json:"total"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("scope %s decode: %v", scope, err)
+		}
+		if response.Data.Total != 1 || len(response.Data.Items) != 1 || response.Data.Items[0].ModelName != wantGroup {
+			t.Fatalf("scope %s response = %#v", scope, response.Data)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/rate-groups?scope=bound", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	var groupsResponse struct {
+		Data []storage.RateGroupView `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &groupsResponse); err != nil {
+		t.Fatalf("decode groups: %v", err)
+	}
+	if len(groupsResponse.Data) != 1 || len(groupsResponse.Data[0].Bindings) != 1 {
+		t.Fatalf("groups response = %#v", groupsResponse.Data)
+	}
+	got := groupsResponse.Data[0].Bindings[0]
+	if got.ChannelName != "downstream-bound" || len(got.Groups) != 2 || got.Groups[0] != "vip" {
+		t.Fatalf("binding = %#v", got)
+	}
+}
+
 func TestDashboardCostTrend(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

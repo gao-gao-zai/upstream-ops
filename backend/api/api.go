@@ -13,6 +13,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -46,6 +47,13 @@ type channelService interface {
 	RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error)
 }
 
+type downstreamService interface {
+	Get() (*storage.Downstream, error)
+	Save(in downstream.SaveInput) (*storage.Downstream, error)
+	Delete() error
+	Test(ctx context.Context) (*downstream.ProbeResult, error)
+}
+
 // Deps 把所有 handler 需要的依赖打包传入。
 type Deps struct {
 	DB            *gorm.DB
@@ -59,6 +67,7 @@ type Deps struct {
 	Rates         *storage.Rates
 	MonLogs       *storage.MonitorLogs
 	ChannelSvc    channelService
+	DownstreamSvc downstreamService
 	Monitor       monitorService
 	Dispatcher    *notify.Dispatcher
 	Log           *slog.Logger
@@ -90,6 +99,7 @@ func Register(r *gin.Engine, d *Deps) {
 		registerVersion(api, d)
 		registerAuth(api, d)
 		registerChannels(api, d)
+		registerDownstream(api, d)
 		registerCaptchas(api, d)
 		registerNotifications(api, d)
 		registerAnnouncements(api, d)
