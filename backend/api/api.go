@@ -52,6 +52,7 @@ type downstreamService interface {
 	Save(in downstream.SaveInput) (*storage.Downstream, error)
 	Delete() error
 	Test(ctx context.Context) (*downstream.ProbeResult, error)
+	Summary(ctx context.Context, days int) (*downstream.Summary, error)
 }
 
 // Deps 把所有 handler 需要的依赖打包传入。

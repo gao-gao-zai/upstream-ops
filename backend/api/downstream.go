@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -61,6 +62,23 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 	})
 	g.POST("/downstream/test", func(c *gin.Context) {
 		result, err := d.DownstreamSvc.Test(c.Request.Context())
+		if err != nil {
+			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	g.GET("/downstream/summary", func(c *gin.Context) {
+		days, err := strconv.Atoi(c.DefaultQuery("days", "1"))
+		if err != nil || days < 1 || days > 365 {
+			fail(c, http.StatusBadRequest, errors.New("days 必须是 1 到 365 之间的整数"))
+			return
+		}
+		result, err := d.DownstreamSvc.Summary(c.Request.Context(), days)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, errors.New("尚未配置下游实例"))
+			return
+		}
 		if err != nil {
 			fail(c, http.StatusBadGateway, err)
 			return

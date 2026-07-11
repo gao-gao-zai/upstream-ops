@@ -348,6 +348,20 @@ export interface DownstreamProbeResult {
   role?: number
 }
 
+export interface DownstreamSummary {
+  user_count: number
+  active_user_count: number
+  total_balance: number
+  total_consumed: number
+  period_consumed: number
+  channel_count: number
+  enabled_channel_count: number
+  period_days: number
+  period_start: string
+  period_end: string
+  refreshed_at: string
+}
+
 export interface ApplyConfigResult {
   applied_sections: string[]
   message: string

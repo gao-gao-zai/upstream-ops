@@ -1,18 +1,29 @@
 "use client"
 
-import { CheckCircle2, CircleOff, Network, Settings2, XCircle } from "lucide-react"
+import { useState } from "react"
+import { CheckCircle2, CircleOff, Network, Settings2, Users, WalletCards, XCircle } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { useDownstream } from "@/lib/queries"
-import { relativeTime } from "@/lib/format"
+import { useDownstream, useDownstreamSummary } from "@/lib/queries"
+import { money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
+
+const periods = [
+  { days: 1, label: "今日", metric: "今日消费" },
+  { days: 7, label: "7 天", metric: "近 7 天消费" },
+  { days: 30, label: "30 天", metric: "近 30 天消费" },
+]
 
 export function DownstreamStatus() {
   const navigate = useNavigate()
+  const [days, setDays] = useState(1)
   const downstream = useDownstream()
   const item = downstream.data
+  const summary = useDownstreamSummary(Boolean(item?.enabled), days)
+  const period = periods.find((candidate) => candidate.days === days) ?? periods[0]
+  const stats = summary.data
 
   const status = !item
     ? { label: "未配置", icon: CircleOff, cls: "text-muted-foreground bg-muted/50" }
@@ -25,30 +36,123 @@ export function DownstreamStatus() {
           : { label: "待测试", icon: Network, cls: "text-warning bg-warning/10" }
 
   return (
-    <Card className="flex min-h-16 flex-col gap-3 border border-border px-4 py-3 shadow-none sm:flex-row sm:items-center sm:justify-between">
-      <div className="flex min-w-0 items-center gap-3">
-        <div className={cn("flex size-9 shrink-0 items-center justify-center rounded-md", status.cls)}>
-          <status.icon className="size-4" />
-        </div>
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="text-sm font-semibold text-foreground">{item?.name || "下游 NewAPI"}</p>
-            <Badge variant="outline" className={cn("h-5 px-1.5 text-[10px]", status.cls)}>{status.label}</Badge>
+    <Card className="gap-0 overflow-hidden border border-border py-0 shadow-none">
+      <div className="flex min-h-16 flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className={cn("flex size-9 shrink-0 items-center justify-center rounded-md", status.cls)}>
+            <status.icon className="size-4" />
           </div>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground">
-            {downstream.loading
-              ? "正在读取下游状态"
-              : item
-                ? `${item.site_url}${item.remote_version ? ` · ${item.remote_version}` : ""}${item.last_test_at ? ` · ${relativeTime(item.last_test_at)}测试` : ""}`
-                : "尚未添加下游实例"}
-          </p>
-          {item?.last_error ? <p className="mt-0.5 line-clamp-1 text-xs text-danger">{item.last_error}</p> : null}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-semibold text-foreground">{item?.name || "下游 NewAPI"}</p>
+              <Badge variant="outline" className={cn("h-5 px-1.5 text-[10px]", status.cls)}>{status.label}</Badge>
+            </div>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              {downstream.loading
+                ? "正在读取下游状态"
+                : item
+                  ? `${item.site_url}${item.remote_version ? ` · ${item.remote_version}` : ""}${item.last_test_at ? ` · ${relativeTime(item.last_test_at)}测试` : ""}`
+                  : "尚未添加下游实例"}
+            </p>
+            {item?.last_error ? <p className="mt-0.5 line-clamp-1 text-xs text-danger">{item.last_error}</p> : null}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end">
+          <Button type="button" variant="outline" size="sm" onClick={() => navigate("/downstream")}>
+            <Settings2 className="size-3.5" />
+            {item ? "管理下游" : "添加下游"}
+          </Button>
         </div>
       </div>
-      <Button type="button" variant="outline" size="sm" className="self-end sm:self-auto" onClick={() => navigate("/downstream")}>
-        <Settings2 className="size-3.5" />
-        {item ? "管理下游" : "添加下游"}
-      </Button>
+
+      {item?.enabled ? (
+        <>
+          <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-[1.35fr_1fr_1fr_1.2fr]">
+            <div className="min-w-0 bg-warning/[0.035] px-4 py-4 sm:col-span-2 lg:col-span-1">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-xs font-medium text-muted-foreground">{period.metric}</p>
+                <div className="flex shrink-0 overflow-hidden rounded-md border border-border bg-background" aria-label="下游消费周期">
+                  {periods.map((candidate) => (
+                    <button
+                      key={candidate.days}
+                      type="button"
+                      aria-pressed={days === candidate.days}
+                      onClick={() => setDays(candidate.days)}
+                      className={cn(
+                        "h-7 border-l border-border px-2.5 text-xs font-medium first:border-l-0",
+                        days === candidate.days
+                          ? "bg-foreground text-background"
+                          : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                      )}
+                    >
+                      {candidate.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="mt-2 truncate text-2xl font-semibold tabular-nums text-foreground">
+                {stats ? money(stats.period_consumed) : "—"}
+              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {stats ? `${relativeTime(stats.refreshed_at)}更新` : summary.loading ? "正在统计" : "暂无数据"}
+              </p>
+            </div>
+
+            <div className="min-w-0 border-t border-border px-4 py-4 sm:border-r lg:border-l lg:border-t-0">
+              <p className="text-xs text-muted-foreground">用户总余额</p>
+              <p className="mt-2 truncate text-xl font-semibold tabular-nums text-foreground">
+                {stats ? money(stats.total_balance) : "—"}
+              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">全站用户剩余额度</p>
+            </div>
+
+            <div className="min-w-0 border-t border-border px-4 py-4 lg:border-t-0">
+              <p className="text-xs text-muted-foreground">累计消费</p>
+              <p className="mt-2 truncate text-xl font-semibold tabular-nums text-foreground">
+                {stats ? money(stats.total_consumed) : "—"}
+              </p>
+              <p className="mt-1 text-[11px] text-muted-foreground">全站历史累计扣费</p>
+            </div>
+
+            <div className="border-t border-border px-4 py-4 sm:col-span-2 lg:col-span-1 lg:border-l lg:border-t-0">
+              <p className="text-xs text-muted-foreground">资源状态</p>
+              <div className="mt-2 grid grid-cols-2 gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <Users className="size-3.5" />
+                    <span className="text-[11px]">用户</span>
+                  </div>
+                  <p className="mt-1 truncate text-base font-semibold tabular-nums text-foreground">
+                    {stats?.user_count ?? "—"}
+                  </p>
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {stats ? `${stats.active_user_count} 个启用` : summary.loading ? "正在汇总" : "暂无数据"}
+                  </p>
+                </div>
+                <div className="min-w-0 border-l border-border pl-4">
+                  <div className="flex items-center gap-1.5 text-muted-foreground">
+                    <WalletCards className="size-3.5" />
+                    <span className="text-[11px]">渠道</span>
+                  </div>
+                  <p className="mt-1 truncate text-base font-semibold tabular-nums text-foreground">
+                    {stats ? `${stats.enabled_channel_count} / ${stats.channel_count}` : "—"}
+                  </p>
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {stats ? `${Math.max(0, stats.channel_count - stats.enabled_channel_count)} 个未启用` : "启用数 / 总数"}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+          {summary.error ? (
+            <div className="flex items-center gap-2 border-t border-border bg-danger/5 px-4 py-2 text-xs text-danger">
+              <XCircle className="size-3.5 shrink-0" />
+              <span className="truncate">{summary.error}</span>
+            </div>
+          ) : null}
+        </>
+      ) : null}
     </Card>
   )
 }

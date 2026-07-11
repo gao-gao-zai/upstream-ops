@@ -12,6 +12,7 @@ import type {
   CostTrendPoint,
   DashboardSummary,
   Downstream,
+  DownstreamSummary,
   NotificationChannel,
   NotificationLog,
   NotificationLogPage,
@@ -144,6 +145,10 @@ export function useAppVersion() {
 
 export function useDownstream() {
   return useApi<Downstream | null>("/downstream")
+}
+
+export function useDownstreamSummary(enabled: boolean, days = 1) {
+  return useApi<DownstreamSummary>(enabled ? `/downstream/summary?days=${days}` : null)
 }
 
 export function useBalanceTrend(days = 7) {

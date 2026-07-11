@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,20 @@ type SaveInput struct {
 type ProbeResult struct {
 	Version string `json:"version,omitempty"`
 	Role    int    `json:"role,omitempty"`
+}
+
+type Summary struct {
+	UserCount           int       `json:"user_count"`
+	ActiveUserCount     int       `json:"active_user_count"`
+	TotalBalance        float64   `json:"total_balance"`
+	TotalConsumed       float64   `json:"total_consumed"`
+	PeriodConsumed      float64   `json:"period_consumed"`
+	ChannelCount        int       `json:"channel_count"`
+	EnabledChannelCount int       `json:"enabled_channel_count"`
+	PeriodDays          int       `json:"period_days"`
+	PeriodStart         time.Time `json:"period_start"`
+	PeriodEnd           time.Time `json:"period_end"`
+	RefreshedAt         time.Time `json:"refreshed_at"`
 }
 
 func NewService(items *storage.Downstreams, cipher *crypto.Cipher) *Service {
@@ -123,6 +138,161 @@ func (s *Service) Test(ctx context.Context) (*ProbeResult, error) {
 		return nil, err
 	}
 	return result, probeErr
+}
+
+func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
+	if days < 1 || days > 365 {
+		return nil, errors.New("统计周期必须在 1 到 365 天之间")
+	}
+	item, err := s.items.Get()
+	if err != nil {
+		return nil, err
+	}
+	if !item.Enabled {
+		return nil, errors.New("下游实例已停用")
+	}
+	token, err := s.cipher.Decrypt(item.AccessTokenCipher)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt downstream token: %w", err)
+	}
+
+	statusBody, err := s.get(ctx, item.SiteURL+"/api/status", "", "")
+	if err != nil {
+		return nil, fmt.Errorf("读取下游计费配置失败: %w", err)
+	}
+	var status struct {
+		Data struct {
+			QuotaPerUnit float64 `json:"quota_per_unit"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(statusBody, &status); err != nil || status.Data.QuotaPerUnit <= 0 {
+		return nil, errors.New("下游返回了无效的 quota_per_unit")
+	}
+
+	userCount, activeUserCount, balanceQuota, consumedQuota, err := s.aggregateUsers(ctx, item.SiteURL, item.UserID, token)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	periodStart := startOfPeriod(now, days)
+	periodQuota, err := s.periodConsumption(ctx, item.SiteURL, item.UserID, token, periodStart, now)
+	if err != nil {
+		return nil, err
+	}
+	channelCount, err := s.channelCount(ctx, item.SiteURL, item.UserID, token, "")
+	if err != nil {
+		return nil, err
+	}
+	enabledChannelCount, err := s.channelCount(ctx, item.SiteURL, item.UserID, token, "enabled")
+	if err != nil {
+		return nil, err
+	}
+
+	return &Summary{
+		UserCount:           userCount,
+		ActiveUserCount:     activeUserCount,
+		TotalBalance:        round4(balanceQuota / status.Data.QuotaPerUnit),
+		TotalConsumed:       round4(consumedQuota / status.Data.QuotaPerUnit),
+		PeriodConsumed:      round4(periodQuota / status.Data.QuotaPerUnit),
+		ChannelCount:        channelCount,
+		EnabledChannelCount: enabledChannelCount,
+		PeriodDays:          days,
+		PeriodStart:         periodStart,
+		PeriodEnd:           now,
+		RefreshedAt:         now,
+	}, nil
+}
+
+func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token string) (int, int, float64, float64, error) {
+	const pageSize = 100
+	var total, active int
+	var balanceQuota, consumedQuota float64
+	for page := 1; ; page++ {
+		body, err := s.get(ctx, siteURL+"/api/user/?p="+strconv.Itoa(page)+"&page_size="+strconv.Itoa(pageSize), userID, token)
+		if err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("读取下游用户失败: %w", err)
+		}
+		var response struct {
+			Data struct {
+				Items []struct {
+					Quota     float64 `json:"quota"`
+					UsedQuota float64 `json:"used_quota"`
+					Status    int     `json:"status"`
+				} `json:"items"`
+				Total int `json:"total"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("解析下游用户失败: %w", err)
+		}
+		if page == 1 {
+			total = response.Data.Total
+		}
+		for _, user := range response.Data.Items {
+			balanceQuota += user.Quota
+			consumedQuota += user.UsedQuota
+			if user.Status == 1 {
+				active++
+			}
+		}
+		if len(response.Data.Items) == 0 || page*pageSize >= total {
+			break
+		}
+	}
+	return total, active, balanceQuota, consumedQuota, nil
+}
+
+func (s *Service) periodConsumption(ctx context.Context, siteURL, userID, token string, start, end time.Time) (float64, error) {
+	query := url.Values{}
+	query.Set("type", "0")
+	query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
+	query.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
+	body, err := s.get(ctx, siteURL+"/api/log/stat?"+query.Encode(), userID, token)
+	if err != nil {
+		return 0, fmt.Errorf("读取下游周期消费失败: %w", err)
+	}
+	var response struct {
+		Data struct {
+			Quota float64 `json:"quota"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return 0, fmt.Errorf("解析下游周期消费失败: %w", err)
+	}
+	return response.Data.Quota, nil
+}
+
+func (s *Service) channelCount(ctx context.Context, siteURL, userID, token, status string) (int, error) {
+	query := url.Values{}
+	query.Set("p", "1")
+	query.Set("page_size", "1")
+	if status != "" {
+		query.Set("status", status)
+	}
+	body, err := s.get(ctx, siteURL+"/api/channel/?"+query.Encode(), userID, token)
+	if err != nil {
+		return 0, fmt.Errorf("读取下游渠道失败: %w", err)
+	}
+	var response struct {
+		Data struct {
+			Total int `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return 0, fmt.Errorf("解析下游渠道失败: %w", err)
+	}
+	return response.Data.Total, nil
+}
+
+func startOfPeriod(now time.Time, days int) time.Time {
+	local := now.In(time.Local)
+	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
+	return start.AddDate(0, 0, -(days - 1))
+}
+
+func round4(value float64) float64 {
+	return float64(int64(value*10000+0.5)) / 10000
 }
 
 func (s *Service) probe(ctx context.Context, siteURL, userID, token string) (*ProbeResult, error) {
