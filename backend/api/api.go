@@ -40,6 +40,7 @@ type channelService interface {
 	CreateSubscription(ctx context.Context, channelID uint, req connector.SubscriptionRequest) (*connector.SubscriptionLaunch, error)
 	GetSubscriptionUsage(ctx context.Context, channelID uint) (*connector.SubscriptionUsageInfo, error)
 	ListAPIKeys(ctx context.Context, channelID uint, query connector.APIKeyQuery) (*connector.APIKeyPage, error)
+	FindAPIKey(ctx context.Context, channelID uint, keyID int64) (*connector.APIKey, error)
 	ListAPIKeyGroups(ctx context.Context, channelID uint) ([]connector.APIKeyGroup, error)
 	CreateAPIKey(ctx context.Context, channelID uint, req connector.APIKeyCreateRequest) (*connector.APIKey, error)
 	UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error)
@@ -53,6 +54,9 @@ type downstreamService interface {
 	Delete() error
 	Test(ctx context.Context) (*downstream.ProbeResult, error)
 	Summary(ctx context.Context, days int) (*downstream.Summary, error)
+	ListChannels(ctx context.Context) ([]downstream.RemoteChannel, error)
+	BindChannel(ctx context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error)
+	UnbindChannel(ctx context.Context, downstreamChannelID int64) error
 }
 
 // Deps 把所有 handler 需要的依赖打包传入。

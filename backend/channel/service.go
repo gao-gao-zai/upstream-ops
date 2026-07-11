@@ -1096,6 +1096,28 @@ func (s *Service) ListAPIKeys(ctx context.Context, channelID uint, query connect
 	return page, nil
 }
 
+func (s *Service) FindAPIKey(ctx context.Context, channelID uint, keyID int64) (*connector.APIKey, error) {
+	if keyID <= 0 {
+		return nil, errors.New("密钥 ID 无效")
+	}
+	const pageSize = 100
+	for page := 1; ; page++ {
+		result, err := s.ListAPIKeys(ctx, channelID, connector.APIKeyQuery{Page: page, PageSize: pageSize})
+		if err != nil {
+			return nil, err
+		}
+		for i := range result.Items {
+			if result.Items[i].ID == keyID {
+				return &result.Items[i], nil
+			}
+		}
+		if len(result.Items) == 0 || page >= result.Pages || int64(page*pageSize) >= result.Total {
+			break
+		}
+	}
+	return nil, errors.New("上游 Key 不存在")
+}
+
 func (s *Service) ListAPIKeyGroups(ctx context.Context, channelID uint) ([]connector.APIKeyGroup, error) {
 	c, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
 	if err != nil {

@@ -126,6 +126,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&RateChangeLog{},
 		&Downstream{},
 		&DownstreamChannelBinding{},
+		&DownstreamKeyBinding{},
 		&UpstreamAnnouncement{},
 		&BalanceSnapshot{},
 		&CostSnapshot{},

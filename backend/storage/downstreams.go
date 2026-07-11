@@ -29,8 +29,40 @@ func (r *Downstreams) Create(item *Downstream) error {
 
 func (r *Downstreams) Update(item *Downstream) error { return r.db.Save(item).Error }
 
+func (r *Downstreams) ListKeyBindings(downstreamID uint) ([]DownstreamKeyBinding, error) {
+	var list []DownstreamKeyBinding
+	err := r.db.Where("downstream_id = ?", downstreamID).
+		Order("downstream_channel_name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Downstreams) UpsertKeyBinding(binding *DownstreamKeyBinding) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var current DownstreamKeyBinding
+		err := tx.Where("downstream_id = ? AND downstream_channel_id = ?", binding.DownstreamID, binding.DownstreamChannelID).
+			First(&current).Error
+		if err == nil {
+			binding.ID = current.ID
+			binding.CreatedAt = current.CreatedAt
+			return tx.Save(binding).Error
+		}
+		if err != gorm.ErrRecordNotFound {
+			return err
+		}
+		return tx.Create(binding).Error
+	})
+}
+
+func (r *Downstreams) DeleteKeyBinding(downstreamID uint, downstreamChannelID int64) error {
+	return r.db.Where("downstream_id = ? AND downstream_channel_id = ?", downstreamID, downstreamChannelID).
+		Delete(&DownstreamKeyBinding{}).Error
+}
+
 func (r *Downstreams) Delete() error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(&DownstreamKeyBinding{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("1 = 1").Delete(&DownstreamChannelBinding{}).Error; err != nil {
 			return err
 		}

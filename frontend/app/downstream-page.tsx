@@ -1,18 +1,65 @@
 "use client"
 
-import { useEffect, useState, type FormEvent } from "react"
-import { CheckCircle2, Loader2, PlugZap, Save, Trash2, XCircle } from "lucide-react"
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from "react"
+import {
+  AlertTriangle,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Filter,
+  KeyRound,
+  Link2,
+  Loader2,
+  PlugZap,
+  RefreshCw,
+  Save,
+  Search,
+  Trash2,
+  Unlink,
+  XCircle,
+} from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
-import type { Downstream, DownstreamProbeResult } from "@/lib/api-types"
-import { absoluteTime } from "@/lib/format"
+import type {
+  Downstream,
+  DownstreamKeyOption,
+  DownstreamKeyBinding,
+  DownstreamKeyOptionsResponse,
+  DownstreamProbeResult,
+  DownstreamRemoteChannel,
+} from "@/lib/api-types"
+import { absoluteTime, channelTypeLabel } from "@/lib/format"
+import { cn } from "@/lib/utils"
 
 interface FormState {
   name: string
@@ -30,6 +77,68 @@ const emptyForm: FormState = {
   enabled: true,
 }
 
+type KeyStatusFilter = "all" | "active" | "abnormal"
+
+function keyOptionID(option: DownstreamKeyOption) {
+  return `${option.upstream_channel_id}:${option.key.id}`
+}
+
+function keyStatusLabel(status: string) {
+  switch (status) {
+    case "active":
+      return "启用"
+    case "disabled":
+      return "停用"
+    case "expired":
+      return "已过期"
+    case "quota_exhausted":
+      return "额度耗尽"
+    default:
+      return status || "未知"
+  }
+}
+
+function keyStatusClass(status: string) {
+  switch (status) {
+    case "active":
+      return "bg-success/10 text-success border-success/20"
+    case "disabled":
+      return "bg-muted text-muted-foreground border-border"
+    case "expired":
+    case "quota_exhausted":
+      return "bg-warning/10 text-warning border-warning/20"
+    default:
+      return "bg-muted text-muted-foreground border-border"
+  }
+}
+
+function groupDisplay(option: DownstreamKeyOption) {
+  return option.key.group_name || option.key.group || (option.key.group_id != null ? `#${option.key.group_id}` : "—")
+}
+
+function channelStatusLabel(status: number) {
+  return status === 1 ? "启用" : "停用"
+}
+
+function downstreamGroupName(group: string) {
+  return group.trim() || "未分组"
+}
+
+function downstreamChannelGroups(channel: DownstreamRemoteChannel) {
+  const groups: string[] = []
+  const seen = new Set<string>()
+  const add = (value?: string | null) => {
+    const name = value?.trim()
+    if (!name || seen.has(name)) return
+    seen.add(name)
+    groups.push(name)
+  }
+
+  for (const group of channel.groups ?? []) add(group)
+  add(channel.group)
+  return groups
+}
+
 export default function DownstreamPage() {
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [item, setItem] = useState<Downstream | null>(null)
@@ -37,6 +146,15 @@ export default function DownstreamPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [channels, setChannels] = useState<DownstreamRemoteChannel[]>([])
+  const [keyOptions, setKeyOptions] = useState<DownstreamKeyOptionsResponse>({ items: [], errors: {} })
+  const [bindingsLoading, setBindingsLoading] = useState(false)
+  const [selectorOpen, setSelectorOpen] = useState(false)
+  const [selectedChannel, setSelectedChannel] = useState<DownstreamRemoteChannel | null>(null)
+  const [selectedOptionID, setSelectedOptionID] = useState("")
+  const [keySearch, setKeySearch] = useState("")
+  const [keyStatus, setKeyStatus] = useState<KeyStatusFilter>("all")
+  const [bindingSaving, setBindingSaving] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -50,6 +168,10 @@ export default function DownstreamPage() {
         access_token: "",
         enabled: data.enabled,
       } : emptyForm)
+      if (!data?.enabled) {
+        setChannels([])
+        setKeyOptions({ items: [], errors: {} })
+      }
     } catch (error) {
       toast.error((error as Error).message || "加载下游配置失败")
     } finally {
@@ -57,9 +179,95 @@ export default function DownstreamPage() {
     }
   }
 
+  async function loadBindings() {
+    setBindingsLoading(true)
+    try {
+      const [remoteChannels, options] = await Promise.all([
+        apiFetch<DownstreamRemoteChannel[]>("/downstream/channels"),
+        apiFetch<DownstreamKeyOptionsResponse>("/downstream/key-options"),
+      ])
+      setChannels(remoteChannels)
+      setKeyOptions(options)
+    } catch (error) {
+      toast.error((error as Error).message || "加载渠道绑定失败")
+    } finally {
+      setBindingsLoading(false)
+    }
+  }
+
   useEffect(() => {
     void load()
   }, [])
+
+  useEffect(() => {
+    if (!item?.enabled) return
+    void loadBindings()
+  }, [item?.id, item?.enabled])
+
+  const selectedOption = useMemo(
+    () => keyOptions.items.find((option) => keyOptionID(option) === selectedOptionID) ?? null,
+    [keyOptions.items, selectedOptionID],
+  )
+
+  const filteredOptions = useMemo(() => {
+    const keyword = keySearch.trim().toLowerCase()
+    return keyOptions.items.filter((option) => {
+      if (keyStatus === "active" && option.key.status !== "active") return false
+      if (keyStatus === "abnormal" && option.key.status === "active") return false
+      if (!keyword) return true
+      return [
+        option.key.name,
+        option.upstream_channel_name,
+        option.upstream_type,
+        groupDisplay(option),
+      ].some((value) => String(value ?? "").toLowerCase().includes(keyword))
+    })
+  }, [keyOptions.items, keySearch, keyStatus])
+
+  const groupedChannels = useMemo(() => {
+    const groups: Array<{ key: string; name: string; channels: DownstreamRemoteChannel[]; ungrouped: boolean }> = []
+    const indexes = new Map<string, number>()
+
+    for (const channel of channels) {
+      const channelGroups = downstreamChannelGroups(channel)
+      const names = channelGroups.length > 0 ? channelGroups : [""]
+      for (const rawGroup of names) {
+        const key = rawGroup || "__ungrouped__"
+        let index = indexes.get(key)
+        if (index == null) {
+          index = groups.length
+          indexes.set(key, index)
+          groups.push({ key, name: downstreamGroupName(rawGroup), channels: [], ungrouped: !rawGroup })
+        }
+        groups[index].channels.push(channel)
+      }
+    }
+
+    return groups.sort((a, b) => Number(a.ungrouped) - Number(b.ungrouped))
+  }, [channels])
+
+  const groupedKeyOptions = useMemo(() => {
+    const groups: Array<{ key: string; name: string; type: string; options: DownstreamKeyOption[] }> = []
+    const indexes = new Map<string, number>()
+
+    for (const option of filteredOptions) {
+      const key = String(option.upstream_channel_id)
+      let index = indexes.get(key)
+      if (index == null) {
+        index = groups.length
+        indexes.set(key, index)
+        groups.push({
+          key,
+          name: option.upstream_channel_name || `#${option.upstream_channel_id}`,
+          type: option.upstream_type,
+          options: [],
+        })
+      }
+      groups[index].options.push(option)
+    }
+
+    return groups
+  }, [filteredOptions])
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -76,6 +284,7 @@ export default function DownstreamPage() {
       setItem(saved)
       setForm((current) => ({ ...current, access_token: "" }))
       toast.success("下游配置已保存")
+      if (saved.enabled) await loadBindings()
     } catch (error) {
       toast.error((error as Error).message || "保存下游配置失败")
     } finally {
@@ -110,8 +319,92 @@ export default function DownstreamPage() {
     await load()
   }
 
+  function openSelector(channel: DownstreamRemoteChannel) {
+    setSelectedChannel(channel)
+    setSelectedOptionID(channel.binding ? `${channel.binding.upstream_channel_id}:${channel.binding.upstream_key_id}` : "")
+    setKeySearch("")
+    setKeyStatus("all")
+    setSelectorOpen(true)
+  }
+
+  async function bindSelectedKey() {
+    if (!selectedChannel || !selectedOption) return
+    const oldBinding = selectedChannel.binding ?? null
+    setBindingSaving(true)
+    try {
+      const binding = await apiFetch<DownstreamKeyBinding>(`/downstream/channels/${selectedChannel.id}/binding`, {
+        method: "PUT",
+        body: JSON.stringify({
+          downstream_channel_name: selectedChannel.name,
+          upstream_channel_id: selectedOption.upstream_channel_id,
+          upstream_key_id: selectedOption.key.id,
+          upstream_key_name: selectedOption.key.name,
+          upstream_key_status: selectedOption.key.status,
+          upstream_key_group: groupDisplay(selectedOption),
+        }),
+      })
+      setChannels((current) => current.map((channel) => (
+        channel.id === selectedChannel.id ? { ...channel, binding } : channel
+      )))
+      setKeyOptions((current) => ({
+        ...current,
+        items: current.items.map((option) => {
+          const isOld = oldBinding && option.upstream_channel_id === oldBinding.upstream_channel_id && option.key.id === oldBinding.upstream_key_id
+          const isNew = option.upstream_channel_id === binding.upstream_channel_id && option.key.id === binding.upstream_key_id
+          if (isOld && !isNew) {
+            return { ...option, bound_channel_count: Math.max(0, option.bound_channel_count - 1) }
+          }
+          if (isNew && (!oldBinding || oldBinding.upstream_channel_id !== binding.upstream_channel_id || oldBinding.upstream_key_id !== binding.upstream_key_id)) {
+            return { ...option, bound_channel_count: option.bound_channel_count + 1 }
+          }
+          return option
+        }),
+      }))
+      toast.success("绑定已保存")
+      setSelectorOpen(false)
+      setSelectedChannel(null)
+      setSelectedOptionID("")
+    } catch (error) {
+      toast.error((error as Error).message || "保存绑定失败")
+    } finally {
+      setBindingSaving(false)
+    }
+  }
+
+  async function unbind(channel: DownstreamRemoteChannel) {
+    const accepted = await confirm({
+      title: "解除 Key 绑定",
+      description: `${channel.name} 的下游渠道 Key 会被清空，该渠道可能无法继续转发请求。`,
+      confirmLabel: "解除绑定",
+      destructive: true,
+    })
+    if (!accepted) return
+    try {
+      await apiFetch(`/downstream/channels/${channel.id}/binding`, { method: "DELETE" })
+      setChannels((current) => current.map((item) => (
+        item.id === channel.id ? { ...item, binding: null } : item
+      )))
+      if (channel.binding) {
+        setKeyOptions((current) => ({
+          ...current,
+          items: current.items.map((option) => (
+            option.upstream_channel_id === channel.binding?.upstream_channel_id && option.key.id === channel.binding?.upstream_key_id
+              ? { ...option, bound_channel_count: Math.max(0, option.bound_channel_count - 1) }
+              : option
+          )),
+        }))
+      }
+      toast.success("绑定已解除")
+    } catch (error) {
+      toast.error((error as Error).message || "解除绑定失败")
+    }
+  }
+
+  const boundCount = channels.filter((channel) => channel.binding).length
+  const optionErrorCount = Object.keys(keyOptions.errors ?? {}).length
+
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-3">
+    <div className="mx-auto w-full max-w-6xl space-y-3">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h1 className="text-lg font-semibold text-foreground">下游 NewAPI</h1>
@@ -183,6 +476,242 @@ export default function DownstreamPage() {
           )}
         </CardContent>
       </Card>
+
+      <Card className="border border-border shadow-none">
+        <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <CardTitle className="text-base">下游渠道绑定</CardTitle>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {!item
+                ? "先保存下游 NewAPI 实例后再绑定渠道"
+                : !item.enabled
+                  ? "启用下游实例后可以读取渠道并绑定 Key"
+                  : bindingsLoading
+                    ? "正在读取渠道和 Key"
+                    : `${boundCount} / ${channels.length} 个渠道已绑定`}
+              {item?.enabled && optionErrorCount > 0 ? ` · ${optionErrorCount} 个上游 Key 读取失败` : ""}
+            </p>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={loadBindings} disabled={!item?.enabled || bindingsLoading}>
+            {bindingsLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            刷新
+          </Button>
+        </CardHeader>
+        <CardContent>
+          {!item || !item.enabled ? (
+            <div className="flex h-28 items-center justify-center rounded-md border border-dashed border-border text-sm text-muted-foreground">
+              {!item ? "请先填写并保存上方下游实例配置。" : "请先打开“启用下游”开关并保存。"}
+            </div>
+          ) : (
+            <>
+            {optionErrorCount > 0 ? (
+              <div className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
+                {Object.entries(keyOptions.errors).map(([name, message]) => (
+                  <p key={name} className="truncate">{name}: {message}</p>
+                ))}
+              </div>
+            ) : null}
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>下游渠道</TableHead>
+                  <TableHead>当前绑定</TableHead>
+                  <TableHead>Key 状态</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {bindingsLoading && channels.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="h-28 text-center text-muted-foreground">
+                      <Loader2 className="mx-auto size-5 animate-spin" />
+                    </TableCell>
+                  </TableRow>
+                ) : channels.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={4} className="h-28 text-center text-muted-foreground">暂无下游渠道</TableCell>
+                  </TableRow>
+                ) : groupedChannels.map((group) => (
+                  <Fragment key={group.key}>
+                    <TableRow className="bg-muted/40 hover:bg-muted/40">
+                      <TableCell colSpan={4} className="py-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-foreground">{group.name}</span>
+                          <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{group.channels.length} 个渠道</Badge>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                    {group.channels.map((channel) => (
+                      <TableRow key={channel.id}>
+                        <TableCell>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <p className="max-w-56 truncate font-medium text-foreground">{channel.name}</p>
+                              <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{channelStatusLabel(channel.status)}</Badge>
+                            </div>
+                            <p className="mt-0.5 max-w-72 truncate text-xs text-muted-foreground">
+                              #{channel.id}{channel.models ? ` · ${channel.models}` : ""}
+                            </p>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          {channel.binding ? (
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <KeyRound className="size-3.5 text-muted-foreground" />
+                                <p className="max-w-56 truncate font-medium">{channel.binding.upstream_key_name}</p>
+                              </div>
+                              <p className="mt-0.5 max-w-72 truncate text-xs text-muted-foreground">
+                                {channel.binding.upstream_channel_name}
+                                {channel.binding.upstream_key_group ? ` · ${channel.binding.upstream_key_group}` : ""}
+                              </p>
+                            </div>
+                          ) : (
+                            <Badge variant="outline" className="bg-muted text-muted-foreground">未绑定</Badge>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {channel.binding ? (
+                            <Badge variant="outline" className={cn("h-6", keyStatusClass(channel.binding.upstream_key_status))}>
+                              {keyStatusLabel(channel.binding.upstream_key_status)}
+                            </Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex justify-end gap-2">
+                            <Button type="button" variant="outline" size="sm" onClick={() => openSelector(channel)}>
+                              <Link2 className="size-3.5" />
+                              {channel.binding ? "更换" : "绑定"}
+                            </Button>
+                            {channel.binding ? (
+                              <Button type="button" variant="ghost" size="sm" className="text-danger" onClick={() => unbind(channel)}>
+                                <Unlink className="size-3.5" />
+                                解除
+                              </Button>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      <Sheet open={selectorOpen} onOpenChange={setSelectorOpen}>
+        <SheetContent className="w-full sm:max-w-2xl">
+          <SheetHeader>
+            <SheetTitle>{selectedChannel?.binding ? "更换上游 Key" : "绑定上游 Key"}</SheetTitle>
+            <SheetDescription>
+              {selectedChannel ? `${selectedChannel.name} 只能选择一个 Key；同一个 Key 可以被多个下游渠道复用。` : "选择一个上游 Key"}
+            </SheetDescription>
+          </SheetHeader>
+
+          <div className="space-y-3 overflow-hidden px-4">
+            <div className="grid gap-2 sm:grid-cols-[1fr_150px]">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+                <Input value={keySearch} onChange={(event) => setKeySearch(event.target.value)} className="pl-8" placeholder="搜索 Key、上游或分组" />
+              </div>
+              <Select value={keyStatus} onValueChange={(value) => setKeyStatus(value as KeyStatusFilter)}>
+                <SelectTrigger>
+                  <Filter className="size-3.5" />
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部状态</SelectItem>
+                  <SelectItem value="active">仅启用</SelectItem>
+                  <SelectItem value="abnormal">异常状态</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="max-h-[52vh] overflow-y-auto rounded-md border border-border">
+              {groupedKeyOptions.length === 0 ? (
+                <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">没有匹配的 Key</div>
+              ) : groupedKeyOptions.map((group) => (
+                <div key={group.key} className="border-b border-border last:border-b-0">
+                  <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-border bg-background/95 px-3 py-2 backdrop-blur">
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-foreground">{group.name}</p>
+                      <p className="truncate text-[11px] text-muted-foreground">{channelTypeLabel(group.type)}</p>
+                    </div>
+                    <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px]">{group.options.length} 个 Key</Badge>
+                  </div>
+                  {group.options.map((option) => {
+                    const active = keyOptionID(option) === selectedOptionID
+                    return (
+                      <button
+                        key={keyOptionID(option)}
+                        type="button"
+                        onClick={() => setSelectedOptionID(keyOptionID(option))}
+                        className={cn(
+                          "flex w-full items-start gap-3 border-b border-border px-3 py-3 text-left last:border-b-0 hover:bg-muted/50",
+                          active && "bg-muted",
+                        )}
+                      >
+                        <div className={cn("mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border", active ? "border-foreground bg-foreground text-background" : "border-border")}>
+                          {active ? <Check className="size-3.5" /> : null}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="max-w-64 truncate text-sm font-medium">{option.key.name}</p>
+                            <Badge variant="outline" className={cn("h-5 px-1.5 text-[10px]", keyStatusClass(option.key.status))}>
+                              {keyStatusLabel(option.key.status)}
+                            </Badge>
+                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                              {option.bound_channel_count} 个渠道
+                            </Badge>
+                          </div>
+                          <p className="mt-1 truncate text-xs text-muted-foreground">
+                            {groupDisplay(option)}
+                          </p>
+                          {option.key.model_limits_enabled && option.key.model_limits ? (
+                            <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">模型限制：{option.key.model_limits}</p>
+                          ) : null}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              ))}
+            </div>
+
+            {selectedChannel && selectedOption ? (
+              <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-foreground">{selectedChannel.name}</span>
+                  <ArrowRight className="size-3.5 text-muted-foreground" />
+                  <span className="font-medium text-foreground">{selectedOption.key.name}</span>
+                </div>
+                <p className="mt-1 text-muted-foreground">
+                  原绑定：{selectedChannel.binding?.upstream_key_name || "未绑定"}。其他复用原 Key 的渠道不会被修改。
+                </p>
+                {selectedOption.key.status !== "active" ? (
+                  <p className="mt-1 flex items-center gap-1 text-warning">
+                    <AlertTriangle className="size-3.5" />
+                    选中的 Key 当前不是启用状态。
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <SheetFooter>
+            <Button type="button" onClick={bindSelectedKey} disabled={!selectedOption || bindingSaving}>
+              {bindingSaving ? <Loader2 className="animate-spin" /> : <Save />}
+              保存绑定
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+
       {confirmDialog}
     </div>
   )

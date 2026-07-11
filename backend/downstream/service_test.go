@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -112,4 +113,71 @@ func TestSaveAndProbeSingletonDownstream(t *testing.T) {
 	if err != nil || plain != "root-token" {
 		t.Fatalf("token was not preserved: plain=%q err=%v", plain, err)
 	}
+}
+
+func TestListChannelsParsesRemoteGroups(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql db: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	cipher, err := crypto.NewCipher("test-secret")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/channel/" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data": map[string]any{
+				"items": []any{
+					map[string]any{"id": 1, "name": "array", "type": 1, "status": 1, "groups": []string{"vip", "beta"}},
+					map[string]any{"id": 2, "name": "encoded", "type": 1, "status": 1, "groups": `["gold"]`},
+					map[string]any{"id": 3, "name": "string", "type": 1, "status": 1, "groups": "free, trial"},
+					map[string]any{"id": 4, "name": "legacy", "type": 1, "status": 1, "group": "default"},
+				},
+				"total": 4,
+			},
+		})
+	}))
+	defer server.Close()
+
+	svc := NewService(storage.NewDownstreams(db), cipher)
+	if _, err := svc.Save(SaveInput{
+		Name: "downstream", SiteURL: server.URL, UserID: "1", AccessToken: "root-token", Enabled: true,
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	channels, err := svc.ListChannels(context.Background())
+	if err != nil {
+		t.Fatalf("list channels: %v", err)
+	}
+	if len(channels) != 4 {
+		t.Fatalf("channels len = %d, want 4", len(channels))
+	}
+	assertGroups := func(index int, want []string) {
+		t.Helper()
+		if !reflect.DeepEqual(channels[index].Groups, want) {
+			t.Fatalf("channel %d groups = %#v, want %#v", index, channels[index].Groups, want)
+		}
+		if channels[index].Group != want[0] {
+			t.Fatalf("channel %d group = %q, want %q", index, channels[index].Group, want[0])
+		}
+	}
+	assertGroups(0, []string{"vip", "beta"})
+	assertGroups(1, []string{"gold"})
+	assertGroups(2, []string{"free", "trial"})
+	assertGroups(3, []string{"default"})
 }

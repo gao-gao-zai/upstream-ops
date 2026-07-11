@@ -163,6 +163,27 @@ type DownstreamChannelBinding struct {
 
 func (DownstreamChannelBinding) TableName() string { return "downstream_channel_bindings" }
 
+// DownstreamKeyBinding records which upstream API key is managed by a
+// downstream NewAPI channel. A downstream channel has at most one binding;
+// the same upstream key may be reused by any number of downstream channels.
+type DownstreamKeyBinding struct {
+	ID                    uint   `gorm:"primaryKey" json:"id"`
+	DownstreamID          uint   `gorm:"not null;index;uniqueIndex:idx_downstream_key_binding" json:"downstream_id"`
+	DownstreamChannelID   int64  `gorm:"not null;uniqueIndex:idx_downstream_key_binding" json:"downstream_channel_id"`
+	DownstreamChannelName string `gorm:"size:256;not null" json:"downstream_channel_name"`
+	UpstreamChannelID     uint   `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamChannelName   string `gorm:"size:128;not null" json:"upstream_channel_name"`
+	UpstreamKeyID         int64  `gorm:"not null;index" json:"upstream_key_id"`
+	UpstreamKeyName       string `gorm:"size:256;not null" json:"upstream_key_name"`
+	UpstreamKeyStatus     string `gorm:"size:32;not null" json:"upstream_key_status"`
+	UpstreamKeyGroup      string `gorm:"size:256" json:"upstream_key_group,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (DownstreamKeyBinding) TableName() string { return "downstream_key_bindings" }
+
 // Downstream is the singleton NewAPI instance managed by this installation.
 // AccessTokenCipher stores the NewAPI system access token encrypted at rest.
 type Downstream struct {

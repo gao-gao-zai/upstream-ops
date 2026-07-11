@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
@@ -48,6 +49,102 @@ type Summary struct {
 	PeriodStart         time.Time `json:"period_start"`
 	PeriodEnd           time.Time `json:"period_end"`
 	RefreshedAt         time.Time `json:"refreshed_at"`
+}
+
+type RemoteChannel struct {
+	ID      int64                         `json:"id"`
+	Name    string                        `json:"name"`
+	Type    int                           `json:"type"`
+	Status  int                           `json:"status"`
+	Models  string                        `json:"models"`
+	Group   string                        `json:"group,omitempty"`
+	Groups  []string                      `json:"groups,omitempty"`
+	BaseURL *string                       `json:"base_url,omitempty"`
+	Balance float64                       `json:"balance"`
+	Binding *storage.DownstreamKeyBinding `json:"binding,omitempty"`
+}
+
+type remoteChannelRaw struct {
+	ID      int64           `json:"id"`
+	Name    string          `json:"name"`
+	Type    int             `json:"type"`
+	Status  int             `json:"status"`
+	Models  string          `json:"models"`
+	Group   string          `json:"group"`
+	Groups  json.RawMessage `json:"groups"`
+	BaseURL *string         `json:"base_url,omitempty"`
+	Balance float64         `json:"balance"`
+}
+
+func (raw remoteChannelRaw) toRemoteChannel() RemoteChannel {
+	groups := parseRemoteGroups(raw.Groups, raw.Group)
+	group := strings.TrimSpace(raw.Group)
+	if group == "" && len(groups) > 0 {
+		group = groups[0]
+	}
+	return RemoteChannel{
+		ID:      raw.ID,
+		Name:    raw.Name,
+		Type:    raw.Type,
+		Status:  raw.Status,
+		Models:  raw.Models,
+		Group:   group,
+		Groups:  groups,
+		BaseURL: raw.BaseURL,
+		Balance: raw.Balance,
+	}
+}
+
+func parseRemoteGroups(raw json.RawMessage, legacy string) []string {
+	out := make([]string, 0, 2)
+	seen := make(map[string]struct{})
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		if _, ok := seen[value]; ok {
+			return
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	parseString := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		if strings.HasPrefix(value, "[") {
+			var values []string
+			if err := json.Unmarshal([]byte(value), &values); err == nil {
+				for _, item := range values {
+					add(item)
+				}
+				return
+			}
+		}
+		for _, item := range strings.Split(value, ",") {
+			add(item)
+		}
+	}
+
+	if len(raw) > 0 && strings.TrimSpace(string(raw)) != "null" {
+		var values []string
+		if err := json.Unmarshal(raw, &values); err == nil {
+			for _, item := range values {
+				add(item)
+			}
+		} else {
+			var value string
+			if err := json.Unmarshal(raw, &value); err == nil {
+				parseString(value)
+			}
+		}
+	}
+	if len(out) == 0 {
+		parseString(legacy)
+	}
+	return out
 }
 
 func NewService(items *storage.Downstreams, cipher *crypto.Cipher) *Service {
@@ -204,6 +301,151 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 	}, nil
 }
 
+func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	if !item.Enabled {
+		return nil, errors.New("下游实例已停用")
+	}
+
+	const pageSize = 100
+	channels := make([]RemoteChannel, 0)
+	for page := 1; ; page++ {
+		endpoint := item.SiteURL + "/api/channel/?p=" + strconv.Itoa(page) + "&page_size=" + strconv.Itoa(pageSize)
+		body, err := s.get(ctx, endpoint, item.UserID, token)
+		if err != nil {
+			return nil, fmt.Errorf("读取下游渠道失败: %w", err)
+		}
+		var response struct {
+			Data struct {
+				Items []remoteChannelRaw `json:"items"`
+				Total int                `json:"total"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, fmt.Errorf("解析下游渠道失败: %w", err)
+		}
+		for _, raw := range response.Data.Items {
+			channels = append(channels, raw.toRemoteChannel())
+		}
+		if len(response.Data.Items) == 0 || len(channels) >= response.Data.Total {
+			break
+		}
+	}
+
+	bindings, err := s.items.ListKeyBindings(item.ID)
+	if err != nil {
+		return nil, err
+	}
+	byChannel := make(map[int64]storage.DownstreamKeyBinding, len(bindings))
+	for _, binding := range bindings {
+		byChannel[binding.DownstreamChannelID] = binding
+	}
+	for i := range channels {
+		if binding, ok := byChannel[channels[i].ID]; ok {
+			copy := binding
+			channels[i].Binding = &copy
+		}
+	}
+	return channels, nil
+}
+
+func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error) {
+	if downstreamChannelID <= 0 || upstream.ID == 0 || key.ID <= 0 {
+		return nil, errors.New("渠道或 Key ID 无效")
+	}
+	plaintext = strings.TrimSpace(plaintext)
+	if plaintext == "" {
+		return nil, errors.New("上游未返回完整 Key")
+	}
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	downstreamChannelName = strings.TrimSpace(downstreamChannelName)
+	if downstreamChannelName == "" {
+		downstreamChannelName = "#" + strconv.FormatInt(downstreamChannelID, 10)
+	}
+
+	payload, err := json.Marshal(map[string]any{"id": downstreamChannelID, "key": plaintext})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
+		return nil, fmt.Errorf("更新下游渠道 Key 失败: %w", err)
+	}
+	group := key.GroupName
+	if strings.TrimSpace(group) == "" {
+		group = key.Group
+	}
+	key.Name = strings.TrimSpace(key.Name)
+	if key.Name == "" {
+		key.Name = "#" + strconv.FormatInt(key.ID, 10)
+	}
+	key.Status = strings.TrimSpace(key.Status)
+	if key.Status == "" {
+		key.Status = "unknown"
+	}
+	binding := &storage.DownstreamKeyBinding{
+		DownstreamID: item.ID, DownstreamChannelID: downstreamChannelID, DownstreamChannelName: downstreamChannelName,
+		UpstreamChannelID: upstream.ID, UpstreamChannelName: upstream.Name,
+		UpstreamKeyID: key.ID, UpstreamKeyName: key.Name, UpstreamKeyStatus: key.Status, UpstreamKeyGroup: group,
+	}
+	if err := s.items.UpsertKeyBinding(binding); err != nil {
+		return nil, fmt.Errorf("保存绑定关系失败（下游 Key 已更新）: %w", err)
+	}
+	return binding, nil
+}
+
+func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) error {
+	if downstreamChannelID <= 0 {
+		return errors.New("下游渠道 ID 无效")
+	}
+	item, token, err := s.credentials()
+	if err != nil {
+		return err
+	}
+	channels, err := s.ListChannels(ctx)
+	if err != nil {
+		return err
+	}
+	exists := false
+	for _, channel := range channels {
+		if channel.ID == downstreamChannelID {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return errors.New("下游渠道不存在")
+	}
+	payload, err := json.Marshal(map[string]any{"id": downstreamChannelID, "key": ""})
+	if err != nil {
+		return err
+	}
+	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
+		return fmt.Errorf("清空下游渠道 Key 失败: %w", err)
+	}
+	if err := s.items.DeleteKeyBinding(item.ID, downstreamChannelID); err != nil {
+		return fmt.Errorf("删除绑定关系失败（下游 Key 已清空）: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) credentials() (*storage.Downstream, string, error) {
+	item, err := s.items.Get()
+	if err != nil {
+		return nil, "", err
+	}
+	token, err := s.cipher.Decrypt(item.AccessTokenCipher)
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt downstream token: %w", err)
+	}
+	return item, token, nil
+}
+
 func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token string) (int, int, float64, float64, error) {
 	const pageSize = 100
 	var total, active int
@@ -329,12 +571,23 @@ func (s *Service) probe(ctx context.Context, siteURL, userID, token string) (*Pr
 }
 
 func (s *Service) get(ctx context.Context, endpoint, userID, token string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	return s.request(ctx, http.MethodGet, endpoint, userID, token, nil)
+}
+
+func (s *Service) request(ctx context.Context, method, endpoint, userID, token string, payload []byte) ([]byte, error) {
+	var bodyReader io.Reader
+	if payload != nil {
+		bodyReader = strings.NewReader(string(payload))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "upstream-ops/0.1")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", token)
 		req.Header.Set("New-Api-User", userID)

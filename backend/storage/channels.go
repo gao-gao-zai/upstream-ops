@@ -23,6 +23,9 @@ func (r *Channels) Delete(id uint) error {
 		if err := tx.Where("channel_id = ?", id).Delete(&AuthSession{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("upstream_channel_id = ?", id).Delete(&DownstreamKeyBinding{}).Error; err != nil {
+			return err
+		}
 		for _, model := range []any{
 			&RateSnapshot{},
 			&RateChangeLog{},

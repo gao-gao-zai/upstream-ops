@@ -354,6 +354,47 @@ export interface DownstreamProbeResult {
   role?: number
 }
 
+export interface DownstreamKeyBinding {
+  id: number
+  downstream_id: number
+  downstream_channel_id: number
+  downstream_channel_name: string
+  upstream_channel_id: number
+  upstream_channel_name: string
+  upstream_key_id: number
+  upstream_key_name: string
+  upstream_key_status: ChannelAPIKeyStatus | string
+  upstream_key_group?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface DownstreamRemoteChannel {
+  id: number
+  name: string
+  type: number
+  status: number
+  models: string
+  group?: string
+  groups?: string[]
+  base_url?: string | null
+  balance: number
+  binding?: DownstreamKeyBinding | null
+}
+
+export interface DownstreamKeyOption {
+  upstream_channel_id: number
+  upstream_channel_name: string
+  upstream_type: ChannelType
+  key: ChannelAPIKey
+  bound_channel_count: number
+}
+
+export interface DownstreamKeyOptionsResponse {
+  items: DownstreamKeyOption[]
+  errors: Record<string, string>
+}
+
 export interface DownstreamSummary {
   user_count: number
   active_user_count: number
