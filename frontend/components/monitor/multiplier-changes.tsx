@@ -208,7 +208,7 @@ function MultiplierChangeRow({
   const isUp = delta.direction === "up"
   const visible = new Set(fields)
   const showTime = visible.has("relative_time") || visible.has("absolute_time")
-  const downstreamGroups = Array.from(new Set(item.bindings.flatMap((binding) => binding.groups)))
+  const downstreamGroups = Array.from(new Set((item.bindings ?? []).flatMap((binding) => binding.groups)))
 
   return (
     <li className={cn("flex items-start gap-2.5 sm:gap-3", compact ? "px-4 py-3" : "px-4 py-3.5 sm:px-6")}>
@@ -243,7 +243,7 @@ function MultiplierChangeRow({
         </div>
         {visible.has("downstream_channels") ? (
           <div className="mt-1 flex flex-wrap gap-1">
-            {item.bindings.length > 0 ? item.bindings.map((binding) => (
+            {(item.bindings ?? []).length > 0 ? (item.bindings ?? []).map((binding) => (
               <span key={binding.downstream_channel_id} className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                 {binding.downstream_channel_name}
               </span>

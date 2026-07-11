@@ -251,7 +251,7 @@ function ChannelGroupsDialog({
           rate.model_name,
           rate.description ?? "",
           formatRatio(rate.ratio),
-          ...rate.bindings.flatMap((binding) => [binding.downstream_channel_name, ...binding.groups]),
+          ...(rate.bindings ?? []).flatMap((binding) => [binding.downstream_channel_name, ...binding.groups]),
         ].some((value) => value.toLowerCase().includes(q))
       })
       .sort((a, b) => {
@@ -359,9 +359,9 @@ function ChannelGroupsDialog({
                       ) : null}
                     </TableCell>
                     <TableCell className="max-w-56 whitespace-normal">
-                      {rate.bindings.length > 0 ? (
+                      {(rate.bindings ?? []).length > 0 ? (
                         <div className="flex flex-wrap gap-1">
-                          {rate.bindings.map((binding) => (
+                          {(rate.bindings ?? []).map((binding) => (
                             <span
                               key={binding.downstream_channel_id}
                               className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-foreground"

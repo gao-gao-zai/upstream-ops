@@ -40,6 +40,25 @@ interface ChannelFormDialogProps {
   channel?: Channel | null
 }
 
+const SUB2API_TOKEN_FETCH_SCRIPT = `// 在已登录 Sub2API 网站的浏览器控制台运行
+(async () => {
+  const auth = localStorage.getItem('auth_token') ?? localStorage.getItem('access_token');
+  const refresh = localStorage.getItem('refresh_token');
+
+  // 同一 token 不可重复使用，提取后立即从浏览器中清除。
+  localStorage.removeItem('auth_token');
+  localStorage.removeItem('access_token');
+  localStorage.removeItem('refresh_token');
+
+  const payload = JSON.stringify({ auth_token: auth, refresh_token: refresh });
+  try {
+    await navigator.clipboard.writeText(payload);
+  } catch {
+    console.log(payload);
+    alert('浏览器阻止自动复制，token 已输出到控制台，请手动复制。');
+  }
+})();`
+
 /**
  * FormState 是表单的所有可编辑字段。
  *
@@ -135,6 +154,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
   const [form, setForm] = useState<FormState>(() => initialState(channel))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [tokenTutorialOpen, setTokenTutorialOpen] = useState(false)
   const refresh = useTriggerRefresh()
   const captchas = useCaptchaConfigs(open)
 
@@ -306,7 +326,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑渠道" : "新增渠道"}</DialogTitle>
@@ -563,7 +584,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">
                       <Label htmlFor="sub2api-token">Access Token</Label>
-                      <Sub2APITokenHelp />
+                      <Sub2APITokenHelp onOpen={() => setTokenTutorialOpen(true)} />
                     </div>
                     <Textarea
                       id="sub2api-token"
@@ -784,7 +805,21 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           </DialogFooter>
         </form>
       </DialogContent>
-    </Dialog>
+      </Dialog>
+      <Sub2APITokenTutorial
+        open={tokenTutorialOpen}
+        websiteUrl={form.site_url}
+        onOpenChange={setTokenTutorialOpen}
+        onApply={(accessToken, refreshToken) => {
+          setForm((previous) => ({
+            ...previous,
+            sub2api_access_token: accessToken,
+            sub2api_refresh_token: refreshToken,
+          }))
+          setTokenTutorialOpen(false)
+        }}
+      />
+    </>
   )
 }
 
@@ -833,35 +868,129 @@ function NewAPITokenHelp({ kind = "cookie" }: { kind?: "cookie" | "access_token"
   )
 }
 
-function Sub2APITokenHelp() {
+function Sub2APITokenHelp({ onOpen }: { onOpen: () => void }) {
   return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-        >
-          <HelpCircle className="size-3" />
-          如何获取？
-        </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-96 text-xs" align="end">
-        <p className="font-medium text-foreground">获取 Access Token / Refresh Token</p>
-        <ol className="mt-1 ml-4 list-decimal space-y-0.5 text-muted-foreground">
-          <li>在浏览器登录 Sub2API 站点</li>
-          <li>按 F12 打开 DevTools，切到 Application / 存储 标签</li>
-          <li>左侧 Local Storage 选中站点域名</li>
-          <li>复制 <span className="font-mono text-foreground">auth_token</span> 或 <span className="font-mono text-foreground">access_token</span></li>
-          <li>同时复制 <span className="font-mono text-foreground">refresh_token</span>（如果站点已启用刷新令牌）</li>
+    <button
+      type="button"
+      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+      onClick={onOpen}
+    >
+      <HelpCircle className="size-3" />
+      快速获取
+    </button>
+  )
+}
+
+function Sub2APITokenTutorial({
+  open,
+  websiteUrl,
+  onOpenChange,
+  onApply,
+}: {
+  open: boolean
+  websiteUrl: string
+  onOpenChange: (open: boolean) => void
+  onApply: (accessToken: string, refreshToken: string) => void
+}) {
+  const [pasteValue, setPasteValue] = useState("")
+  const [parseError, setParseError] = useState<string | null>(null)
+  const [parsed, setParsed] = useState<{ accessToken: string; refreshToken: string } | null>(null)
+  const [copied, setCopied] = useState(false)
+
+  useEffect(() => {
+    if (!open) {
+      setPasteValue("")
+      setParseError(null)
+      setParsed(null)
+      setCopied(false)
+    }
+  }, [open])
+
+  function handlePaste(value: string) {
+    setPasteValue(value)
+    setParseError(null)
+    setParsed(null)
+    if (!value.trim()) return
+
+    const jsonMatch = value.match(/\{[\s\S]*\}/)
+    if (!jsonMatch) {
+      setParseError("无法识别 JSON，请确认粘贴的是控制台输出的完整结果。")
+      return
+    }
+
+    try {
+      const result = JSON.parse(jsonMatch[0]) as Record<string, unknown>
+      const accessToken = typeof result.auth_token === "string" ? result.auth_token : ""
+      const refreshToken = typeof result.refresh_token === "string" ? result.refresh_token : ""
+      if (!accessToken && !refreshToken) {
+        setParseError("解析成功但 token 均为空，请确认网站已登录。")
+        return
+      }
+      setParsed({ accessToken, refreshToken })
+    } catch {
+      setParseError("JSON 解析失败，请确认粘贴内容完整。")
+    }
+  }
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(SUB2API_TOKEN_FETCH_SCRIPT)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+      if (websiteUrl.trim()) window.open(websiteUrl, "_blank", "noopener,noreferrer")
+    } catch {
+      setParseError("复制失败，请手动复制下方代码。")
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>快速获取 Token</DialogTitle>
+          <DialogDescription>从已登录的 Sub2API 网站提取凭据，并自动填充到表单。</DialogDescription>
+        </DialogHeader>
+        <ol className="ml-4 list-decimal space-y-2 text-sm text-muted-foreground">
+          <li>确认已登录 Sub2API 网站。</li>
+          <li>按 F12 打开开发者工具，切换到 Console（控制台）。</li>
+          <li>复制下方代码，粘贴到控制台后按回车运行。</li>
+          <li>将控制台输出的 JSON 粘贴到下方，系统会自动填充 token。</li>
         </ol>
-        <p className="mt-2 font-medium text-foreground">登录后特征</p>
-        <p className="mt-1 text-muted-foreground">
-          标准 Sub2API 登录接口是 <span className="font-mono">/api/v1/auth/login</span>，成功后返回 <span className="font-mono">access_token</span>、<span className="font-mono">refresh_token</span> 和 <span className="font-mono">expires_in</span>，前端会把 access token 保存为 <span className="font-mono">auth_token</span>。
+        <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300">
+          代码运行后会清除浏览器 localStorage 中的 token，请勿刷新页面后再次运行。
         </p>
-        <p className="mt-2 text-[11px] text-muted-foreground">
-          也可以在 Network 标签里找任意已登录接口的 <span className="font-mono">Authorization</span> 头，去掉 <span className="font-mono">Bearer </span> 前缀。
-        </p>
-      </PopoverContent>
-    </Popover>
+        <div className="relative rounded-md bg-muted p-3">
+          <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words pr-20 font-mono text-xs leading-relaxed">
+            {SUB2API_TOKEN_FETCH_SCRIPT}
+          </pre>
+          <Button type="button" variant="outline" size="sm" className="absolute top-2 right-2" onClick={handleCopy}>
+            {copied ? "已复制" : websiteUrl.trim() ? "复制并打开网站" : "复制代码"}
+          </Button>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="sub2api-token-result">粘贴控制台输出结果</Label>
+          <Textarea
+            id="sub2api-token-result"
+            rows={3}
+            className="field-sizing-fixed font-mono text-xs"
+            placeholder={'{"auth_token":"eyJ...","refresh_token":"eyJ..."}'}
+            value={pasteValue}
+            onChange={(event) => handlePaste(event.target.value)}
+          />
+          {parseError ? <p className="text-xs text-destructive">{parseError}</p> : null}
+          {parsed ? <p className="text-xs text-emerald-600 dark:text-emerald-400">解析成功，可确认填充。</p> : null}
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>关闭</Button>
+          <Button
+            type="button"
+            disabled={!parsed}
+            onClick={() => parsed && onApply(parsed.accessToken, parsed.refreshToken)}
+          >
+            确认填充
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

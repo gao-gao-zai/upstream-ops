@@ -156,11 +156,15 @@ func (r *Rates) ListRateGroups(scope RateScope) ([]RateGroupView, error) {
 	out := make([]RateGroupView, 0, len(snapshots))
 	for _, snapshot := range snapshots {
 		channel := channels[snapshot.ChannelID]
+		groupBindings := bindings[rateContextKey{snapshot.ChannelID, snapshot.ModelName}]
+		if groupBindings == nil {
+			groupBindings = make([]DownstreamBindingRef, 0)
+		}
 		out = append(out, RateGroupView{
 			RateSnapshot: snapshot,
 			UpstreamName: channel.Name,
 			UpstreamType: string(channel.Type),
-			Bindings:     bindings[rateContextKey{snapshot.ChannelID, snapshot.ModelName}],
+			Bindings:     groupBindings,
 		})
 	}
 	return out, nil
@@ -257,12 +261,16 @@ func (r *Rates) ListChangeViewsPage(channelID uint, scope RateScope, page, pageS
 		key := rateContextKey{log.ChannelID, log.ModelName}
 		channel := channels[log.ChannelID]
 		snapshot := snapshots[key]
+		changeBindings := bindings[key]
+		if changeBindings == nil {
+			changeBindings = make([]DownstreamBindingRef, 0)
+		}
 		view := RateChangeView{
 			RateChangeLog: log,
 			InitialRatio:  log.InitialRatio,
 			UpstreamName:  channel.Name,
 			UpstreamType:  string(channel.Type),
-			Bindings:      bindings[key],
+			Bindings:      changeBindings,
 		}
 		if snapshot.ID != 0 {
 			view.InitialRatio = snapshot.InitialRatio
