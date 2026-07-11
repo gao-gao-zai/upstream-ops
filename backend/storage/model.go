@@ -194,6 +194,11 @@ type Downstream struct {
 	UserID            string `gorm:"size:64;not null" json:"user_id"`
 	AccessTokenCipher string `gorm:"type:text;not null" json:"-"`
 	Enabled           bool   `gorm:"not null" json:"enabled"`
+	ExcludedUserIDs   string `gorm:"size:2048;not null;default:'[\"1\"]'" json:"-"`
+
+	ExcludePeriodConsumed bool `gorm:"not null;default:false" json:"exclude_period_consumed"`
+	ExcludeTotalBalance   bool `gorm:"not null;default:false" json:"exclude_total_balance"`
+	ExcludeTotalConsumed  bool `gorm:"not null;default:false" json:"exclude_total_consumed"`
 
 	RemoteVersion string     `gorm:"size:64" json:"remote_version,omitempty"`
 	RemoteRole    int        `json:"remote_role,omitempty"`

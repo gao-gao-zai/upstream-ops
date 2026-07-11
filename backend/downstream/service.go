@@ -25,11 +25,57 @@ type Service struct {
 }
 
 type SaveInput struct {
-	Name        string
-	SiteURL     string
-	UserID      string
-	AccessToken string
-	Enabled     bool
+	Name                  string
+	SiteURL               string
+	UserID                string
+	AccessToken           string
+	Enabled               bool
+	ExcludedUserIDs       []string
+	ExcludedUserIDsSet    bool
+	ExcludePeriodConsumed bool
+	ExcludeTotalBalance   bool
+	ExcludeTotalConsumed  bool
+}
+
+func defaultExcludedUserIDs() []string { return []string{"1"} }
+
+// DecodeExcludedUserIDs returns the configured downstream user exclusion list.
+// Empty legacy values are treated as the product default: user ID 1.
+func DecodeExcludedUserIDs(raw string) []string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultExcludedUserIDs()
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(value), &ids); err != nil {
+		ids = strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == '\t' || r == ' ' })
+	}
+	return normalizeExcludedUserIDs(ids, nil)
+}
+
+func normalizeExcludedUserIDs(ids []string, fallback []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 && fallback != nil {
+		return normalizeExcludedUserIDs(fallback, nil)
+	}
+	return out
+}
+
+func encodeExcludedUserIDs(ids []string) string {
+	data, _ := json.Marshal(normalizeExcludedUserIDs(ids, nil))
+	return string(data)
 }
 
 type ProbeResult struct {
@@ -181,9 +227,17 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encrypt downstream token: %w", err)
 		}
+		excludedUserIDs := defaultExcludedUserIDs()
+		if input.ExcludedUserIDsSet {
+			excludedUserIDs = normalizeExcludedUserIDs(input.ExcludedUserIDs, nil)
+		}
 		item = &storage.Downstream{
 			Name: name, Type: "newapi", SiteURL: siteURL, UserID: userID,
 			AccessTokenCipher: ciphertext, Enabled: input.Enabled,
+			ExcludedUserIDs:       encodeExcludedUserIDs(excludedUserIDs),
+			ExcludePeriodConsumed: input.ExcludePeriodConsumed,
+			ExcludeTotalBalance:   input.ExcludeTotalBalance,
+			ExcludeTotalConsumed:  input.ExcludeTotalConsumed,
 		}
 		if err := s.items.Create(item); err != nil {
 			return nil, err
@@ -197,6 +251,14 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	item.SiteURL = siteURL
 	item.UserID = userID
 	item.Enabled = input.Enabled
+	if input.ExcludedUserIDsSet {
+		item.ExcludedUserIDs = encodeExcludedUserIDs(input.ExcludedUserIDs)
+	} else if strings.TrimSpace(item.ExcludedUserIDs) == "" {
+		item.ExcludedUserIDs = encodeExcludedUserIDs(defaultExcludedUserIDs())
+	}
+	item.ExcludePeriodConsumed = input.ExcludePeriodConsumed
+	item.ExcludeTotalBalance = input.ExcludeTotalBalance
+	item.ExcludeTotalConsumed = input.ExcludeTotalConsumed
 	if token := strings.TrimSpace(input.AccessToken); token != "" {
 		ciphertext, err := s.cipher.Encrypt(token)
 		if err != nil {
@@ -266,14 +328,15 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 		return nil, errors.New("下游返回了无效的 quota_per_unit")
 	}
 
-	userCount, activeUserCount, balanceQuota, consumedQuota, err := s.aggregateUsers(ctx, item.SiteURL, item.UserID, token)
+	excludedUserIDs := excludedUserIDSet(DecodeExcludedUserIDs(item.ExcludedUserIDs))
+	userCount, activeUserCount, balanceQuota, consumedQuota, err := s.aggregateUsers(ctx, item.SiteURL, item.UserID, token, excludedUserIDs, item.ExcludeTotalBalance, item.ExcludeTotalConsumed)
 	if err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
 	periodStart := startOfPeriod(now, days)
-	periodQuota, err := s.periodConsumption(ctx, item.SiteURL, item.UserID, token, periodStart, now)
+	periodQuota, err := s.periodConsumption(ctx, item.SiteURL, item.UserID, token, periodStart, now, excludedUserIDs, item.ExcludePeriodConsumed)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +509,49 @@ func (s *Service) credentials() (*storage.Downstream, string, error) {
 	return item, token, nil
 }
 
-func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token string) (int, int, float64, float64, error) {
+func excludedUserIDSet(ids []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	return out
+}
+
+func isExcludedUser(raw json.RawMessage, excluded map[string]struct{}) bool {
+	if len(excluded) == 0 || len(raw) == 0 {
+		return false
+	}
+	id := normalizeRemoteUserID(raw)
+	if id == "" {
+		return false
+	}
+	_, ok := excluded[id]
+	return ok
+}
+
+func normalizeRemoteUserID(raw json.RawMessage) string {
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var integer int64
+	if err := json.Unmarshal(raw, &integer); err == nil {
+		return strconv.FormatInt(integer, 10)
+	}
+	var number float64
+	if err := json.Unmarshal(raw, &number); err == nil {
+		if number == float64(int64(number)) {
+			return strconv.FormatInt(int64(number), 10)
+		}
+		return strconv.FormatFloat(number, 'f', -1, 64)
+	}
+	return ""
+}
+
+func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token string, excluded map[string]struct{}, excludeBalance, excludeConsumed bool) (int, int, float64, float64, error) {
 	const pageSize = 100
 	var total, active int
 	var balanceQuota, consumedQuota float64
@@ -458,9 +563,10 @@ func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token str
 		var response struct {
 			Data struct {
 				Items []struct {
-					Quota     float64 `json:"quota"`
-					UsedQuota float64 `json:"used_quota"`
-					Status    int     `json:"status"`
+					ID        json.RawMessage `json:"id"`
+					Quota     float64         `json:"quota"`
+					UsedQuota float64         `json:"used_quota"`
+					Status    int             `json:"status"`
 				} `json:"items"`
 				Total int `json:"total"`
 			} `json:"data"`
@@ -472,8 +578,13 @@ func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token str
 			total = response.Data.Total
 		}
 		for _, user := range response.Data.Items {
-			balanceQuota += user.Quota
-			consumedQuota += user.UsedQuota
+			excludedUser := isExcludedUser(user.ID, excluded)
+			if !excludeBalance || !excludedUser {
+				balanceQuota += user.Quota
+			}
+			if !excludeConsumed || !excludedUser {
+				consumedQuota += user.UsedQuota
+			}
 			if user.Status == 1 {
 				active++
 			}
@@ -485,7 +596,10 @@ func (s *Service) aggregateUsers(ctx context.Context, siteURL, userID, token str
 	return total, active, balanceQuota, consumedQuota, nil
 }
 
-func (s *Service) periodConsumption(ctx context.Context, siteURL, userID, token string, start, end time.Time) (float64, error) {
+func (s *Service) periodConsumption(ctx context.Context, siteURL, userID, token string, start, end time.Time, excluded map[string]struct{}, excludeUsers bool) (float64, error) {
+	if excludeUsers && len(excluded) > 0 {
+		return s.periodConsumptionFromLogs(ctx, siteURL, userID, token, start, end, excluded)
+	}
 	query := url.Values{}
 	query.Set("type", "0")
 	query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
@@ -503,6 +617,44 @@ func (s *Service) periodConsumption(ctx context.Context, siteURL, userID, token 
 		return 0, fmt.Errorf("解析下游周期消费失败: %w", err)
 	}
 	return response.Data.Quota, nil
+}
+
+func (s *Service) periodConsumptionFromLogs(ctx context.Context, siteURL, userID, token string, start, end time.Time, excluded map[string]struct{}) (float64, error) {
+	const pageSize = 100
+	var totalQuota float64
+	for page := 1; ; page++ {
+		query := url.Values{}
+		query.Set("p", strconv.Itoa(page))
+		query.Set("page_size", strconv.Itoa(pageSize))
+		query.Set("type", "0")
+		query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
+		query.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
+		body, err := s.get(ctx, siteURL+"/api/log/?"+query.Encode(), userID, token)
+		if err != nil {
+			return 0, fmt.Errorf("读取下游周期消费日志失败: %w", err)
+		}
+		var response struct {
+			Data struct {
+				Items []struct {
+					UserID json.RawMessage `json:"user_id"`
+					Quota  float64         `json:"quota"`
+				} `json:"items"`
+				Total int `json:"total"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return 0, fmt.Errorf("解析下游周期消费日志失败: %w", err)
+		}
+		for _, item := range response.Data.Items {
+			if !isExcludedUser(item.UserID, excluded) {
+				totalQuota += item.Quota
+			}
+		}
+		if len(response.Data.Items) == 0 || len(response.Data.Items) < pageSize || (response.Data.Total > 0 && page*pageSize >= response.Data.Total) {
+			break
+		}
+	}
+	return totalQuota, nil
 }
 
 func (s *Service) channelCount(ctx context.Context, siteURL, userID, token, status string) (int, error) {

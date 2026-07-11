@@ -340,6 +340,10 @@ export interface Downstream {
   site_url: string
   user_id: string
   enabled: boolean
+  excluded_user_ids: string[]
+  exclude_period_consumed: boolean
+  exclude_total_balance: boolean
+  exclude_total_consumed: boolean
   has_access_token: boolean
   remote_version?: string
   remote_role?: number

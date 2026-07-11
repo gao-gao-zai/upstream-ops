@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  SlidersHorizontal,
   Trash2,
   Unlink,
   XCircle,
@@ -40,6 +41,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import {
   Table,
   TableBody,
@@ -67,6 +69,10 @@ interface FormState {
   user_id: string
   access_token: string
   enabled: boolean
+  excluded_user_ids: string
+  exclude_period_consumed: boolean
+  exclude_total_balance: boolean
+  exclude_total_consumed: boolean
 }
 
 const emptyForm: FormState = {
@@ -75,6 +81,10 @@ const emptyForm: FormState = {
   user_id: "",
   access_token: "",
   enabled: true,
+  excluded_user_ids: "1",
+  exclude_period_consumed: false,
+  exclude_total_balance: false,
+  exclude_total_consumed: false,
 }
 
 type KeyStatusFilter = "all" | "active" | "abnormal"
@@ -139,6 +149,18 @@ function downstreamChannelGroups(channel: DownstreamRemoteChannel) {
   return groups
 }
 
+function parseExcludedUserIDs(value: string) {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const item of value.split(/[\s,，]+/)) {
+    const id = item.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
+}
+
 export default function DownstreamPage() {
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [item, setItem] = useState<Downstream | null>(null)
@@ -155,6 +177,7 @@ export default function DownstreamPage() {
   const [keySearch, setKeySearch] = useState("")
   const [keyStatus, setKeyStatus] = useState<KeyStatusFilter>("all")
   const [bindingSaving, setBindingSaving] = useState(false)
+  const [statsSheetOpen, setStatsSheetOpen] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -167,6 +190,10 @@ export default function DownstreamPage() {
         user_id: data.user_id,
         access_token: "",
         enabled: data.enabled,
+        excluded_user_ids: (data.excluded_user_ids ?? ["1"]).join("\n"),
+        exclude_period_consumed: data.exclude_period_consumed,
+        exclude_total_balance: data.exclude_total_balance,
+        exclude_total_consumed: data.exclude_total_consumed,
       } : emptyForm)
       if (!data?.enabled) {
         setChannels([])
@@ -269,27 +296,45 @@ export default function DownstreamPage() {
     return groups
   }, [filteredOptions])
 
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  const excludedUserIDs = useMemo(() => parseExcludedUserIDs(form.excluded_user_ids), [form.excluded_user_ids])
+  const excludedMetricLabels = useMemo(() => {
+    const labels: string[] = []
+    if (form.exclude_period_consumed) labels.push("今日消费")
+    if (form.exclude_total_balance) labels.push("用户总额度")
+    if (form.exclude_total_consumed) labels.push("累计消费")
+    return labels
+  }, [form.exclude_period_consumed, form.exclude_total_balance, form.exclude_total_consumed])
+
+  async function persist() {
     if (!item && !form.access_token.trim()) {
       toast.error("首次保存必须填写系统访问令牌")
-      return
+      return false
     }
     setSaving(true)
     try {
       const saved = await apiFetch<Downstream>("/downstream", {
         method: "PUT",
-        body: JSON.stringify(form),
+        body: JSON.stringify({
+          ...form,
+          excluded_user_ids: parseExcludedUserIDs(form.excluded_user_ids),
+        }),
       })
       setItem(saved)
       setForm((current) => ({ ...current, access_token: "" }))
       toast.success("下游配置已保存")
       if (saved.enabled) await loadBindings()
+      return true
     } catch (error) {
       toast.error((error as Error).message || "保存下游配置失败")
+      return false
     } finally {
       setSaving(false)
     }
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    await persist()
   }
 
   async function testConnection() {
@@ -444,6 +489,22 @@ export default function DownstreamPage() {
               <div className="space-y-1.5">
                 <Label htmlFor="downstream-token">系统访问令牌</Label>
                 <Input id="downstream-token" type="password" autoComplete="new-password" placeholder={item?.has_access_token ? "留空表示不修改" : "填写 Root 用户的系统访问令牌"} value={form.access_token} onChange={(event) => setForm({ ...form, access_token: event.target.value })} />
+              </div>
+              <div className="flex flex-col gap-3 rounded-md border border-border px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <SlidersHorizontal className="size-3.5 text-muted-foreground" />
+                    <Label className="text-sm">统计口径</Label>
+                  </div>
+                  <p className="mt-1 truncate text-xs text-muted-foreground">
+                    {excludedUserIDs.length > 0 ? `排除 ${excludedUserIDs.length} 个用户` : "未设置排除用户"}
+                    {excludedMetricLabels.length > 0 ? ` · ${excludedMetricLabels.join("、")}` : " · 未应用到统计项"}
+                  </p>
+                </div>
+                <Button type="button" variant="outline" size="sm" onClick={() => setStatsSheetOpen(true)}>
+                  <SlidersHorizontal className="size-3.5" />
+                  编辑
+                </Button>
               </div>
               <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
                 <Label htmlFor="downstream-enabled">启用下游</Label>
@@ -603,6 +664,66 @@ export default function DownstreamPage() {
           )}
         </CardContent>
       </Card>
+
+      <Sheet open={statsSheetOpen} onOpenChange={setStatsSheetOpen}>
+        <SheetContent className="w-full sm:max-w-md">
+          <SheetHeader>
+            <SheetTitle>统计口径</SheetTitle>
+            <SheetDescription>维护下游统计时需要排除的用户，并选择应用到哪些指标。</SheetDescription>
+          </SheetHeader>
+
+          <div className="space-y-4 px-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="downstream-excluded-users">排除用户 ID</Label>
+              <Textarea
+                id="downstream-excluded-users"
+                className="min-h-32 resize-y font-mono text-sm"
+                placeholder="1"
+                value={form.excluded_user_ids}
+                onChange={(event) => setForm({ ...form, excluded_user_ids: event.target.value })}
+              />
+              <p className="text-xs text-muted-foreground">支持换行、空格或逗号分隔。</p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border px-3 py-2.5">
+                <div>
+                  <Label htmlFor="downstream-exclude-period">今日消费</Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">首页下游消费卡片的当前周期消费。</p>
+                </div>
+                <Switch id="downstream-exclude-period" checked={form.exclude_period_consumed} onCheckedChange={(exclude_period_consumed) => setForm({ ...form, exclude_period_consumed })} />
+              </div>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border px-3 py-2.5">
+                <div>
+                  <Label htmlFor="downstream-exclude-balance">用户总额度</Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">下游用户剩余额度汇总。</p>
+                </div>
+                <Switch id="downstream-exclude-balance" checked={form.exclude_total_balance} onCheckedChange={(exclude_total_balance) => setForm({ ...form, exclude_total_balance })} />
+              </div>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border px-3 py-2.5">
+                <div>
+                  <Label htmlFor="downstream-exclude-consumed">累计消费</Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">下游用户历史已用额度汇总。</p>
+                </div>
+                <Switch id="downstream-exclude-consumed" checked={form.exclude_total_consumed} onCheckedChange={(exclude_total_consumed) => setForm({ ...form, exclude_total_consumed })} />
+              </div>
+            </div>
+          </div>
+
+          <SheetFooter>
+            <Button
+              type="button"
+              onClick={async () => {
+                if (await persist()) setStatsSheetOpen(false)
+              }}
+              disabled={saving || testing}
+            >
+              {saving ? <Loader2 className="animate-spin" /> : <Save />}
+              保存统计口径
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       <Sheet open={selectorOpen} onOpenChange={setSelectorOpen}>
         <SheetContent className="w-full sm:max-w-2xl">

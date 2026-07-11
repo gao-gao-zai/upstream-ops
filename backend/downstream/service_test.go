@@ -115,6 +115,87 @@ func TestSaveAndProbeSingletonDownstream(t *testing.T) {
 	}
 }
 
+func TestSummaryExcludesConfiguredUsers(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql db: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	cipher, err := crypto.NewCipher("test-secret")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":500000}}`))
+		case "/api/user/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"items": []any{
+						map[string]any{"id": 1, "quota": 500000, "used_quota": 250000, "status": 1},
+						map[string]any{"id": 2, "quota": 1000000, "used_quota": 1500000, "status": 1},
+					},
+					"total": 2,
+				},
+			})
+		case "/api/log/":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"items": []any{
+						map[string]any{"user_id": 1, "quota": 1000000},
+						map[string]any{"user_id": 2, "quota": 1500000},
+					},
+					"total": 2,
+				},
+			})
+		case "/api/channel/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"items": []any{}, "total": 0}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	svc := NewService(storage.NewDownstreams(db), cipher)
+	if _, err := svc.Save(SaveInput{
+		Name: "downstream", SiteURL: server.URL, UserID: "1", AccessToken: "root-token", Enabled: true,
+		ExcludedUserIDs: []string{"1"}, ExcludedUserIDsSet: true,
+		ExcludePeriodConsumed: true, ExcludeTotalBalance: true, ExcludeTotalConsumed: true,
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+
+	summary, err := svc.Summary(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if summary.TotalBalance != 2 || summary.TotalConsumed != 3 || summary.PeriodConsumed != 3 {
+		t.Fatalf("summary money = %#v", summary)
+	}
+	if summary.UserCount != 2 || summary.ActiveUserCount != 2 {
+		t.Fatalf("summary users = %#v", summary)
+	}
+
+	item, err := svc.Get()
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !reflect.DeepEqual(DecodeExcludedUserIDs(item.ExcludedUserIDs), []string{"1"}) {
+		t.Fatalf("excluded user ids = %q", item.ExcludedUserIDs)
+	}
+}
+
 func TestListChannelsParsesRemoteGroups(t *testing.T) {
 	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "test.db")})
 	if err != nil {

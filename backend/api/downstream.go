@@ -13,24 +13,37 @@ import (
 )
 
 type downstreamInput struct {
-	Name        string `json:"name" binding:"required"`
-	SiteURL     string `json:"site_url" binding:"required"`
-	UserID      string `json:"user_id" binding:"required"`
-	AccessToken string `json:"access_token"`
-	Enabled     bool   `json:"enabled"`
+	Name                  string   `json:"name" binding:"required"`
+	SiteURL               string   `json:"site_url" binding:"required"`
+	UserID                string   `json:"user_id" binding:"required"`
+	AccessToken           string   `json:"access_token"`
+	Enabled               bool     `json:"enabled"`
+	ExcludedUserIDs       []string `json:"excluded_user_ids"`
+	ExcludePeriodConsumed bool     `json:"exclude_period_consumed"`
+	ExcludeTotalBalance   bool     `json:"exclude_total_balance"`
+	ExcludeTotalConsumed  bool     `json:"exclude_total_consumed"`
 }
 
 type downstreamOutput struct {
 	storage.Downstream
-	HasAccessToken bool `json:"has_access_token"`
+	HasAccessToken  bool     `json:"has_access_token"`
+	ExcludedUserIDs []string `json:"excluded_user_ids"`
+}
+
+func makeDownstreamOutput(item *storage.Downstream) downstreamOutput {
+	return downstreamOutput{
+		Downstream:      *item,
+		HasAccessToken:  item.AccessTokenCipher != "",
+		ExcludedUserIDs: downstream.DecodeExcludedUserIDs(item.ExcludedUserIDs),
+	}
 }
 
 type downstreamKeyOption struct {
-	UpstreamChannelID   uint   `json:"upstream_channel_id"`
-	UpstreamChannelName string `json:"upstream_channel_name"`
-	UpstreamType        string `json:"upstream_type"`
+	UpstreamChannelID   uint             `json:"upstream_channel_id"`
+	UpstreamChannelName string           `json:"upstream_channel_name"`
+	UpstreamType        string           `json:"upstream_type"`
 	Key                 connector.APIKey `json:"key"`
-	BoundChannelCount   int64  `json:"bound_channel_count"`
+	BoundChannelCount   int64            `json:"bound_channel_count"`
 }
 
 type downstreamBindingInput struct {
@@ -53,7 +66,7 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": downstreamOutput{Downstream: *item, HasAccessToken: item.AccessTokenCipher != ""}})
+		c.JSON(http.StatusOK, gin.H{"data": makeDownstreamOutput(item)})
 	})
 	g.PUT("/downstream", func(c *gin.Context) {
 		var input downstreamInput
@@ -64,12 +77,16 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		item, err := d.DownstreamSvc.Save(downstream.SaveInput{
 			Name: input.Name, SiteURL: input.SiteURL, UserID: input.UserID,
 			AccessToken: input.AccessToken, Enabled: input.Enabled,
+			ExcludedUserIDs: input.ExcludedUserIDs, ExcludedUserIDsSet: true,
+			ExcludePeriodConsumed: input.ExcludePeriodConsumed,
+			ExcludeTotalBalance:   input.ExcludeTotalBalance,
+			ExcludeTotalConsumed:  input.ExcludeTotalConsumed,
 		})
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": downstreamOutput{Downstream: *item, HasAccessToken: true}})
+		c.JSON(http.StatusOK, gin.H{"data": makeDownstreamOutput(item)})
 	})
 	g.DELETE("/downstream", func(c *gin.Context) {
 		if err := d.DownstreamSvc.Delete(); err != nil {
