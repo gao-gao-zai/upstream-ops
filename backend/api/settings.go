@@ -9,6 +9,7 @@ import (
 
 type settingsConfigView struct {
 	App           config.AppConfig           `json:"app"`
+	Display       config.DisplayConfig       `json:"display"`
 	Auth          config.AuthConfig          `json:"auth"`
 	Scheduler     config.SchedulerConfig     `json:"scheduler"`
 	Notifications config.NotificationsConfig `json:"notifications"`
@@ -18,6 +19,7 @@ type settingsConfigView struct {
 
 type settingsConfigInput struct {
 	App           config.AppConfig           `json:"app" binding:"required"`
+	Display       config.DisplayConfig       `json:"display"`
 	Auth          config.AuthConfig          `json:"auth" binding:"required"`
 	Scheduler     config.SchedulerConfig     `json:"scheduler" binding:"required"`
 	Notifications config.NotificationsConfig `json:"notifications" binding:"required"`
@@ -44,6 +46,7 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 			"config_path": d.Runtime.ConfigPath(),
 			"config": settingsConfigView{
 				App:           cfg.App,
+				Display:       cfg.Display,
 				Auth:          cfg.Auth,
 				Scheduler:     cfg.Scheduler,
 				Notifications: cfg.Notifications,
@@ -70,6 +73,7 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 
 	cfg.App.Title = in.App.Title
 	cfg.App.NotificationPrefix = in.App.NotificationPrefix
+	cfg.Display = in.Display.WithDefaults()
 	cfg.Auth = in.Auth
 	cfg.Scheduler = in.Scheduler
 	cfg.Notifications = in.Notifications

@@ -13,6 +13,7 @@ import (
 
 type Config struct {
 	App           AppConfig           `mapstructure:"app" yaml:"app" json:"app"`
+	Display       DisplayConfig       `mapstructure:"display" yaml:"display" json:"display"`
 	Server        ServerConfig        `mapstructure:"server" yaml:"server" json:"server"`
 	Database      DatabaseConfig      `mapstructure:"database" yaml:"database" json:"database"`
 	Security      SecurityConfig      `mapstructure:"security" yaml:"security" json:"security"`
@@ -27,6 +28,25 @@ type Config struct {
 type AppConfig struct {
 	Title              string `mapstructure:"title" yaml:"title" json:"title"`
 	NotificationPrefix string `mapstructure:"notificationPrefix" yaml:"notificationPrefix" json:"notificationPrefix"`
+}
+
+type DisplayConfig struct {
+	RateChangesScope string `mapstructure:"rateChangesScope" yaml:"rateChangesScope" json:"rateChangesScope"`
+	ChannelRateScope string `mapstructure:"channelRateScope" yaml:"channelRateScope" json:"channelRateScope"`
+}
+
+func (d DisplayConfig) WithDefaults() DisplayConfig {
+	if scope, err := storage.ParseRateScope(d.RateChangesScope); err == nil {
+		d.RateChangesScope = string(scope)
+	} else {
+		d.RateChangesScope = string(storage.RateScopeAll)
+	}
+	if scope, err := storage.ParseRateScope(d.ChannelRateScope); err == nil {
+		d.ChannelRateScope = string(scope)
+	} else {
+		d.ChannelRateScope = string(storage.RateScopeAll)
+	}
+	return d
 }
 
 type ServerConfig struct {
@@ -240,6 +260,7 @@ func load(path string, withEnv bool) (*Config, string, error) {
 		return nil, "", fmt.Errorf("unmarshal config: %w", err)
 	}
 	cfg.Upstream = cfg.Upstream.WithDefaults()
+	cfg.Display = cfg.Display.WithDefaults()
 	return cfg, v.ConfigFileUsed(), nil
 }
 
@@ -289,6 +310,8 @@ func configSearchPaths() []string {
 func setDefaults(v *viper.Viper) {
 	v.SetDefault("app.title", "UpstreamOps")
 	v.SetDefault("app.notificationPrefix", "[AI 聚合监控] ")
+	v.SetDefault("display.rateChangesScope", string(storage.RateScopeAll))
+	v.SetDefault("display.channelRateScope", string(storage.RateScopeAll))
 
 	v.SetDefault("server.port", 8418)
 	v.SetDefault("server.mode", "debug")

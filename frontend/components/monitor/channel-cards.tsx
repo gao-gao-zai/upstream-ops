@@ -51,7 +51,7 @@ import { Input } from "@/components/ui/input"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
-import { useChannels, useChannelsPage, useChannelRates, useRateGroups } from "@/lib/queries"
+import { useChannels, useChannelsPage, useRateGroups, useSystemConfig } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, decimal, formatRatio, money, relativeTime } from "@/lib/format"
@@ -65,7 +65,6 @@ import { ChannelAPIKeysDialog } from "@/components/monitor/channel-api-keys-dial
 import {
   ChannelSubscriptionUsageMetricTiles,
 } from "@/components/monitor/channel-subscription-usage-dialog"
-import { RateScopeControl } from "@/components/monitor/rate-view-controls"
 
 type Status = "healthy" | "low" | "failed" | "idle"
 type ChannelPageSize = 9 | 18 | 36 | 72 | 81 | "all"
@@ -120,10 +119,9 @@ function ratioTone(r: number): string {
   return "bg-muted text-foreground ring-border"
 }
 
-/** InlineRates 在渠道卡片内部展示当前所有分组倍率，默认 2 行折叠 + 展开按钮。 */
-function InlineRates({ channelID }: { channelID: number }) {
-  const { data, loading } = useChannelRates(channelID)
-  const rates = [...(data ?? [])].sort((a, b) => a.ratio - b.ratio)
+/** InlineRates 在渠道卡片内部展示配置范围内的分组倍率，默认 2 行折叠 + 展开按钮。 */
+function InlineRates({ rates: sourceRates, loading }: { rates: RateSnapshot[]; loading: boolean }) {
+  const rates = [...sourceRates].sort((a, b) => a.ratio - b.ratio)
   const [expanded, setExpanded] = useState(false)
   const [hasOverflow, setHasOverflow] = useState(false)
   const chipBoxRef = useRef<HTMLDivElement>(null)
@@ -222,23 +220,16 @@ function InlineRates({ channelID }: { channelID: number }) {
 function ChannelGroupsDialog({
   open,
   onOpenChange,
+  scope,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  scope: RateScope
 }) {
   const [query, setQuery] = useState("")
   const [sortMode, setSortMode] = useState<GroupSortMode>("channel-asc")
-  const [scope, setScope] = useState<RateScope>(() => {
-    if (typeof window === "undefined") return "all"
-    const saved = window.localStorage.getItem("rate-groups.scope")
-    return saved === "with_key" || saved === "bound" ? saved : "all"
-  })
   const result = useRateGroups(scope)
   const rows = result.data ?? []
-
-  useEffect(() => {
-    window.localStorage.setItem("rate-groups.scope", scope)
-  }, [scope])
 
   const filteredRows = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -300,8 +291,6 @@ function ChannelGroupsDialog({
             </SelectContent>
           </Select>
         </div>
-
-        <RateScopeControl value={scope} onValueChange={setScope} />
 
         <ScrollArea className="h-[60vh] rounded-md border">
           <Table className="text-xs">
@@ -501,6 +490,18 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
 
 export function ChannelCards() {
   const { data: channels, loading: channelsLoading } = useChannels()
+  const config = useSystemConfig()
+  const channelRateScope = config.data?.config.display?.channelRateScope ?? "all"
+  const channelRates = useRateGroups(channelRateScope)
+  const ratesByChannel = useMemo(() => {
+    const grouped = new Map<number, RateSnapshot[]>()
+    for (const rate of channelRates.data ?? []) {
+      const list = grouped.get(rate.channel_id) ?? []
+      list.push(rate)
+      grouped.set(rate.channel_id, list)
+    }
+    return grouped
+  }, [channelRates.data])
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<ChannelPageSize>(9)
   const pageQuery = useChannelsPage(page, pageSize === "all" ? -1 : pageSize)
@@ -876,7 +877,7 @@ export function ChannelCards() {
                     ) : null}
                   </div>
 
-                  <InlineRates channelID={c.id} />
+                  <InlineRates rates={ratesByChannel.get(c.id) ?? []} loading={channelRates.loading} />
 
                   <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <Button
@@ -1129,6 +1130,7 @@ export function ChannelCards() {
       <ChannelGroupsDialog
         open={groupsOpen}
         onOpenChange={setGroupsOpen}
+        scope={channelRateScope}
       />
 
       <ChannelRedeemDialog

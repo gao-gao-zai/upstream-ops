@@ -302,8 +302,14 @@ export interface SystemUpstreamConfig {
   userAgent: string
 }
 
+export interface SystemDisplayConfig {
+  rateChangesScope: RateScope
+  channelRateScope: RateScope
+}
+
 export interface SystemConfig {
   app: AppConfig
+  display: SystemDisplayConfig
   auth: SystemAuthConfig
   scheduler: SystemSchedulerConfig
   notifications: SystemNotificationsConfig

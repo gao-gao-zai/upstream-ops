@@ -10,8 +10,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import type { RateScope } from "@/lib/api-types"
 
 export type RateChangeField =
   | "absolute_time"
@@ -42,32 +40,6 @@ const fieldLabels: Record<RateChangeField, string> = {
   upstream_group: "上游分组名",
   downstream_channels: "下游渠道名",
   downstream_channel_groups: "下游渠道分组",
-}
-
-export function RateScopeControl({
-  value,
-  onValueChange,
-}: {
-  value: RateScope
-  onValueChange: (value: RateScope) => void
-}) {
-  return (
-    <ToggleGroup
-      type="single"
-      variant="outline"
-      size="sm"
-      value={value}
-      onValueChange={(next) => {
-        if (next) onValueChange(next as RateScope)
-      }}
-      aria-label="倍率分组范围"
-      className="max-w-full"
-    >
-      <ToggleGroupItem value="all" className="h-7 px-2 text-[11px]">全部</ToggleGroupItem>
-      <ToggleGroupItem value="with_key" className="h-7 px-2 text-[11px]">有密钥</ToggleGroupItem>
-      <ToggleGroupItem value="bound" className="h-7 px-2 text-[11px]">已绑定下游</ToggleGroupItem>
-    </ToggleGroup>
-  )
 }
 
 export function RateChangeFieldMenu({

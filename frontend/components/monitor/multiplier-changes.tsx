@@ -12,25 +12,21 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { apiFetch } from "@/lib/api"
-import type { RateChangeLog, RateChangeLogPage, RateScope } from "@/lib/api-types"
+import type { RateChangeLog, RateChangeLogPage } from "@/lib/api-types"
 import { absoluteTime, channelTypeLabel, formatRatio, ratioDelta, relativeTime } from "@/lib/format"
-import { useRateChanges } from "@/lib/queries"
+import { useRateChanges, useSystemConfig } from "@/lib/queries"
 import { cn } from "@/lib/utils"
 import {
   defaultRateChangeFields,
   RateChangeFieldMenu,
-  RateScopeControl,
   type RateChangeField,
 } from "@/components/monitor/rate-view-controls"
 
 const DIALOG_SIZE = 20
 
 export function MultiplierChanges() {
-  const [scope, setScope] = useState<RateScope>(() => {
-    if (typeof window === "undefined") return "all"
-    const saved = window.localStorage.getItem("rate-changes.scope")
-    return saved === "with_key" || saved === "bound" ? saved : "all"
-  })
+  const config = useSystemConfig()
+  const scope = config.data?.config.display?.rateChangesScope ?? "all"
   const [fields, setFields] = useState<RateChangeField[]>(() => {
     if (typeof window === "undefined") return defaultRateChangeFields
     try {
@@ -52,10 +48,6 @@ export function MultiplierChanges() {
 
   const preview = useRateChanges(1, 10, undefined, scope)
   const items = preview.data?.items ?? []
-
-  useEffect(() => {
-    window.localStorage.setItem("rate-changes.scope", scope)
-  }, [scope])
 
   useEffect(() => {
     window.localStorage.setItem("rate-changes.fields.v1", JSON.stringify(fields))
@@ -112,7 +104,7 @@ export function MultiplierChanges() {
   return (
     <>
       <Card className="min-h-0 overflow-hidden border border-border shadow-none lg:h-100">
-        <CardHeader className="flex shrink-0 flex-col gap-2 px-4 pb-2 sm:px-6">
+        <CardHeader className="flex shrink-0 px-4 pb-2 sm:px-6">
           <div className="flex w-full items-center justify-between gap-2">
           <CardTitle className="text-base font-semibold">{"最近倍率变动"}</CardTitle>
           <div className="flex items-center gap-3">
@@ -123,7 +115,6 @@ export function MultiplierChanges() {
             </Button>
           </div>
           </div>
-          <RateScopeControl value={scope} onValueChange={setScope} />
         </CardHeader>
         <CardContent className="min-h-0 flex-1 px-0">
           {preview.loading ? (
@@ -150,7 +141,6 @@ export function MultiplierChanges() {
               <RateChangeFieldMenu value={fields} onChange={setFields} />
             </div>
           </DialogHeader>
-          <RateScopeControl value={scope} onValueChange={setScope} />
           <div
             className="max-h-[60vh] overflow-y-auto rounded-md border border-border"
             onScroll={(e) => {

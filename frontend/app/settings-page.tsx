@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   Bell,
@@ -56,6 +56,21 @@ function num(v: string) {
   return Number(v || 0);
 }
 
+function stableStringify(value: unknown) {
+  return JSON.stringify(value);
+}
+
+function runtimeConfigSnapshot(config: SystemConfig) {
+  return stableStringify({
+    app: config.app,
+    auth: config.auth,
+    scheduler: config.scheduler,
+    notifications: config.notifications,
+    proxy: config.proxy,
+    upstream: config.upstream,
+  });
+}
+
 interface ProxyTestResult {
   ok: boolean;
   latency_ms: number;
@@ -104,6 +119,39 @@ export default function SettingsPage() {
       setVersionInfo(appVersion.data);
     }
   }, [appVersion.data]);
+
+  const savedConfig = query.data?.config ?? null;
+  const formDirty = useMemo(
+    () =>
+      form && savedConfig
+        ? stableStringify(form) !== stableStringify(savedConfig)
+        : false,
+    [form, savedConfig],
+  );
+  const formHasPendingRuntimeChanges = useMemo(
+    () =>
+      form && savedConfig
+        ? runtimeConfigSnapshot(form) !== runtimeConfigSnapshot(savedConfig)
+        : false,
+    [form, savedConfig],
+  );
+  const statusTone = formDirty
+    ? "border-amber-300 bg-amber-50 text-amber-900"
+    : configSavedPendingApply
+      ? "border-sky-300 bg-sky-50 text-sky-900"
+      : "border-emerald-200 bg-emerald-50 text-emerald-900";
+  const statusTitle = formDirty
+    ? "当前配置未保存"
+    : configSavedPendingApply
+      ? "配置已保存，待应用"
+      : "当前配置已保存";
+  const statusDescription = formDirty
+    ? configSavedPendingApply
+      ? "页面上有修改尚未写入配置文件；保存后仍需点击应用让运行时配置生效。"
+      : "页面上有修改尚未写入配置文件。"
+    : configSavedPendingApply
+      ? "运行时配置已写入文件，点击应用后立即生效。"
+      : "没有未保存的修改。显示范围等页面配置保存后会直接按文件刷新。";
 
   if (query.loading && !form) {
     return (
@@ -215,7 +263,13 @@ export default function SettingsPage() {
         body: JSON.stringify(form),
       });
       toast.success("已写入配置文件");
-      setConfigSavedPendingApply(true);
+      setConfigSavedPendingApply(
+        (pending) => pending || formHasPendingRuntimeChanges,
+      );
+      query.setData({
+        config_path: query.data?.config_path ?? "",
+        config: form,
+      });
       query.refetch();
       refresh();
     } catch (err) {
@@ -302,6 +356,36 @@ export default function SettingsPage() {
           配置文件路径：{query.data?.config_path ?? "—"}
         </p>
       </header>
+
+      <div
+        className={cn(
+          "sticky top-16 z-10 flex flex-col gap-3 rounded-md border px-3 py-2 shadow-sm backdrop-blur sm:flex-row sm:items-center sm:justify-between",
+          statusTone,
+        )}
+      >
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-sm font-semibold">{statusTitle}</p>
+          <p className="text-xs leading-5">{statusDescription}</p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            onClick={handleSave}
+            disabled={saving || applying || !formDirty}
+          >
+            {saving ? "保存中..." : "保存"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            className="bg-background"
+            onClick={handleApply}
+            disabled={saving || applying || formDirty || !configSavedPendingApply}
+          >
+            {applying ? "应用中..." : "应用"}
+          </Button>
+        </div>
+      </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <TabsList className="h-auto w-full justify-start rounded-2xl border border-border bg-muted/40 p-1">
@@ -398,6 +482,75 @@ export default function SettingsPage() {
                         )
                       }
                     />
+                  </Field>
+                </div>
+              </SectionCard>
+
+              <SectionCard
+                icon={<MonitorCog className="size-4 text-cyan-600" />}
+                title="主页显示"
+                description="统一控制主页倍率数据的显示范围。"
+              >
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Field
+                    label="最近倍率变动"
+                    description="应用于主页预览和查看更多列表。"
+                  >
+                    <Select
+                      value={form.display.rateChangesScope}
+                      onValueChange={(value) =>
+                        setForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                display: {
+                                  ...prev.display,
+                                  rateChangesScope: value as SystemConfig["display"]["rateChangesScope"],
+                                },
+                              }
+                            : prev,
+                        )
+                      }
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">全部</SelectItem>
+                        <SelectItem value="with_key">有密钥</SelectItem>
+                        <SelectItem value="bound">已绑定下游</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                  <Field
+                    label="渠道"
+                    description="应用于渠道卡片和渠道分组列表。"
+                  >
+                    <Select
+                      value={form.display.channelRateScope}
+                      onValueChange={(value) =>
+                        setForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                display: {
+                                  ...prev.display,
+                                  channelRateScope: value as SystemConfig["display"]["channelRateScope"],
+                                },
+                              }
+                            : prev,
+                        )
+                      }
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">全部</SelectItem>
+                        <SelectItem value="with_key">有密钥</SelectItem>
+                        <SelectItem value="bound">已绑定下游</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </Field>
                 </div>
               </SectionCard>
@@ -1094,27 +1247,31 @@ export default function SettingsPage() {
           </SectionCard>
 
           <div className="flex flex-wrap items-center gap-3 border-t border-border pt-5">
-            <Button onClick={handleSave} disabled={saving || applying}>
+            <Button onClick={handleSave} disabled={saving || applying || !formDirty}>
               {saving ? "保存中..." : "保存"}
             </Button>
             <Button
               variant="outline"
               onClick={handleApply}
-              disabled={saving || applying}
+              disabled={saving || applying || formDirty || !configSavedPendingApply}
             >
               {applying ? "应用中..." : "应用"}
             </Button>
             <span
               className={cn(
                 "text-xs",
-                configSavedPendingApply
+                formDirty
+                  ? "font-medium text-amber-700"
+                  : configSavedPendingApply
                   ? "font-medium text-amber-700"
                   : "text-muted-foreground",
               )}
             >
-              {configSavedPendingApply
-                ? "配置已保存但尚未应用，点击应用后才会立即生效。"
-                : "保存写入配置文件，应用让鉴权、调度、通知策略、代理和上游请求配置立即更新。"}
+              {formDirty
+                ? "当前配置未保存，请先保存。"
+                : configSavedPendingApply
+                  ? "配置已保存，点击应用让运行时配置立即生效。"
+                  : "当前配置已保存，没有待应用项。"}
             </span>
           </div>
             </CardContent>
