@@ -228,6 +228,23 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 	}, nil
 }
 
+func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	if query.KeyID <= 0 {
+		return nil, errors.New("sub2api margin usage requires key id")
+	}
+	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/keys/"+strconv.FormatInt(query.KeyID, 10), session)
+	if err != nil {
+		return nil, fmt.Errorf("sub2api margin key usage: %w", err)
+	}
+	var raw struct {
+		QuotaUsed float64 `json:"quota_used"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("sub2api margin key usage decode: %w", err)
+	}
+	return &connector.MarginUsageResult{QuotaPerUnit: 1, CumulativeUsage: &raw.QuotaUsed}, nil
+}
+
 func (c *Client) rechargeMultiplier(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) *float64 {
 	if ch.RechargeMultiplier != nil && *ch.RechargeMultiplier > 0 {
 		return ch.RechargeMultiplier

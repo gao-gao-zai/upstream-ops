@@ -1,0 +1,151 @@
+package downstream
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type MarginLog struct {
+	ID               int64
+	UserID           string
+	CreatedAt        time.Time
+	ChannelID        int64
+	GroupName        string
+	ModelName        string
+	Quota            float64
+	PromptTokens     int64
+	CompletionTokens int64
+	CacheTokens      int64
+}
+
+type MarginPricing struct {
+	QuotaPerUnit float64
+	GroupRatios  map[string]float64
+}
+
+func (s *Service) MarginPricing(ctx context.Context) (*MarginPricing, error) {
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	statusBody, err := s.get(ctx, item.SiteURL+"/api/status", "", "")
+	if err != nil {
+		return nil, fmt.Errorf("读取下游毛利计费单位失败: %w", err)
+	}
+	var status struct {
+		Data struct {
+			QuotaPerUnit float64 `json:"quota_per_unit"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(statusBody, &status); err != nil {
+		return nil, fmt.Errorf("解析下游毛利计费单位失败: %w", err)
+	}
+	if status.Data.QuotaPerUnit <= 0 {
+		status.Data.QuotaPerUnit = 500000
+	}
+	pricingBody, err := s.get(ctx, item.SiteURL+"/api/pricing", item.UserID, token)
+	if err != nil {
+		return &MarginPricing{QuotaPerUnit: status.Data.QuotaPerUnit, GroupRatios: map[string]float64{}}, nil
+	}
+	var pricing struct {
+		GroupRatio map[string]float64 `json:"group_ratio"`
+	}
+	_ = json.Unmarshal(pricingBody, &pricing)
+	if pricing.GroupRatio == nil {
+		pricing.GroupRatio = map[string]float64{}
+	}
+	return &MarginPricing{QuotaPerUnit: status.Data.QuotaPerUnit, GroupRatios: pricing.GroupRatio}, nil
+}
+
+func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]MarginLog, error) {
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	excluded := excludedUserIDSet(DecodeExcludedUserIDs(item.ExcludedUserIDs))
+	const pageSize = 100
+	logs := make([]MarginLog, 0)
+	for page := 1; ; page++ {
+		query := url.Values{}
+		query.Set("p", strconv.Itoa(page))
+		query.Set("page_size", strconv.Itoa(pageSize))
+		query.Set("type", "2")
+		query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
+		query.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
+		endpoint := item.SiteURL + "/api/log/?" + query.Encode()
+		body, err := s.marginLogPage(ctx, endpoint, item.UserID, token)
+		if err != nil {
+			return nil, fmt.Errorf("读取下游毛利日志失败: %w", err)
+		}
+		var response struct {
+			Data struct {
+				Items []struct {
+					ID               int64           `json:"id"`
+					UserID           json.RawMessage `json:"user_id"`
+					CreatedAt        int64           `json:"created_at"`
+					ChannelID        int64           `json:"channel"`
+					Group            string          `json:"group"`
+					ModelName        string          `json:"model_name"`
+					Quota            float64         `json:"quota"`
+					PromptTokens     int64           `json:"prompt_tokens"`
+					CompletionTokens int64           `json:"completion_tokens"`
+					Other            string          `json:"other"`
+				} `json:"items"`
+				Total int `json:"total"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, fmt.Errorf("解析下游毛利日志失败: %w", err)
+		}
+		for _, raw := range response.Data.Items {
+			userID := normalizeRemoteUserID(raw.UserID)
+			if _, skip := excluded[userID]; skip {
+				continue
+			}
+			var other struct {
+				CacheTokens int64 `json:"cache_tokens"`
+			}
+			_ = json.Unmarshal([]byte(raw.Other), &other)
+			logs = append(logs, MarginLog{
+				ID: raw.ID, UserID: userID, CreatedAt: time.Unix(raw.CreatedAt, 0), ChannelID: raw.ChannelID,
+				GroupName: raw.Group, ModelName: raw.ModelName, Quota: raw.Quota,
+				PromptTokens: raw.PromptTokens, CompletionTokens: raw.CompletionTokens, CacheTokens: other.CacheTokens,
+			})
+		}
+		if len(response.Data.Items) == 0 || len(response.Data.Items) < pageSize ||
+			(response.Data.Total > 0 && page*pageSize >= response.Data.Total) {
+			break
+		}
+	}
+	return logs, nil
+}
+
+func (s *Service) marginLogPage(ctx context.Context, endpoint, userID, token string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		body, err := s.get(ctx, endpoint, userID, token)
+		if err == nil {
+			// Keep historical pagination below provider rate limits even when no retry was needed.
+			time.Sleep(200 * time.Millisecond)
+			return body, nil
+		}
+		lastErr = err
+		if !strings.Contains(err.Error(), "HTTP 429") || attempt == 3 {
+			break
+		}
+		delay := time.Duration(1<<attempt) * time.Second
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}

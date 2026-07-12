@@ -36,6 +36,16 @@ func (r *Downstreams) ListKeyBindings(downstreamID uint) ([]DownstreamKeyBinding
 	return list, err
 }
 
+func (r *Downstreams) FindKeyBindingConflict(downstreamID uint, downstreamChannelID int64, upstreamChannelID uint, upstreamKeyID int64) (*DownstreamKeyBinding, error) {
+	var item DownstreamKeyBinding
+	err := r.db.Where("downstream_id = ? AND upstream_channel_id = ? AND upstream_key_id = ? AND downstream_channel_id <> ?",
+		downstreamID, upstreamChannelID, upstreamKeyID, downstreamChannelID).First(&item).Error
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
 func (r *Downstreams) UpsertKeyBinding(binding *DownstreamKeyBinding) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var current DownstreamKeyBinding

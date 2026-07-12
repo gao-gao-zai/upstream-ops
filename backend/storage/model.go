@@ -211,6 +211,102 @@ type Downstream struct {
 
 func (Downstream) TableName() string { return "downstreams" }
 
+type MarginQuality string
+
+const (
+	MarginQualityExact              MarginQuality = "exact"
+	MarginQualityEstimated          MarginQuality = "estimated"
+	MarginQualityBackfilledEstimate MarginQuality = "backfilled_estimate"
+	MarginQualityIncomplete         MarginQuality = "incomplete"
+	MarginQualityUnavailable        MarginQuality = "unavailable"
+)
+
+type MarginPriceSnapshot struct {
+	ID                 uint       `gorm:"primaryKey" json:"id"`
+	SourceType         string     `gorm:"size:32;not null;index:idx_margin_price_source" json:"source_type"`
+	SourceID           uint       `gorm:"not null;index:idx_margin_price_source" json:"source_id"`
+	QuotaPerUnit       float64    `gorm:"not null;default:500000" json:"quota_per_unit"`
+	GroupRatiosJSON    string     `gorm:"type:text;not null" json:"-"`
+	RechargeMultiplier *float64   `json:"recharge_multiplier,omitempty"`
+	RechargeMode       string     `gorm:"size:16" json:"recharge_mode,omitempty"`
+	EffectiveFrom      time.Time  `gorm:"not null;index" json:"effective_from"`
+	EffectiveTo        *time.Time `gorm:"index" json:"effective_to,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+}
+
+func (MarginPriceSnapshot) TableName() string { return "margin_price_snapshots" }
+
+type MarginBindingSnapshot struct {
+	ID                    uint       `gorm:"primaryKey" json:"id"`
+	DownstreamID          uint       `gorm:"not null;index" json:"downstream_id"`
+	DownstreamChannelID   int64      `gorm:"not null;index" json:"downstream_channel_id"`
+	DownstreamChannelName string     `gorm:"size:256;not null" json:"downstream_channel_name"`
+	UpstreamChannelID     uint       `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamChannelName   string     `gorm:"size:128;not null" json:"upstream_channel_name"`
+	UpstreamKeyID         int64      `gorm:"not null;index" json:"upstream_key_id"`
+	UpstreamKeyName       string     `gorm:"size:256;not null" json:"upstream_key_name"`
+	UpstreamGroup         string     `gorm:"size:256" json:"upstream_group,omitempty"`
+	EffectiveFrom         time.Time  `gorm:"not null;index" json:"effective_from"`
+	EffectiveTo           *time.Time `gorm:"index" json:"effective_to,omitempty"`
+	CreatedAt             time.Time  `json:"created_at"`
+}
+
+func (MarginBindingSnapshot) TableName() string { return "margin_binding_snapshots" }
+
+type MarginKeyUsageSnapshot struct {
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	UpstreamChannelID uint      `gorm:"not null;uniqueIndex:idx_margin_key_usage" json:"upstream_channel_id"`
+	UpstreamKeyID     int64     `gorm:"not null;uniqueIndex:idx_margin_key_usage" json:"upstream_key_id"`
+	CumulativeUsage   float64   `gorm:"not null" json:"cumulative_usage"`
+	SampledAt         time.Time `gorm:"not null;uniqueIndex:idx_margin_key_usage;index" json:"sampled_at"`
+}
+
+func (MarginKeyUsageSnapshot) TableName() string { return "margin_key_usage_snapshots" }
+
+type MarginFact struct {
+	ID                    uint          `gorm:"primaryKey" json:"id"`
+	BucketStart           time.Time     `gorm:"not null;uniqueIndex:idx_margin_fact_dimension;index" json:"bucket_start"`
+	BucketEnd             time.Time     `gorm:"not null;index" json:"bucket_end"`
+	DownstreamID          uint          `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"downstream_id"`
+	DownstreamChannelID   int64         `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"downstream_channel_id"`
+	DownstreamChannelName string        `gorm:"size:256" json:"downstream_channel_name"`
+	DownstreamGroup       string        `gorm:"size:256;uniqueIndex:idx_margin_fact_dimension" json:"downstream_group"`
+	ModelName             string        `gorm:"size:256;uniqueIndex:idx_margin_fact_dimension" json:"model_name"`
+	UpstreamChannelID     uint          `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"upstream_channel_id"`
+	UpstreamChannelName   string        `gorm:"size:128" json:"upstream_channel_name"`
+	UpstreamKeyID         int64         `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"upstream_key_id"`
+	UpstreamKeyName       string        `gorm:"size:256" json:"upstream_key_name"`
+	Revenue               float64       `gorm:"not null" json:"revenue"`
+	Cost                  float64       `gorm:"not null" json:"cost"`
+	ExpectedRevenue       float64       `gorm:"not null" json:"expected_revenue"`
+	ExpectedCost          float64       `gorm:"not null" json:"expected_cost"`
+	DownstreamQuota       float64       `gorm:"not null" json:"downstream_quota"`
+	UpstreamQuota         float64       `gorm:"not null" json:"upstream_quota"`
+	PromptTokens          int64         `gorm:"not null" json:"prompt_tokens"`
+	CompletionTokens      int64         `gorm:"not null" json:"completion_tokens"`
+	CacheTokens           int64         `gorm:"not null" json:"cache_tokens"`
+	Quality               MarginQuality `gorm:"size:32;not null;index" json:"quality"`
+	SettlementStatus      string        `gorm:"size:24;not null;index" json:"settlement_status"`
+	CalculationVersion    int           `gorm:"not null;default:1" json:"calculation_version"`
+	UpdatedAt             time.Time     `json:"updated_at"`
+	CreatedAt             time.Time     `json:"created_at"`
+}
+
+func (MarginFact) TableName() string { return "margin_facts" }
+
+type MarginJobState struct {
+	Name          string     `gorm:"primaryKey;size:64" json:"name"`
+	Status        string     `gorm:"size:24;not null" json:"status"`
+	Progress      float64    `gorm:"not null;default:0" json:"progress"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	LastSuccessAt *time.Time `json:"last_success_at,omitempty"`
+	LastError     string     `gorm:"type:text" json:"last_error,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+func (MarginJobState) TableName() string { return "margin_job_states" }
+
 // UpstreamAnnouncement 保存从上游渠道同步到的公告。
 type UpstreamAnnouncement struct {
 	ID              uint       `gorm:"primaryKey" json:"id"`

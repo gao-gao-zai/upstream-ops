@@ -26,6 +26,15 @@ type Scheduler struct {
 	captchas      *storage.Captchas
 	cipher        *crypto.Cipher
 	proxy         config.ProxyConfig
+	margin        marginService
+}
+
+type marginService interface {
+	Collect(ctx context.Context) error
+	Backfill(ctx context.Context) error
+	Settle(ctx context.Context, start, end time.Time, backfill bool) error
+	Reconcile(ctx context.Context) error
+	DeleteFactsBefore(cutoff time.Time) (int64, error)
 }
 
 func New(
@@ -38,6 +47,7 @@ func New(
 	captchas *storage.Captchas,
 	cipher *crypto.Cipher,
 	proxy config.ProxyConfig,
+	margin marginService,
 	log *slog.Logger,
 ) *Scheduler {
 	return &Scheduler{
@@ -52,6 +62,7 @@ func New(
 		captchas:      captchas,
 		cipher:        cipher,
 		proxy:         proxy,
+		margin:        margin,
 	}
 }
 
@@ -66,15 +77,33 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 	}
+	if s.margin != nil && s.cfg.MarginCollectCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.MarginCollectCron, s.runMarginCollect); err != nil {
+			return err
+		}
+	}
+	if s.margin != nil && s.cfg.MarginSettleCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.MarginSettleCron, s.runMarginSettle); err != nil {
+			return err
+		}
+	}
+	if s.margin != nil && s.cfg.MarginReconcileCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.MarginReconcileCron, s.runMarginReconcile); err != nil {
+			return err
+		}
+	}
 	if s.cfg.Retention.Cron != "" && s.hasRetention() {
 		if _, err := s.cron.AddFunc(s.cfg.Retention.Cron, s.runRetention); err != nil {
 			return err
 		}
 	}
 	s.cron.Start()
-	s.log.Info("scheduler started",
+	s.log.Info(
+		"scheduler started",
 		"balanceCron", s.cfg.BalanceCron,
 		"rateCron", s.cfg.RateCron,
+		"marginCollectCron", s.cfg.MarginCollectCron,
+		"marginSettleCron", s.cfg.MarginSettleCron,
 		"retentionCron", s.cfg.Retention.Cron,
 		"concurrency", s.cfg.Concurrency,
 	)
@@ -104,12 +133,42 @@ func (s *Scheduler) runRates() {
 	s.monitor.ScanAllRates(ctx)
 }
 
+func (s *Scheduler) runMarginCollect() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := s.margin.Collect(ctx); err != nil {
+		s.log.Warn("margin collect failed", "err", err)
+		return
+	}
+	if err := s.margin.Backfill(ctx); err != nil {
+		s.log.Warn("margin backfill failed", "err", err)
+	}
+}
+
+func (s *Scheduler) runMarginSettle() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	end := time.Now().Truncate(time.Hour)
+	if err := s.margin.Settle(ctx, end.Add(-time.Hour), end, false); err != nil {
+		s.log.Warn("margin settle failed", "err", err)
+	}
+}
+
+func (s *Scheduler) runMarginReconcile() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	if err := s.margin.Reconcile(ctx); err != nil {
+		s.log.Warn("margin reconcile failed", "err", err)
+	}
+}
+
 func (s *Scheduler) hasRetention() bool {
 	r := s.cfg.Retention
 	return r.MonitorLogsDays > 0 ||
 		r.BalanceSnapshotsDays > 0 ||
 		r.NotificationLogsDays > 0 ||
-		r.AnnouncementsDays > 0
+		r.AnnouncementsDays > 0 ||
+		r.MarginFactsDays > 0
 }
 
 // runRetention 按配置删除过期历史。任一表失败不影响其它，全部错误写日志。
@@ -161,6 +220,12 @@ func (s *Scheduler) runRetention() {
 			s.log.Warn("retention announcements failed", "err", err)
 		} else if n > 0 {
 			s.log.Info("retention announcements deleted", "rows", n, "before", cutoff)
+		}
+	}
+	if r.MarginFactsDays > 0 && s.margin != nil {
+		cutoff := now.AddDate(0, 0, -r.MarginFactsDays)
+		if _, err := s.margin.DeleteFactsBefore(cutoff); err != nil {
+			s.log.Warn("retention margin_facts failed", "err", err)
 		}
 	}
 }

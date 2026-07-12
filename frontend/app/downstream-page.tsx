@@ -1,6 +1,7 @@
 "use client"
 
 import { Fragment, useEffect, useMemo, useState, type FormEvent } from "react"
+import { useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   ArrowRight,
@@ -42,6 +43,8 @@ import {
 } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { DownstreamMarginAnalytics } from "@/components/downstream/margin-analytics"
 import {
   Table,
   TableBody,
@@ -162,6 +165,8 @@ function parseExcludedUserIDs(value: string) {
 }
 
 export default function DownstreamPage() {
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeTab = searchParams.get("tab") || "analytics"
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [item, setItem] = useState<Downstream | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm)
@@ -463,7 +468,17 @@ export default function DownstreamPage() {
         ) : null}
       </div>
 
-      <Card className="border border-border shadow-none">
+      <Tabs value={activeTab} onValueChange={(value) => setSearchParams({ tab: value })}>
+        <TabsList className="w-full justify-start sm:w-auto">
+          <TabsTrigger value="analytics">经营分析</TabsTrigger>
+          <TabsTrigger value="bindings">渠道绑定</TabsTrigger>
+          <TabsTrigger value="settings">实例设置</TabsTrigger>
+        </TabsList>
+      </Tabs>
+
+      {activeTab === "analytics" ? <DownstreamMarginAnalytics enabled={Boolean(item?.enabled)} /> : null}
+
+      {activeTab === "settings" ? <Card className="border border-border shadow-none">
         <CardHeader className="pb-3">
           <CardTitle className="text-base">实例配置</CardTitle>
         </CardHeader>
@@ -536,9 +551,9 @@ export default function DownstreamPage() {
             </form>
           )}
         </CardContent>
-      </Card>
+      </Card> : null}
 
-      <Card className="border border-border shadow-none">
+      {activeTab === "bindings" ? <Card className="border border-border shadow-none">
         <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <CardTitle className="text-base">下游渠道绑定</CardTitle>
@@ -663,7 +678,7 @@ export default function DownstreamPage() {
             </>
           )}
         </CardContent>
-      </Card>
+      </Card> : null}
 
       <Sheet open={statsSheetOpen} onOpenChange={setStatsSheetOpen}>
         <SheetContent className="w-full sm:max-w-md">

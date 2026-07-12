@@ -710,6 +710,15 @@ export default function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field label="毛利采集 Cron" description="采集上下游价格和 Key 累计用量。">
+                  <Input value={form.scheduler.marginCollectCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, marginCollectCron: e.target.value } } : prev)} />
+                </Field>
+                <Field label="毛利结算 Cron" description="结算上一完整小时的收入和成本。">
+                  <Input value={form.scheduler.marginSettleCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, marginSettleCron: e.target.value } } : prev)} />
+                </Field>
+                <Field label="毛利校准 Cron" description="重新核对最近三天的延迟日志。">
+                  <Input value={form.scheduler.marginReconcileCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, marginReconcileCron: e.target.value } } : prev)} />
+                </Field>
                 <Field
                   label="并发数"
                   description="调度器每轮最多同时处理的任务数。"
@@ -757,7 +766,7 @@ export default function SettingsPage() {
                   />
                 </Field>
               </div>
-              <div className="mt-4 grid gap-4 md:grid-cols-3">
+              <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
                 <Field
                   label="监控日志保留天数"
                   description="超过该天数的监控日志会被清理。"
@@ -836,6 +845,9 @@ export default function SettingsPage() {
                       )
                     }
                   />
+                </Field>
+                <Field label="毛利小时事实保留天数" description="日级历史和价格快照不会随此项清理。">
+                  <Input type="number" value={String(form.scheduler.retention.marginFactsDays)} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, retention: { ...prev.scheduler.retention, marginFactsDays: num(e.target.value) } } } : prev)} />
                 </Field>
               </div>
             </SectionCard>

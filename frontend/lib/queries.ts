@@ -13,6 +13,9 @@ import type {
   DashboardSummary,
   Downstream,
   DownstreamSummary,
+  MarginBreakdown,
+  MarginSummary,
+  MarginTrendPoint,
   NotificationChannel,
   NotificationLog,
   NotificationLogPage,
@@ -149,6 +152,21 @@ export function useDownstream() {
 
 export function useDownstreamSummary(enabled: boolean, days = 1) {
   return useApi<DownstreamSummary>(enabled ? `/downstream/summary?days=${days}` : null)
+}
+
+export function useMarginSummary(enabled: boolean, start: number, end: number) {
+  const query = new URLSearchParams({ start: String(start), end: String(end) })
+  return useApi<MarginSummary>(enabled ? `/downstream/margins/summary?${query}` : null)
+}
+
+export function useMarginTrend(enabled: boolean, start: number, end: number, interval: "hour" | "day" | "week") {
+  const query = new URLSearchParams({ start: String(start), end: String(end), interval })
+  return useApi<MarginTrendPoint[]>(enabled ? `/downstream/margins/trend?${query}` : null)
+}
+
+export function useMarginBreakdown(enabled: boolean, scope: "group" | "channel", start: number, end: number, page = 1, pageSize = 20) {
+  const query = new URLSearchParams({ scope, start: String(start), end: String(end), page: String(page), page_size: String(pageSize), sort: "margin_asc" })
+  return useApi<MarginBreakdown>(enabled ? `/downstream/margins/breakdown?${query}` : null)
 }
 
 export function useBalanceTrend(days = 7) {

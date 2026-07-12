@@ -19,6 +19,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/logger"
+	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
@@ -101,6 +102,7 @@ func main() {
 	announcements := storage.NewUpstreamAnnouncements(db)
 	rates := storage.NewRates(db)
 	monLogs := storage.NewMonitorLogs(db)
+	margins := storage.NewMargins(db)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
 	downstreamSvc := downstream.NewService(downstreams, cipher)
@@ -120,9 +122,10 @@ func main() {
 	})
 	dispatcher.UpdateProxyConfig(cfg.Proxy)
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
+	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
-		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, log)
+		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, log)
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
@@ -130,6 +133,17 @@ func main() {
 		os.Exit(1)
 	}
 	defer sch.Stop()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if err := marginSvc.Collect(ctx); err != nil {
+			log.Warn("initial margin collect failed", "err", err)
+			return
+		}
+		if err := marginSvc.Backfill(ctx); err != nil {
+			log.Warn("initial margin backfill failed", "err", err)
+		}
+	}()
 
 	runtimeMgr := runtimeconfig.New(
 		resolvedConfigPath,
@@ -174,6 +188,7 @@ func main() {
 		MonLogs:       monLogs,
 		ChannelSvc:    channelSvc,
 		DownstreamSvc: downstreamSvc,
+		MarginSvc:     marginSvc,
 		Monitor:       monitorSvc,
 		Dispatcher:    dispatcher,
 		Log:           log,

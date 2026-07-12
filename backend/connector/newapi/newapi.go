@@ -261,6 +261,73 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 	}, nil
 }
 
+func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	site := strings.TrimRight(ch.SiteURL, "/")
+	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
+	if err != nil {
+		return nil, fmt.Errorf("newapi margin status: %w", err)
+	}
+	var status struct {
+		QuotaPerUnit float64 `json:"quota_per_unit"`
+	}
+	if err := json.Unmarshal(statusBody, &status); err != nil {
+		return nil, fmt.Errorf("newapi margin status decode: %w", err)
+	}
+	if status.QuotaPerUnit <= 0 {
+		status.QuotaPerUnit = 500000
+	}
+
+	const pageSize = 100
+	records := make([]connector.MarginUsageRecord, 0)
+	for page := 1; ; page++ {
+		params := url.Values{}
+		params.Set("p", strconv.Itoa(page))
+		params.Set("page_size", strconv.Itoa(pageSize))
+		params.Set("type", "2")
+		params.Set("start_timestamp", strconv.FormatInt(query.Start.Unix(), 10))
+		params.Set("end_timestamp", strconv.FormatInt(query.End.Unix(), 10))
+		body, err := c.getJSON(ctx, site+"/api/log/self?"+params.Encode(), session)
+		if err != nil {
+			return nil, fmt.Errorf("newapi margin logs: %w", err)
+		}
+		var response struct {
+			Items []struct {
+				ID               int64   `json:"id"`
+				CreatedAt        int64   `json:"created_at"`
+				ModelName        string  `json:"model_name"`
+				Group            string  `json:"group"`
+				Quota            float64 `json:"quota"`
+				PromptTokens     int64   `json:"prompt_tokens"`
+				CompletionTokens int64   `json:"completion_tokens"`
+				TokenID          int64   `json:"token_id"`
+				Other            string  `json:"other"`
+			} `json:"items"`
+			Total int `json:"total"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, fmt.Errorf("newapi margin logs decode: %w", err)
+		}
+		for _, item := range response.Items {
+			if query.KeyID > 0 && item.TokenID != query.KeyID {
+				continue
+			}
+			var other struct {
+				CacheTokens int64 `json:"cache_tokens"`
+			}
+			_ = json.Unmarshal([]byte(item.Other), &other)
+			records = append(records, connector.MarginUsageRecord{
+				RemoteID: item.ID, CreatedAt: time.Unix(item.CreatedAt, 0), ModelName: item.ModelName,
+				GroupName: item.Group, Quota: item.Quota, PromptTokens: item.PromptTokens,
+				CompletionTokens: item.CompletionTokens, CacheTokens: other.CacheTokens,
+			})
+		}
+		if len(response.Items) == 0 || len(response.Items) < pageSize || (response.Total > 0 && page*pageSize >= response.Total) {
+			break
+		}
+	}
+	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: status.QuotaPerUnit}, nil
+}
+
 func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) ([]connector.RateResult, error) {
 	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self/groups", session)
 	if err != nil {

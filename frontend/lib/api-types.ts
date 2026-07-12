@@ -266,11 +266,15 @@ export interface SystemSchedulerRetentionConfig {
   balanceSnapshotsDays: number
   notificationLogsDays: number
   announcementsDays: number
+  marginFactsDays: number
 }
 
 export interface SystemSchedulerConfig {
   balanceCron: string
   rateCron: string
+  marginCollectCron: string
+  marginSettleCron: string
+  marginReconcileCron: string
   concurrency: number
   retention: SystemSchedulerRetentionConfig
 }
@@ -411,6 +415,78 @@ export interface DownstreamSummary {
   period_start: string
   period_end: string
   refreshed_at: string
+}
+
+export type MarginQuality = "exact" | "estimated" | "backfilled_estimate" | "incomplete" | "unavailable"
+
+export interface MarginAggregate {
+  revenue: number
+  cost: number | null
+  gross_profit: number | null
+  gross_margin_rate: number | null
+  expected_revenue: number
+  expected_cost: number
+  expected_gross_margin_rate: number | null
+  variance_pp: number | null
+  coverage_rate: number
+  quality: MarginQuality
+  settlement_status: "settled" | "pending" | string
+  updated_at: string
+}
+
+export interface MarginSummary extends MarginAggregate {
+  start: string
+  end: string
+}
+
+export interface MarginTrendPoint extends MarginAggregate {
+  start: string
+  end: string
+}
+
+export interface MarginBreakdownItem extends MarginAggregate {
+  id: string
+  name: string
+}
+
+export interface MarginBreakdown {
+  items: MarginBreakdownItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface MarginFact {
+  id: number
+  bucket_start: string
+  bucket_end: string
+  downstream_channel_id: number
+  downstream_channel_name: string
+  downstream_group: string
+  model_name: string
+  upstream_channel_id: number
+  upstream_channel_name: string
+  upstream_key_id: number
+  upstream_key_name: string
+  revenue: number
+  cost: number
+  expected_revenue: number
+  expected_cost: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_tokens: number
+  quality: MarginQuality
+  settlement_status: string
+}
+
+export interface MarginJobState {
+  name: string
+  status: string
+  progress: number
+  started_at?: string
+  finished_at?: string
+  last_success_at?: string
+  last_error?: string
 }
 
 export interface ApplyConfigResult {

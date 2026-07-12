@@ -198,6 +198,11 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		}
 		binding, err := d.DownstreamSvc.BindChannel(c.Request.Context(), downstreamChannelID, input.DownstreamChannelName, *upstream, key, plaintext)
 		if err != nil {
+			var conflict *downstream.KeyBindingConflictError
+			if errors.As(err, &conflict) {
+				c.JSON(http.StatusConflict, gin.H{"error": err.Error(), "data": conflict.Binding})
+				return
+			}
 			fail(c, http.StatusBadGateway, err)
 			return
 		}

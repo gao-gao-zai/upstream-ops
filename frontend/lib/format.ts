@@ -79,6 +79,16 @@ export function decimal(value: number | null | undefined, digits = 2) {
   })
 }
 
+export function percent(value: number | null | undefined, digits = 1) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return `${(value * 100).toFixed(digits)}%`
+}
+
+export function percentagePoints(value: number | null | undefined, digits = 1) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return `${value > 0 ? "+" : ""}${value.toFixed(digits)}pp`
+}
+
 export function formatRatio(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) return "—"
   return value.toLocaleString("en-US", {

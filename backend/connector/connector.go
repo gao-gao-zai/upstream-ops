@@ -95,6 +95,29 @@ type CostResult struct {
 	TotalCost float64
 }
 
+type MarginUsageQuery struct {
+	Start time.Time
+	End   time.Time
+	KeyID int64
+}
+
+type MarginUsageRecord struct {
+	RemoteID         int64
+	CreatedAt        time.Time
+	ModelName        string
+	GroupName        string
+	Quota            float64
+	PromptTokens     int64
+	CompletionTokens int64
+	CacheTokens      int64
+}
+
+type MarginUsageResult struct {
+	Records         []MarginUsageRecord
+	QuotaPerUnit    float64
+	CumulativeUsage *float64
+}
+
 // RateResult 一条倍率记录。ModelName 在两个上游分别是"分组名"，Description 是该分组的描述（来自上游接口）。
 type RateResult struct {
 	ModelName       string
@@ -360,6 +383,10 @@ type SessionRefresher interface {
 
 type ProxySetter interface {
 	SetProxy(proxyURL string)
+}
+
+type MarginUsageProvider interface {
+	GetMarginUsage(ctx context.Context, channel *Channel, session *AuthSession, query MarginUsageQuery) (*MarginUsageResult, error)
 }
 
 type HTTPConfig struct {

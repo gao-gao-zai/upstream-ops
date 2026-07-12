@@ -9,11 +9,13 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -46,6 +48,16 @@ type channelService interface {
 	UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error)
 	DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error
 	RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error)
+	GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error)
+}
+
+type marginService interface {
+	Summary(start, end time.Time) (*marginservice.Summary, error)
+	Trend(start, end time.Time, interval string) ([]marginservice.TrendPoint, error)
+	Breakdown(scope string, start, end time.Time, page, pageSize int, sortValue string) (*marginservice.Breakdown, error)
+	Detail(scope, id string, start, end time.Time) ([]storage.MarginFact, error)
+	Refresh(ctx context.Context) error
+	Jobs() ([]storage.MarginJobState, error)
 }
 
 type downstreamService interface {
@@ -73,6 +85,7 @@ type Deps struct {
 	MonLogs       *storage.MonitorLogs
 	ChannelSvc    channelService
 	DownstreamSvc downstreamService
+	MarginSvc     marginService
 	Monitor       monitorService
 	Dispatcher    *notify.Dispatcher
 	Log           *slog.Logger
@@ -105,6 +118,7 @@ func Register(r *gin.Engine, d *Deps) {
 		registerAuth(api, d)
 		registerChannels(api, d)
 		registerDownstream(api, d)
+		registerMargins(api, d)
 		registerCaptchas(api, d)
 		registerNotifications(api, d)
 		registerAnnouncements(api, d)

@@ -1,13 +1,13 @@
 "use client"
 
-import { useState } from "react"
-import { CheckCircle2, CircleOff, Network, Settings2, Users, WalletCards, XCircle } from "lucide-react"
+import { useMemo, useState } from "react"
+import { ArrowRight, CheckCircle2, CircleOff, Network, Settings2, Users, WalletCards, XCircle } from "lucide-react"
 import { useNavigate } from "react-router-dom"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { useDownstream, useDownstreamSummary } from "@/lib/queries"
-import { money, relativeTime } from "@/lib/format"
+import { useDownstream, useDownstreamSummary, useMarginSummary } from "@/lib/queries"
+import { money, percent, percentagePoints, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const periods = [
@@ -16,12 +16,24 @@ const periods = [
   { days: 30, label: "30 天", metric: "近 30 天消费" },
 ]
 
+function unixSeconds(value: Date) {
+  return Math.floor(value.getTime() / 1000)
+}
+
 export function DownstreamStatus() {
   const navigate = useNavigate()
   const [days, setDays] = useState(1)
   const downstream = useDownstream()
   const item = downstream.data
   const summary = useDownstreamSummary(Boolean(item?.enabled), days)
+  const marginRange = useMemo(() => {
+    const end = new Date()
+    const start = new Date(end)
+    start.setHours(0, 0, 0, 0)
+    start.setDate(start.getDate() - (days - 1))
+    return { start: unixSeconds(start), end: unixSeconds(end) }
+  }, [days])
+  const margins = useMarginSummary(Boolean(item?.enabled), marginRange.start, marginRange.end)
   const period = periods.find((candidate) => candidate.days === days) ?? periods[0]
   const stats = summary.data
 
@@ -59,7 +71,7 @@ export function DownstreamStatus() {
         </div>
 
         <div className="flex items-center justify-end">
-          <Button type="button" variant="outline" size="sm" onClick={() => navigate("/downstream")}>
+          <Button type="button" variant="outline" size="sm" onClick={() => navigate("/downstream?tab=settings")}>
             <Settings2 className="size-3.5" />
             {item ? "管理下游" : "添加下游"}
           </Button>
@@ -143,6 +155,21 @@ export function DownstreamStatus() {
                   </p>
                 </div>
               </div>
+            </div>
+          </div>
+          <div className="border-t border-border bg-muted/15">
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+              <div>
+                <p className="text-xs font-medium text-foreground">毛利预览</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{margins.data?.updated_at ? `${relativeTime(margins.data.updated_at)}更新 · 覆盖 ${percent(margins.data.coverage_rate)}` : margins.loading ? "正在读取毛利数据" : "等待首次采集或回填"}</p>
+              </div>
+              <Button type="button" variant="ghost" size="sm" onClick={() => navigate("/downstream?tab=analytics")}>详情<ArrowRight /></Button>
+            </div>
+            <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-4">
+              <div className="px-4 py-3"><p className="text-[11px] text-muted-foreground">实际毛利率</p><p className={cn("mt-1 text-lg font-semibold tabular-nums", margins.data?.gross_margin_rate != null && margins.data.gross_margin_rate < 0 ? "text-danger" : "text-success")}>{percent(margins.data?.gross_margin_rate)}</p></div>
+              <div className="border-t border-border px-4 py-3 sm:border-l sm:border-t-0"><p className="text-[11px] text-muted-foreground">预期毛利率</p><p className="mt-1 text-lg font-semibold tabular-nums">{percent(margins.data?.expected_gross_margin_rate)}</p></div>
+              <div className="border-t border-border px-4 py-3 lg:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">较预期</p><p className={cn("mt-1 text-lg font-semibold tabular-nums", (margins.data?.variance_pp ?? 0) < 0 ? "text-danger" : "text-success")}>{percentagePoints(margins.data?.variance_pp)}</p></div>
+              <div className="border-t border-border px-4 py-3 sm:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">毛利额</p><p className="mt-1 text-lg font-semibold tabular-nums">{money(margins.data?.gross_profit)}</p></div>
             </div>
           </div>
           {summary.error ? (

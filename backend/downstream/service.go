@@ -83,6 +83,14 @@ type ProbeResult struct {
 	Role    int    `json:"role,omitempty"`
 }
 
+type KeyBindingConflictError struct {
+	Binding storage.DownstreamKeyBinding
+}
+
+func (e *KeyBindingConflictError) Error() string {
+	return fmt.Sprintf("该上游 Key 已绑定下游渠道 %s", e.Binding.DownstreamChannelName)
+}
+
 type Summary struct {
 	UserCount           int       `json:"user_count"`
 	ActiveUserCount     int       `json:"active_user_count"`
@@ -426,6 +434,11 @@ func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, do
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
+	}
+	if conflict, conflictErr := s.items.FindKeyBindingConflict(item.ID, downstreamChannelID, upstream.ID, key.ID); conflictErr == nil {
+		return nil, &KeyBindingConflictError{Binding: *conflict}
+	} else if !errors.Is(conflictErr, gorm.ErrRecordNotFound) {
+		return nil, conflictErr
 	}
 	downstreamChannelName = strings.TrimSpace(downstreamChannelName)
 	if downstreamChannelName == "" {

@@ -1182,6 +1182,18 @@ func (s *Service) RevealAPIKey(ctx context.Context, channelID uint, keyID int64)
 	return key, nil
 }
 
+func (s *Service) GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	_, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
+	if err != nil {
+		return nil, err
+	}
+	provider, ok := conn.(connector.MarginUsageProvider)
+	if !ok {
+		return nil, errors.New("当前上游不支持毛利用量采集")
+	}
+	return provider.GetMarginUsage(ctx, resolved, session, query)
+}
+
 func (s *Service) prepareConnectorCall(ctx context.Context, channelID uint) (*storage.Channel, *connector.Channel, connector.Connector, *connector.AuthSession, error) {
 	c, err := s.Channels.FindByID(channelID)
 	if err != nil {
