@@ -383,6 +383,8 @@ export interface DownstreamRemoteChannel {
   type: number
   status: number
   models: string
+  priority: number
+  weight: number
   group?: string
   groups?: string[]
   base_url?: string | null
@@ -447,6 +449,7 @@ export interface MarginTrendPoint extends MarginAggregate {
 export interface MarginBreakdownItem extends MarginAggregate {
   id: string
   name: string
+  estimated_expected_gross_margin_rate: number | null
 }
 
 export interface MarginBreakdown {

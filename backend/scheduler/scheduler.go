@@ -138,10 +138,6 @@ func (s *Scheduler) runMarginCollect() {
 	defer cancel()
 	if err := s.margin.Collect(ctx); err != nil {
 		s.log.Warn("margin collect failed", "err", err)
-		return
-	}
-	if err := s.margin.Backfill(ctx); err != nil {
-		s.log.Warn("margin backfill failed", "err", err)
 	}
 }
 

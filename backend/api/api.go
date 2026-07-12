@@ -52,7 +52,7 @@ type channelService interface {
 }
 
 type marginService interface {
-	Summary(start, end time.Time) (*marginservice.Summary, error)
+	Summary(ctx context.Context, start, end time.Time) (*marginservice.Summary, error)
 	Trend(start, end time.Time, interval string) ([]marginservice.TrendPoint, error)
 	Breakdown(scope string, start, end time.Time, page, pageSize int, sortValue string) (*marginservice.Breakdown, error)
 	Detail(scope, id string, start, end time.Time) ([]storage.MarginFact, error)

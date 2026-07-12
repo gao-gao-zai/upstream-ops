@@ -36,6 +36,10 @@ export function DownstreamStatus() {
   const margins = useMarginSummary(Boolean(item?.enabled), marginRange.start, marginRange.end)
   const period = periods.find((candidate) => candidate.days === days) ?? periods[0]
   const stats = summary.data
+  const consumptionAdjustedGrossProfit =
+    stats && margins.data?.gross_margin_rate != null
+      ? stats.period_consumed * margins.data.gross_margin_rate
+      : null
 
   const status = !item
     ? { label: "未配置", icon: CircleOff, cls: "text-muted-foreground bg-muted/50" }
@@ -165,11 +169,12 @@ export function DownstreamStatus() {
               </div>
               <Button type="button" variant="ghost" size="sm" onClick={() => navigate("/downstream?tab=analytics")}>详情<ArrowRight /></Button>
             </div>
-            <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-5">
               <div className="px-4 py-3"><p className="text-[11px] text-muted-foreground">实际毛利率</p><p className={cn("mt-1 text-lg font-semibold tabular-nums", margins.data?.gross_margin_rate != null && margins.data.gross_margin_rate < 0 ? "text-danger" : "text-success")}>{percent(margins.data?.gross_margin_rate)}</p></div>
               <div className="border-t border-border px-4 py-3 sm:border-l sm:border-t-0"><p className="text-[11px] text-muted-foreground">预期毛利率</p><p className="mt-1 text-lg font-semibold tabular-nums">{percent(margins.data?.expected_gross_margin_rate)}</p></div>
-              <div className="border-t border-border px-4 py-3 lg:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">较预期</p><p className={cn("mt-1 text-lg font-semibold tabular-nums", (margins.data?.variance_pp ?? 0) < 0 ? "text-danger" : "text-success")}>{percentagePoints(margins.data?.variance_pp)}</p></div>
-              <div className="border-t border-border px-4 py-3 sm:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">毛利额</p><p className="mt-1 text-lg font-semibold tabular-nums">{money(margins.data?.gross_profit)}</p></div>
+              <div className="border-t border-border px-4 py-3 sm:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">较预期</p><p className={cn("mt-1 text-lg font-semibold tabular-nums", (margins.data?.variance_pp ?? 0) < 0 ? "text-danger" : "text-success")}>{percentagePoints(margins.data?.variance_pp)}</p></div>
+              <div className="border-t border-border px-4 py-3 lg:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">已采集毛利额</p><p className="mt-1 text-lg font-semibold tabular-nums">{money(margins.data?.gross_profit)}</p></div>
+              <div className="border-t border-border px-4 py-3 lg:border-l lg:border-t-0"><p className="text-[11px] text-muted-foreground">按消费折算毛利额</p><p className="mt-1 text-lg font-semibold tabular-nums">{money(consumptionAdjustedGrossProfit)}</p><p className="mt-1 truncate text-[11px] text-muted-foreground">按{period.metric}折算</p></div>
             </div>
           </div>
           {summary.error ? (

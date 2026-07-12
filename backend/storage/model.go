@@ -171,6 +171,9 @@ type DownstreamKeyBinding struct {
 	DownstreamID          uint   `gorm:"not null;index;uniqueIndex:idx_downstream_key_binding" json:"downstream_id"`
 	DownstreamChannelID   int64  `gorm:"not null;uniqueIndex:idx_downstream_key_binding" json:"downstream_channel_id"`
 	DownstreamChannelName string `gorm:"size:256;not null" json:"downstream_channel_name"`
+	DownstreamGroups      string `gorm:"type:text" json:"-"`
+	DownstreamPriority    int    `json:"downstream_priority"`
+	DownstreamWeight      int    `json:"downstream_weight"`
 	UpstreamChannelID     uint   `gorm:"not null;index" json:"upstream_channel_id"`
 	UpstreamChannelName   string `gorm:"size:128;not null" json:"upstream_channel_name"`
 	UpstreamKeyID         int64  `gorm:"not null;index" json:"upstream_key_id"`

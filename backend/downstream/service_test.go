@@ -223,7 +223,7 @@ func TestListChannelsParsesRemoteGroups(t *testing.T) {
 			"success": true,
 			"data": map[string]any{
 				"items": []any{
-					map[string]any{"id": 1, "name": "array", "type": 1, "status": 1, "groups": []string{"vip", "beta"}},
+					map[string]any{"id": 1, "name": "array", "type": 1, "status": 1, "priority": 7, "weight": 3, "groups": []string{"vip", "beta"}},
 					map[string]any{"id": 2, "name": "encoded", "type": 1, "status": 1, "groups": `["gold"]`},
 					map[string]any{"id": 3, "name": "string", "type": 1, "status": 1, "groups": "free, trial"},
 					map[string]any{"id": 4, "name": "legacy", "type": 1, "status": 1, "group": "default"},
@@ -258,6 +258,9 @@ func TestListChannelsParsesRemoteGroups(t *testing.T) {
 		}
 	}
 	assertGroups(0, []string{"vip", "beta"})
+	if channels[0].Priority != 7 || channels[0].Weight != 3 {
+		t.Fatalf("priority/weight = %d/%d, want 7/3", channels[0].Priority, channels[0].Weight)
+	}
 	assertGroups(1, []string{"gold"})
 	assertGroups(2, []string{"free", "trial"})
 	assertGroups(3, []string{"default"})

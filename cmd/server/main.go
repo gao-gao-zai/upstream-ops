@@ -133,18 +133,6 @@ func main() {
 		os.Exit(1)
 	}
 	defer sch.Stop()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer cancel()
-		if err := marginSvc.Collect(ctx); err != nil {
-			log.Warn("initial margin collect failed", "err", err)
-			return
-		}
-		if err := marginSvc.Backfill(ctx); err != nil {
-			log.Warn("initial margin backfill failed", "err", err)
-		}
-	}()
-
 	runtimeMgr := runtimeconfig.New(
 		resolvedConfigPath,
 		cfg.Security.AppSecret,

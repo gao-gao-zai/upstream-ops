@@ -106,28 +106,32 @@ type Summary struct {
 }
 
 type RemoteChannel struct {
-	ID      int64                         `json:"id"`
-	Name    string                        `json:"name"`
-	Type    int                           `json:"type"`
-	Status  int                           `json:"status"`
-	Models  string                        `json:"models"`
-	Group   string                        `json:"group,omitempty"`
-	Groups  []string                      `json:"groups,omitempty"`
-	BaseURL *string                       `json:"base_url,omitempty"`
-	Balance float64                       `json:"balance"`
-	Binding *storage.DownstreamKeyBinding `json:"binding,omitempty"`
+	ID       int64                         `json:"id"`
+	Name     string                        `json:"name"`
+	Type     int                           `json:"type"`
+	Status   int                           `json:"status"`
+	Models   string                        `json:"models"`
+	Priority int                           `json:"priority"`
+	Weight   int                           `json:"weight"`
+	Group    string                        `json:"group,omitempty"`
+	Groups   []string                      `json:"groups,omitempty"`
+	BaseURL  *string                       `json:"base_url,omitempty"`
+	Balance  float64                       `json:"balance"`
+	Binding  *storage.DownstreamKeyBinding `json:"binding,omitempty"`
 }
 
 type remoteChannelRaw struct {
-	ID      int64           `json:"id"`
-	Name    string          `json:"name"`
-	Type    int             `json:"type"`
-	Status  int             `json:"status"`
-	Models  string          `json:"models"`
-	Group   string          `json:"group"`
-	Groups  json.RawMessage `json:"groups"`
-	BaseURL *string         `json:"base_url,omitempty"`
-	Balance float64         `json:"balance"`
+	ID       int64           `json:"id"`
+	Name     string          `json:"name"`
+	Type     int             `json:"type"`
+	Status   int             `json:"status"`
+	Models   string          `json:"models"`
+	Priority int             `json:"priority"`
+	Weight   int             `json:"weight"`
+	Group    string          `json:"group"`
+	Groups   json.RawMessage `json:"groups"`
+	BaseURL  *string         `json:"base_url,omitempty"`
+	Balance  float64         `json:"balance"`
 }
 
 func (raw remoteChannelRaw) toRemoteChannel() RemoteChannel {
@@ -137,15 +141,17 @@ func (raw remoteChannelRaw) toRemoteChannel() RemoteChannel {
 		group = groups[0]
 	}
 	return RemoteChannel{
-		ID:      raw.ID,
-		Name:    raw.Name,
-		Type:    raw.Type,
-		Status:  raw.Status,
-		Models:  raw.Models,
-		Group:   group,
-		Groups:  groups,
-		BaseURL: raw.BaseURL,
-		Balance: raw.Balance,
+		ID:       raw.ID,
+		Name:     raw.Name,
+		Type:     raw.Type,
+		Status:   raw.Status,
+		Models:   raw.Models,
+		Priority: raw.Priority,
+		Weight:   raw.Weight,
+		Group:    group,
+		Groups:   groups,
+		BaseURL:  raw.BaseURL,
+		Balance:  raw.Balance,
 	}
 }
 

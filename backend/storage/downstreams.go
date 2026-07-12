@@ -63,6 +63,16 @@ func (r *Downstreams) UpsertKeyBinding(binding *DownstreamKeyBinding) error {
 	})
 }
 
+func (r *Downstreams) UpdateKeyBindingRouting(downstreamID uint, downstreamChannelID int64, groupsJSON string, priority, weight int) error {
+	return r.db.Model(&DownstreamKeyBinding{}).
+		Where("downstream_id = ? AND downstream_channel_id = ?", downstreamID, downstreamChannelID).
+		Updates(map[string]any{
+			"downstream_groups":   groupsJSON,
+			"downstream_priority": priority,
+			"downstream_weight":   weight,
+		}).Error
+}
+
 func (r *Downstreams) DeleteKeyBinding(downstreamID uint, downstreamChannelID int64) error {
 	return r.db.Where("downstream_id = ? AND downstream_channel_id = ?", downstreamID, downstreamChannelID).
 		Delete(&DownstreamKeyBinding{}).Error

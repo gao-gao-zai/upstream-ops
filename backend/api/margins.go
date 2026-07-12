@@ -30,7 +30,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		if !ok {
 			return
 		}
-		result, err := d.MarginSvc.Summary(start, end)
+		result, err := d.MarginSvc.Summary(c.Request.Context(), start, end)
 		marginResponse(c, result, err)
 	})
 	g.GET("/downstream/margins/trend", func(c *gin.Context) {

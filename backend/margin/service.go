@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ type downstreamSource interface {
 	Get() (*storage.Downstream, error)
 	MarginPricing(ctx context.Context) (*downstream.MarginPricing, error)
 	MarginLogs(ctx context.Context, start, end time.Time) ([]downstream.MarginLog, error)
+	ListChannels(ctx context.Context) ([]downstream.RemoteChannel, error)
 }
 
 type upstreamUsageSource interface {
@@ -82,6 +84,31 @@ func (s *Service) Collect(ctx context.Context) error {
 		bindings, err := s.downRepo.ListKeyBindings(item.ID)
 		if err != nil {
 			return err
+		}
+		remoteChannels, err := s.downstream.ListChannels(ctx)
+		if err != nil {
+			s.log.Warn("collect downstream channel routing failed", "err", err)
+		} else {
+			byRemoteChannel := make(map[int64]downstream.RemoteChannel, len(remoteChannels))
+			for _, channel := range remoteChannels {
+				byRemoteChannel[channel.ID] = channel
+			}
+			for i := range bindings {
+				if channel, ok := byRemoteChannel[bindings[i].DownstreamChannelID]; ok {
+					groups := channel.Groups
+					if len(groups) == 0 && strings.TrimSpace(channel.Group) != "" {
+						groups = []string{channel.Group}
+					}
+					rawGroups, _ := json.Marshal(groups)
+					if err := s.downRepo.UpdateKeyBindingRouting(item.ID, channel.ID, string(rawGroups), channel.Priority, channel.Weight); err != nil {
+						s.log.Warn("save downstream channel routing failed", "channel", channel.Name, "err", err)
+					} else {
+						bindings[i].DownstreamGroups = string(rawGroups)
+						bindings[i].DownstreamPriority = channel.Priority
+						bindings[i].DownstreamWeight = channel.Weight
+					}
+				}
+			}
 		}
 		if err := s.repo.ReplaceActiveBindingSnapshots(item.ID, bindings, now); err != nil {
 			return err
@@ -396,8 +423,9 @@ type TrendPoint struct {
 }
 
 type BreakdownItem struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID                          string   `json:"id"`
+	Name                        string   `json:"name"`
+	EstimatedExpectedMarginRate *float64 `json:"estimated_expected_gross_margin_rate"`
 	storage.MarginAggregate
 }
 
@@ -408,7 +436,7 @@ type Breakdown struct {
 	PageSize int             `json:"page_size"`
 }
 
-func (s *Service) Summary(start, end time.Time) (*Summary, error) {
+func (s *Service) Summary(ctx context.Context, start, end time.Time) (*Summary, error) {
 	item, err := s.downstream.Get()
 	if err != nil {
 		return nil, err
@@ -418,6 +446,173 @@ func (s *Service) Summary(start, end time.Time) (*Summary, error) {
 		return nil, err
 	}
 	return &Summary{MarginAggregate: storage.AggregateMargins(facts), Start: start, End: end}, nil
+}
+
+type marginRouteCandidate struct {
+	downGroup string
+	priority  int
+	weight    float64
+	margin    float64
+}
+
+type marginEstimateContext struct {
+	downstreamRatios map[string]float64
+	bindings         []storage.DownstreamKeyBinding
+}
+
+func (s *Service) marginEstimateContext(downstreamID uint) (*marginEstimateContext, error) {
+	pricingSnapshot, err := s.repo.ActivePriceSnapshot("downstream", downstreamID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	bindings, err := s.downRepo.ListKeyBindings(downstreamID)
+	if err != nil {
+		return nil, err
+	}
+	if len(bindings) == 0 {
+		return nil, nil
+	}
+	downstreamRatios := map[string]float64{}
+	_ = json.Unmarshal([]byte(pricingSnapshot.GroupRatiosJSON), &downstreamRatios)
+	return &marginEstimateContext{downstreamRatios: downstreamRatios, bindings: bindings}, nil
+}
+
+func (s *Service) estimatedExpectedMarginRateForGroup(ctx *marginEstimateContext, group string) *float64 {
+	if ctx == nil {
+		return nil
+	}
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return nil
+	}
+	candidates := make([]marginRouteCandidate, 0)
+	for _, binding := range ctx.bindings {
+		if !containsRoutingGroup(binding.DownstreamGroups, group) {
+			continue
+		}
+		upRatio := s.upstreamGroupRatio(binding)
+		if upRatio <= 0 {
+			continue
+		}
+		downRatio := ctx.downstreamRatios[group]
+		if downRatio <= 0 {
+			downRatio = 1
+		}
+		weight := float64(binding.DownstreamWeight)
+		if weight <= 0 {
+			weight = 1
+		}
+		marginRate := 1 - upRatio/downRatio
+		if channelCtx, err := s.channels.FindByID(binding.UpstreamChannelID); err == nil {
+			marginRate = 1 - connector.ApplyRechargeMultiplier(upRatio/downRatio, channelCtx.RechargeMultiplier, channelCtx.RechargeMultiplierMode)
+		}
+		candidates = append(candidates, marginRouteCandidate{
+			downGroup: group,
+			priority:  binding.DownstreamPriority,
+			weight:    weight,
+			margin:    marginRate,
+		})
+	}
+	return aggregateRouteCandidates(candidates)
+}
+
+func (s *Service) estimatedExpectedMarginRateForChannel(ctx *marginEstimateContext, channelID int64) *float64 {
+	if ctx == nil || channelID == 0 {
+		return nil
+	}
+	bindingFound := false
+	candidates := make([]marginRouteCandidate, 0)
+	for _, binding := range ctx.bindings {
+		if binding.DownstreamChannelID != channelID {
+			continue
+		}
+		bindingFound = true
+		upRatio := s.upstreamGroupRatio(binding)
+		if upRatio <= 0 {
+			continue
+		}
+		weight := float64(binding.DownstreamWeight)
+		if weight <= 0 {
+			weight = 1
+		}
+		for _, group := range decodeRoutingGroups(binding.DownstreamGroups) {
+			downRatio := ctx.downstreamRatios[group]
+			if downRatio <= 0 {
+				downRatio = 1
+			}
+			marginRate := 1 - upRatio/downRatio
+			if channelCtx, err := s.channels.FindByID(binding.UpstreamChannelID); err == nil {
+				marginRate = 1 - connector.ApplyRechargeMultiplier(upRatio/downRatio, channelCtx.RechargeMultiplier, channelCtx.RechargeMultiplierMode)
+			}
+			candidates = append(candidates, marginRouteCandidate{
+				downGroup: group,
+				priority:  binding.DownstreamPriority,
+				weight:    weight,
+				margin:    marginRate,
+			})
+		}
+		break
+	}
+	if !bindingFound {
+		return nil
+	}
+	return aggregateRouteCandidates(candidates)
+}
+
+func decodeRoutingGroups(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var groups []string
+	if err := json.Unmarshal([]byte(raw), &groups); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			out = append(out, group)
+		}
+	}
+	return out
+}
+
+func containsRoutingGroup(raw, target string) bool {
+	for _, group := range decodeRoutingGroups(raw) {
+		if group == target {
+			return true
+		}
+	}
+	return false
+}
+
+func aggregateRouteCandidates(candidates []marginRouteCandidate) *float64 {
+	if len(candidates) == 0 {
+		return nil
+	}
+	maxPriority := candidates[0].priority
+	for _, candidate := range candidates[1:] {
+		if candidate.priority > maxPriority {
+			maxPriority = candidate.priority
+		}
+	}
+	totalWeight := 0.0
+	totalMargin := 0.0
+	for _, candidate := range candidates {
+		if candidate.priority != maxPriority {
+			continue
+		}
+		totalWeight += candidate.weight
+		totalMargin += candidate.weight * candidate.margin
+	}
+	if totalWeight <= 0 {
+		return nil
+	}
+	value := totalMargin / totalWeight
+	return &value
 }
 
 func (s *Service) Trend(start, end time.Time, interval string) ([]TrendPoint, error) {
@@ -461,6 +656,10 @@ func (s *Service) Breakdown(scope string, start, end time.Time, page, pageSize i
 	if err != nil {
 		return nil, err
 	}
+	estimateCtx, err := s.marginEstimateContext(item.ID)
+	if err != nil {
+		return nil, err
+	}
 	groups := make(map[string][]storage.MarginFact)
 	names := make(map[string]string)
 	for _, fact := range facts {
@@ -476,7 +675,15 @@ func (s *Service) Breakdown(scope string, start, end time.Time, page, pageSize i
 	}
 	items := make([]BreakdownItem, 0, len(groups))
 	for key, rows := range groups {
-		items = append(items, BreakdownItem{ID: key, Name: names[key], MarginAggregate: storage.AggregateMargins(rows)})
+		item := BreakdownItem{ID: key, Name: names[key], MarginAggregate: storage.AggregateMargins(rows)}
+		if scope == "channel" {
+			if channelID, err := strconv.ParseInt(key, 10, 64); err == nil {
+				item.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForChannel(estimateCtx, channelID)
+			}
+		} else {
+			item.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForGroup(estimateCtx, key)
+		}
+		items = append(items, item)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		left, right := marginValue(items[i].GrossMarginRate), marginValue(items[j].GrossMarginRate)
