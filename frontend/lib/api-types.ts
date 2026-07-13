@@ -388,6 +388,7 @@ export interface DownstreamRemoteChannel {
   weight: number
   group?: string
   groups?: string[]
+  downstream_group_ratios?: Record<string, number>
   base_url?: string | null
   balance: number
   binding?: DownstreamKeyBinding | null

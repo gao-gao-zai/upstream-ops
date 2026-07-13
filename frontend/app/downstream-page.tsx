@@ -63,7 +63,7 @@ import type {
   DownstreamProbeResult,
   DownstreamRemoteChannel,
 } from "@/lib/api-types"
-import { absoluteTime, channelTypeLabel } from "@/lib/format"
+import { absoluteTime, channelTypeLabel, formatRatio } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 interface FormState {
@@ -127,6 +127,12 @@ function keyStatusClass(status: string) {
 
 function groupDisplay(option: DownstreamKeyOption) {
   return option.key.group_name || option.key.group || (option.key.group_id != null ? `#${option.key.group_id}` : "—")
+}
+
+function bindingUpstreamRatio(binding: DownstreamKeyBinding, options: DownstreamKeyOption[]) {
+  return options.find((option) => (
+    option.upstream_channel_id === binding.upstream_channel_id && option.key.id === binding.upstream_key_id
+  ))?.key.group_ratio ?? null
 }
 
 function channelStatusLabel(status: number) {
@@ -587,11 +593,13 @@ export default function DownstreamPage() {
                 ))}
               </div>
             ) : null}
-            <Table>
+            <div className="overflow-x-auto">
+            <Table className="min-w-[900px]">
               <TableHeader>
                 <TableRow>
                   <TableHead>下游渠道</TableHead>
                   <TableHead>当前绑定</TableHead>
+                  <TableHead>上游倍率</TableHead>
                   <TableHead>Key 状态</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
@@ -599,21 +607,22 @@ export default function DownstreamPage() {
               <TableBody>
                 {bindingsLoading && channels.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={4} className="h-28 text-center text-muted-foreground">
+                    <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">
                       <Loader2 className="mx-auto size-5 animate-spin" />
                     </TableCell>
                   </TableRow>
                 ) : channels.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={4} className="h-28 text-center text-muted-foreground">暂无下游渠道</TableCell>
+                    <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">暂无下游渠道</TableCell>
                   </TableRow>
                 ) : groupedChannels.map((group) => (
                   <Fragment key={group.key}>
                     <TableRow className="bg-muted/40 hover:bg-muted/40">
-                      <TableCell colSpan={4} className="py-2">
+                      <TableCell colSpan={5} className="py-2">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-medium text-foreground">{group.name}</span>
                           <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{group.channels.length} 个渠道</Badge>
+                          {!group.ungrouped ? <Badge variant="outline" className="h-5 px-1.5 text-[10px] tabular-nums">下游倍率 {formatRatio(group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}</Badge> : null}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -648,6 +657,13 @@ export default function DownstreamPage() {
                         </TableCell>
                         <TableCell>
                           {channel.binding ? (
+                            <span className="text-xs font-medium tabular-nums">{formatRatio(bindingUpstreamRatio(channel.binding, keyOptions.items))}</span>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {channel.binding ? (
                             <Badge variant="outline" className={cn("h-6", keyStatusClass(channel.binding.upstream_key_status))}>
                               {keyStatusLabel(channel.binding.upstream_key_status)}
                             </Badge>
@@ -675,6 +691,7 @@ export default function DownstreamPage() {
                 ))}
               </TableBody>
             </Table>
+            </div>
             </>
           )}
         </CardContent>
@@ -806,7 +823,7 @@ export default function DownstreamPage() {
                             </Badge>
                           </div>
                           <p className="mt-1 truncate text-xs text-muted-foreground">
-                            {groupDisplay(option)}
+                            {groupDisplay(option)} · 上游倍率 {formatRatio(option.key.group_ratio)}
                           </p>
                           {option.key.model_limits_enabled && option.key.model_limits ? (
                             <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">模型限制：{option.key.model_limits}</p>
@@ -828,6 +845,9 @@ export default function DownstreamPage() {
                 </div>
                 <p className="mt-1 text-muted-foreground">
                   原绑定：{selectedChannel.binding?.upstream_key_name || "未绑定"}。其他复用原 Key 的渠道不会被修改。
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  上游倍率 {formatRatio(selectedOption.key.group_ratio)} · 下游分组 {downstreamChannelGroups(selectedChannel).map((group) => `${group} ${formatRatio(selectedChannel.downstream_group_ratios?.[group] ?? 1)}`).join("、") || "—"}
                 </p>
                 {selectedOption.key.status !== "active" ? (
                   <p className="mt-1 flex items-center gap-1 text-warning">

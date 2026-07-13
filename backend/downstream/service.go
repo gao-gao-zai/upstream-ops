@@ -108,18 +108,19 @@ type Summary struct {
 }
 
 type RemoteChannel struct {
-	ID       int64                         `json:"id"`
-	Name     string                        `json:"name"`
-	Type     int                           `json:"type"`
-	Status   int                           `json:"status"`
-	Models   string                        `json:"models"`
-	Priority int                           `json:"priority"`
-	Weight   int                           `json:"weight"`
-	Group    string                        `json:"group,omitempty"`
-	Groups   []string                      `json:"groups,omitempty"`
-	BaseURL  *string                       `json:"base_url,omitempty"`
-	Balance  float64                       `json:"balance"`
-	Binding  *storage.DownstreamKeyBinding `json:"binding,omitempty"`
+	ID                    int64                         `json:"id"`
+	Name                  string                        `json:"name"`
+	Type                  int                           `json:"type"`
+	Status                int                           `json:"status"`
+	Models                string                        `json:"models"`
+	Priority              int                           `json:"priority"`
+	Weight                int                           `json:"weight"`
+	Group                 string                        `json:"group,omitempty"`
+	Groups                []string                      `json:"groups,omitempty"`
+	DownstreamGroupRatios map[string]float64            `json:"downstream_group_ratios,omitempty"`
+	BaseURL               *string                       `json:"base_url,omitempty"`
+	Balance               float64                       `json:"balance"`
+	Binding               *storage.DownstreamKeyBinding `json:"binding,omitempty"`
 }
 
 type ControlState struct {
@@ -401,7 +402,19 @@ func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {
 	if !item.Enabled {
 		return nil, errors.New("下游实例已停用")
 	}
+	channels, err := s.listChannels(ctx, item, token)
+	if err != nil {
+		return nil, err
+	}
+	groupRatios, err := s.readGroupRatios(ctx, item.SiteURL, item.UserID, token)
+	if err != nil {
+		return nil, err
+	}
+	attachDownstreamGroupRatios(channels, groupRatios)
+	return channels, nil
+}
 
+func (s *Service) listChannels(ctx context.Context, item *storage.Downstream, token string) ([]RemoteChannel, error) {
 	const pageSize = 100
 	channels := make([]RemoteChannel, 0)
 	for page := 1; ; page++ {
@@ -447,11 +460,14 @@ func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {
 // ReadControlState reads the complete NewAPI state used by the strategy planner.
 // The hash is used as an optimistic concurrency token before execution.
 func (s *Service) ReadControlState(ctx context.Context) (*ControlState, error) {
-	channels, err := s.ListChannels(ctx)
+	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
 	}
-	item, token, err := s.credentials()
+	if !item.Enabled {
+		return nil, errors.New("下游实例已停用")
+	}
+	channels, err := s.listChannels(ctx, item, token)
 	if err != nil {
 		return nil, err
 	}
@@ -459,9 +475,26 @@ func (s *Service) ReadControlState(ctx context.Context) (*ControlState, error) {
 	if err != nil {
 		return nil, err
 	}
+	attachDownstreamGroupRatios(channels, groupRatios)
 	state := &ControlState{Channels: channels, GroupRatios: groupRatios, ObservedAt: time.Now()}
 	state.Hash = controlStateHash(state.Channels, state.GroupRatios)
 	return state, nil
+}
+
+func attachDownstreamGroupRatios(channels []RemoteChannel, groupRatios map[string]float64) {
+	for i := range channels {
+		if len(channels[i].Groups) == 0 {
+			continue
+		}
+		channels[i].DownstreamGroupRatios = make(map[string]float64, len(channels[i].Groups))
+		for _, group := range channels[i].Groups {
+			ratio := groupRatios[group]
+			if ratio <= 0 {
+				ratio = 1
+			}
+			channels[i].DownstreamGroupRatios[group] = ratio
+		}
+	}
 }
 
 func (s *Service) UpdateChannelControl(ctx context.Context, change ChannelControlChange) error {
@@ -628,7 +661,7 @@ func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) 
 	if err != nil {
 		return err
 	}
-	channels, err := s.ListChannels(ctx)
+	channels, err := s.listChannels(ctx, item, token)
 	if err != nil {
 		return err
 	}

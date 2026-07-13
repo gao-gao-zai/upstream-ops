@@ -215,6 +215,10 @@ func TestListChannelsParsesRemoteGroups(t *testing.T) {
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/option/" {
+			_, _ = w.Write([]byte(`{"success":true,"data":[{"key":"GroupRatio","value":"{\"vip\":1.25,\"beta\":0.8,\"gold\":1.5,\"free\":1,\"trial\":0.5}"}]}`))
+			return
+		}
 		if r.URL.Path != "/api/channel/" {
 			http.NotFound(w, r)
 			return
@@ -258,10 +262,16 @@ func TestListChannelsParsesRemoteGroups(t *testing.T) {
 		}
 	}
 	assertGroups(0, []string{"vip", "beta"})
+	if !reflect.DeepEqual(channels[0].DownstreamGroupRatios, map[string]float64{"vip": 1.25, "beta": 0.8}) {
+		t.Fatalf("channel 0 downstream ratios = %#v", channels[0].DownstreamGroupRatios)
+	}
 	if channels[0].Priority != 7 || channels[0].Weight != 3 {
 		t.Fatalf("priority/weight = %d/%d, want 7/3", channels[0].Priority, channels[0].Weight)
 	}
 	assertGroups(1, []string{"gold"})
 	assertGroups(2, []string{"free", "trial"})
 	assertGroups(3, []string{"default"})
+	if channels[3].DownstreamGroupRatios["default"] != 1 {
+		t.Fatalf("default downstream ratio = %v", channels[3].DownstreamGroupRatios["default"])
+	}
 }
