@@ -1,0 +1,449 @@
+package strategy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/storage"
+)
+
+type ExecutionDetail struct {
+	storage.StrategyExecutionRun
+	Steps []storage.StrategyExecutionStep `json:"steps"`
+}
+
+func (s *Service) Approve(planID uint, actor string) (*PlanDetail, error) {
+	plan, err := s.repo.Plan(planID)
+	if err != nil {
+		return nil, err
+	}
+	if plan.Status != "ready" && plan.Status != "approval_required" {
+		return nil, errors.New("当前计划不能审批")
+	}
+	if time.Now().After(plan.ValidUntil) {
+		_ = s.repo.UpdatePlanStatus(planID, "superseded", "计划已过期")
+		return nil, errors.New("计划已过期，请重新评估")
+	}
+	if actor == "" {
+		actor = "operator"
+	}
+	if err := s.repo.ApprovePlan(planID, actor, time.Now()); err != nil {
+		return nil, err
+	}
+	return s.Plan(planID)
+}
+
+func (s *Service) Reject(planID uint, reason string) error {
+	plan, err := s.repo.Plan(planID)
+	if err != nil {
+		return err
+	}
+	if plan.Status == "executing" || plan.Status == "applied" || plan.Status == "partially_applied" {
+		return errors.New("执行中或已有动作执行的计划不能拒绝")
+	}
+	if reason == "" {
+		reason = "人工拒绝"
+	}
+	return s.repo.UpdatePlanStatus(planID, "rejected", reason)
+}
+
+func (s *Service) Execute(ctx context.Context, planID uint, actor string) (*ExecutionDetail, error) {
+	return s.execute(ctx, planID, 0, actor)
+}
+
+func (s *Service) ExecuteAction(ctx context.Context, planID, actionID uint, actor string) (*ExecutionDetail, error) {
+	if actionID == 0 {
+		return nil, errors.New("动作 ID 无效")
+	}
+	return s.execute(ctx, planID, actionID, actor)
+}
+
+func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string) (*ExecutionDetail, error) {
+	s.executeMu.Lock()
+	defer s.executeMu.Unlock()
+
+	plan, err := s.repo.Plan(planID)
+	if err != nil {
+		return nil, err
+	}
+	if !canExecutePlan(plan.Status) {
+		return nil, errors.New("当前计划不能执行")
+	}
+	if time.Now().After(plan.ValidUntil) {
+		status := "superseded"
+		if plan.Status == "partially_applied" {
+			status = "partially_applied"
+		}
+		_ = s.repo.UpdatePlanStatus(planID, status, "剩余动作已过期，请重新评估")
+		return nil, errors.New("计划已过期，请重新评估")
+	}
+	actions, err := s.repo.Actions(planID)
+	if err != nil {
+		return nil, err
+	}
+	executable := make([]storage.RecommendationAction, 0, len(actions))
+	for _, action := range actions {
+		if actionID != 0 && action.ID != actionID {
+			continue
+		}
+		if action.ActionType != "notify_only" && action.BlockedReason == "" && action.Status != "applied" {
+			executable = append(executable, action)
+		}
+	}
+	if len(executable) == 0 {
+		if actionID != 0 {
+			if action, actionErr := s.repo.Action(planID, actionID); actionErr != nil {
+				return nil, actionErr
+			} else if action.Status == "applied" {
+				return nil, errors.New("该动作已经执行")
+			}
+			return nil, errors.New("该动作不可执行")
+		}
+		return nil, errors.New("计划没有可执行动作")
+	}
+	if actor == "" {
+		actor = "operator"
+	}
+	state, err := s.control.ReadControlState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	expectedHash := plan.BaseStateHash
+	if previous, previousErr := s.repo.LastAppliedRunForPlan(planID); previousErr == nil {
+		expectedHash = previous.FinalStateHash
+	}
+	if state.Hash != expectedHash {
+		_ = s.repo.UpdatePlanStatus(planID, "conflicted", "下游配置已变化")
+		return nil, errors.New("下游配置已变化，请重新生成建议")
+	}
+
+	run := &storage.StrategyExecutionRun{PlanID: planID, Status: "running", StartedAt: time.Now(), InitialStateHash: state.Hash}
+	if err := s.repo.CreateRun(run); err != nil {
+		return nil, err
+	}
+	_ = s.repo.UpdatePlanStatus(planID, "executing", "")
+	applied := make([]storage.RecommendationAction, 0, len(executable))
+	for _, action := range executable {
+		_ = s.repo.UpdateActionExecution(action.ID, "executing", actor, &run.ID, nil)
+		step, stepErr := s.executeAction(ctx, run.ID, action)
+		if stepErr != nil {
+			run.Status = "failed"
+			run.ErrorMessage = stepErr.Error()
+			now := time.Now()
+			run.FinishedAt = &now
+			toCompensate := append(append([]storage.RecommendationAction(nil), applied...), action)
+			compensated := s.compensate(ctx, run.ID, toCompensate)
+			actionStatus := "failed"
+			if compensated {
+				run.Status = "compensated"
+				run.CompensationState = "complete"
+				actionStatus = "compensated"
+			} else if len(applied) > 0 {
+				run.CompensationState = "failed"
+			}
+			for _, reverted := range toCompensate {
+				_ = s.repo.UpdateActionExecution(reverted.ID, actionStatus, actor, &run.ID, nil)
+			}
+			_ = s.repo.SaveRun(run)
+			s.syncPlanStatus(planID, run.Status, now)
+			detail, _ := s.Execution(run.ID)
+			return detail, fmt.Errorf("执行动作 %d 失败: %w", step.Sequence, stepErr)
+		}
+		executedAt := time.Now()
+		_ = s.repo.UpdateActionExecution(action.ID, "applied", actor, &run.ID, &executedAt)
+		applied = append(applied, action)
+		run.FinalStateHash = step.AfterHash
+	}
+	run.Status = "applied"
+	now := time.Now()
+	run.FinishedAt = &now
+	if err := s.repo.SaveRun(run); err != nil {
+		return nil, err
+	}
+	s.syncPlanStatus(planID, "partially_applied", now)
+	return s.Execution(run.ID)
+}
+
+func canExecutePlan(status string) bool {
+	switch status {
+	case "ready", "approved", "approval_required", "partially_applied", "failed", "compensated":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) syncPlanStatus(planID uint, fallback string, at time.Time) {
+	actions, err := s.repo.Actions(planID)
+	if err != nil {
+		return
+	}
+	executable, applied := 0, 0
+	for _, action := range actions {
+		if action.ActionType == "notify_only" || action.BlockedReason != "" {
+			continue
+		}
+		executable++
+		if action.Status == "applied" {
+			applied++
+		}
+	}
+	status := fallback
+	if executable > 0 && applied == executable {
+		status = "applied"
+	} else if applied > 0 {
+		status = "partially_applied"
+	}
+	_ = s.repo.MarkPlanExecuted(planID, status, at)
+}
+
+func (s *Service) executeAction(ctx context.Context, runID uint, action storage.RecommendationAction) (*storage.StrategyExecutionStep, error) {
+	beforeState, err := s.control.ReadControlState(ctx)
+	if err != nil {
+		return &storage.StrategyExecutionStep{Sequence: action.Sequence}, err
+	}
+	step := &storage.StrategyExecutionStep{RunID: runID, ActionID: action.ID, Sequence: action.Sequence, Status: "running", BeforeHash: beforeState.Hash, BeforeJSON: action.BeforeJSON, StartedAt: time.Now()}
+	if err := s.repo.CreateStep(step); err != nil {
+		return step, err
+	}
+	if err := s.applyAction(ctx, action, beforeState.Hash, false); err != nil {
+		step.Status = "failed"
+		step.ErrorMessage = err.Error()
+		now := time.Now()
+		step.FinishedAt = &now
+		_ = s.repo.SaveStep(step)
+		return step, err
+	}
+	afterState, err := s.control.ReadControlState(ctx)
+	if err == nil {
+		err = verifyAction(action, afterState)
+	}
+	now := time.Now()
+	step.FinishedAt = &now
+	if err != nil {
+		step.Status = "verification_failed"
+		step.ErrorMessage = err.Error()
+		_ = s.repo.SaveStep(step)
+		return step, err
+	}
+	step.Status = "applied"
+	step.AfterHash = afterState.Hash
+	step.AfterJSON = action.AfterJSON
+	if err := s.repo.SaveStep(step); err != nil {
+		return step, err
+	}
+	return step, nil
+}
+
+func (s *Service) applyAction(ctx context.Context, action storage.RecommendationAction, expectedHash string, reverse bool) error {
+	values := decodeMap(action.AfterJSON)
+	if reverse {
+		values = decodeMap(action.BeforeJSON)
+	}
+	switch action.ActionType {
+	case "set_group_routing":
+		changes, err := decodeRoutingChanges(values)
+		if err != nil {
+			return err
+		}
+		for _, change := range changes {
+			if err := s.control.UpdateChannelControl(ctx, change); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "set_priority":
+		id, _ := strconv.ParseInt(action.ScopeID, 10, 64)
+		value, ok := numberInt(values["priority"])
+		if !ok {
+			return errors.New("Priority 动作参数无效")
+		}
+		return s.control.UpdateChannelControl(ctx, downstream.ChannelControlChange{ID: id, Priority: &value})
+	case "set_weight":
+		id, _ := strconv.ParseInt(action.ScopeID, 10, 64)
+		value, ok := numberInt(values["weight"])
+		if !ok {
+			return errors.New("Weight 动作参数无效")
+		}
+		return s.control.UpdateChannelControl(ctx, downstream.ChannelControlChange{ID: id, Weight: &value})
+	case "set_group_ratio":
+		value, ok := numberFloat(values["ratio"])
+		if !ok {
+			return errors.New("倍率动作参数无效")
+		}
+		return s.control.UpdateGroupRatio(ctx, action.ScopeID, value, expectedHash)
+	default:
+		return fmt.Errorf("不支持的动作类型 %s", action.ActionType)
+	}
+}
+
+func verifyAction(action storage.RecommendationAction, state *downstream.ControlState) error {
+	return verifyActionValues(action, state, decodeMap(action.AfterJSON))
+}
+
+func verifyActionValues(action storage.RecommendationAction, state *downstream.ControlState, values map[string]any) error {
+	switch action.ActionType {
+	case "set_group_routing":
+		changes, err := decodeRoutingChanges(values)
+		if err != nil {
+			return err
+		}
+		for _, expected := range changes {
+			found := false
+			for _, channel := range state.Channels {
+				if channel.ID != expected.ID {
+					continue
+				}
+				found = true
+				if expected.Priority != nil && channel.Priority != *expected.Priority {
+					return fmt.Errorf("渠道 %d Priority 读回验证失败", expected.ID)
+				}
+				if expected.Weight != nil && channel.Weight != *expected.Weight {
+					return fmt.Errorf("渠道 %d Weight 读回验证失败", expected.ID)
+				}
+				break
+			}
+			if !found {
+				return fmt.Errorf("下游渠道 %d 不存在", expected.ID)
+			}
+		}
+		return nil
+	case "set_priority", "set_weight":
+		id, _ := strconv.ParseInt(action.ScopeID, 10, 64)
+		for _, channel := range state.Channels {
+			if channel.ID != id {
+				continue
+			}
+			if action.ActionType == "set_priority" {
+				expected, _ := numberInt(values["priority"])
+				if channel.Priority != expected {
+					return errors.New("Priority 读回验证失败")
+				}
+			} else {
+				expected, _ := numberInt(values["weight"])
+				if channel.Weight != expected {
+					return errors.New("Weight 读回验证失败")
+				}
+			}
+			return nil
+		}
+		return errors.New("下游渠道不存在")
+	case "set_group_ratio":
+		expected, _ := numberFloat(values["ratio"])
+		if !almostEqual(state.GroupRatios[action.ScopeID], expected) {
+			return errors.New("分组倍率读回验证失败")
+		}
+	}
+	return nil
+}
+
+func decodeRoutingChanges(values map[string]any) ([]downstream.ChannelControlChange, error) {
+	raw, ok := values["channels"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil, errors.New("分组路由动作参数无效")
+	}
+	changes := make([]downstream.ChannelControlChange, 0, len(raw))
+	for _, item := range raw {
+		row, ok := item.(map[string]any)
+		if !ok {
+			return nil, errors.New("分组路由渠道参数无效")
+		}
+		id, ok := numberInt(row["id"])
+		if !ok || id <= 0 {
+			return nil, errors.New("分组路由渠道 ID 无效")
+		}
+		change := downstream.ChannelControlChange{ID: int64(id)}
+		if value, exists := row["priority"]; exists {
+			priority, valid := numberInt(value)
+			if !valid {
+				return nil, errors.New("分组路由 Priority 参数无效")
+			}
+			change.Priority = &priority
+		}
+		if value, exists := row["weight"]; exists {
+			weight, valid := numberInt(value)
+			if !valid {
+				return nil, errors.New("分组路由 Weight 参数无效")
+			}
+			change.Weight = &weight
+		}
+		if change.Priority == nil && change.Weight == nil {
+			return nil, errors.New("分组路由渠道没有变更字段")
+		}
+		changes = append(changes, change)
+	}
+	return changes, nil
+}
+
+func (s *Service) compensate(ctx context.Context, runID uint, actions []storage.RecommendationAction) bool {
+	ok := true
+	for i := len(actions) - 1; i >= 0; i-- {
+		action := actions[i]
+		state, err := s.control.ReadControlState(ctx)
+		if err == nil {
+			err = s.applyAction(ctx, action, state.Hash, true)
+		}
+		if err == nil {
+			state, err = s.control.ReadControlState(ctx)
+		}
+		if err == nil {
+			err = verifyActionValues(action, state, decodeMap(action.BeforeJSON))
+		}
+		now := time.Now()
+		step := &storage.StrategyExecutionStep{RunID: runID, ActionID: action.ID, Sequence: 100000 + action.Sequence, Status: "compensated", BeforeJSON: action.AfterJSON, AfterJSON: action.BeforeJSON, StartedAt: now, FinishedAt: &now}
+		if err != nil {
+			step.Status = "compensation_failed"
+			step.ErrorMessage = err.Error()
+			ok = false
+		}
+		_ = s.repo.CreateStep(step)
+	}
+	return ok
+}
+
+func numberInt(value any) (int, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return int(typed), true
+	case int:
+		return typed, true
+	default:
+		return 0, false
+	}
+}
+
+func numberFloat(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case int:
+		return float64(typed), true
+	default:
+		return 0, false
+	}
+}
+
+func (s *Service) ListExecutions(limit int) ([]storage.StrategyExecutionRun, error) {
+	return s.repo.ListRuns(limit)
+}
+
+func (s *Service) Execution(id uint) (*ExecutionDetail, error) {
+	runs, err := s.repo.ListRuns(200)
+	if err != nil {
+		return nil, err
+	}
+	for _, run := range runs {
+		if run.ID == id {
+			steps, stepErr := s.repo.Steps(id)
+			if stepErr != nil {
+				return nil, stepErr
+			}
+			return &ExecutionDetail{StrategyExecutionRun: run, Steps: steps}, nil
+		}
+	}
+	return nil, errors.New("执行记录不存在")
+}

@@ -275,6 +275,7 @@ export interface SystemSchedulerConfig {
   marginCollectCron: string
   marginSettleCron: string
   marginReconcileCron: string
+  strategyCron: string
   concurrency: number
   retention: SystemSchedulerRetentionConfig
 }
@@ -490,6 +491,158 @@ export interface MarginJobState {
   finished_at?: string
   last_success_at?: string
   last_error?: string
+}
+
+export type StrategyMode = "observe" | "recommend" | "execute"
+
+export interface StrategyPolicy {
+  id: number
+  name: string
+  enabled: boolean
+  mode: StrategyMode
+  target_margin: number
+  band_low: number
+  band_high: number
+  hard_floor: number
+  max_primary_share: number
+  min_primary_channels: number
+  max_raise_pct: number
+  max_lower_pct: number
+  price_gain: number
+  auto_weight: boolean
+  auto_priority: boolean
+  auto_raise_price: boolean
+  auto_lower_price: boolean
+  cooldown_minutes: number
+  version: number
+  created_at: string
+  updated_at: string
+}
+
+export interface StrategyAction {
+  id: number
+  plan_id: number
+  sequence: number
+  action_type: string
+  status: string
+  risk_level: number
+  scope_type: string
+  scope_id: string
+  reason_code: string
+  before: Record<string, unknown>
+  after: Record<string, unknown>
+  impact: Record<string, unknown>
+  auto_eligible: boolean
+  blocked_reason?: string
+  executed_at?: string
+  executed_by?: string
+  execution_run_id?: number
+}
+
+export interface StrategyScenario {
+  id: number
+  plan_id: number
+  scenario_code: string
+  scope_id: string
+  passed: boolean
+  revenue: number
+  cost: number
+  margin: number | null
+  coverage_gap?: string
+  result: Record<string, unknown>
+}
+
+export interface StrategyGroupChannel {
+  id: number
+  name: string
+  cost_rate: number
+  share: number
+  weight: number
+  confidence: string
+}
+
+export interface StrategyGroupSummary {
+  group: string
+  confidence: string
+  current_margin: number
+  hour_margin: number | null
+  proposed_margin: number | null
+  worst_margin: number | null
+  current_ratio: number
+  proposed_ratio: number
+  passed: boolean
+  channels: StrategyGroupChannel[]
+}
+
+export interface StrategyPlan {
+  id: number
+  policy_id: number
+  status: string
+  trigger: string
+  planner_version: number
+  observation_at: string
+  valid_until: string
+  base_state_hash: string
+  input_digest: string
+  plan_digest: string
+  expected_margin: number | null
+  worst_margin: number | null
+  confidence: string
+  blocked_reason?: string
+  approved_at?: string
+  approved_by?: string
+  executed_at?: string
+  created_at: string
+  updated_at: string
+  summary: {
+    groups?: StrategyGroupSummary[]
+    action_count?: number
+    executable_count?: number
+    blocked_count?: number
+    health_signals_used?: boolean
+  }
+  actions: StrategyAction[]
+  scenarios: StrategyScenario[]
+}
+
+export interface StrategyPlanSummary extends Omit<StrategyPlan, "summary" | "actions" | "scenarios"> {
+  action_count: number
+  executable_count: number
+  blocked_count: number
+}
+
+export interface StrategyExecutionStep {
+  id: number
+  run_id: number
+  action_id: number
+  sequence: number
+  status: string
+  before_hash?: string
+  after_hash?: string
+  error_message?: string
+  started_at: string
+  finished_at?: string
+}
+
+export interface StrategyExecution {
+  id: number
+  plan_id: number
+  status: string
+  started_at: string
+  finished_at?: string
+  initial_state_hash: string
+  final_state_hash?: string
+  error_message?: string
+  compensation_state?: string
+  created_at: string
+  steps?: StrategyExecutionStep[]
+}
+
+export interface StrategyOverview {
+  policy: StrategyPolicy
+  latest_plan?: StrategyPlan
+  pending_approvals: number
+  last_execution?: StrategyExecution
 }
 
 export interface ApplyConfigResult {

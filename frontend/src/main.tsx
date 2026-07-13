@@ -15,6 +15,7 @@ import CaptchaPage from '@/app/captcha-page'
 import NotificationsPage from '@/app/notifications-page'
 import SettingsPage from '@/app/settings-page'
 import DownstreamPage from '@/app/downstream-page'
+import StrategyPage from '@/app/strategy-page'
 import '@/app/globals.css'
 
 createRoot(document.getElementById('root')!).render(
@@ -32,6 +33,7 @@ createRoot(document.getElementById('root')!).render(
                     <Route path="notifications" element={<NotificationsPage />} />
                     <Route path="settings" element={<SettingsPage />} />
                     <Route path="downstream" element={<DownstreamPage />} />
+                    <Route path="strategy" element={<StrategyPage />} />
                   </Route>
                 </Routes>
               </AddChannelProvider>

@@ -501,10 +501,7 @@ func (s *Service) estimatedExpectedMarginRateForGroup(ctx *marginEstimateContext
 		if downRatio <= 0 {
 			downRatio = 1
 		}
-		weight := float64(binding.DownstreamWeight)
-		if weight <= 0 {
-			weight = 1
-		}
+		weight := float64(binding.DownstreamWeight + 10)
 		marginRate := 1 - upRatio/downRatio
 		if channelCtx, err := s.channels.FindByID(binding.UpstreamChannelID); err == nil {
 			marginRate = 1 - connector.ApplyRechargeMultiplier(upRatio/downRatio, channelCtx.RechargeMultiplier, channelCtx.RechargeMultiplierMode)
@@ -534,10 +531,7 @@ func (s *Service) estimatedExpectedMarginRateForChannel(ctx *marginEstimateConte
 		if upRatio <= 0 {
 			continue
 		}
-		weight := float64(binding.DownstreamWeight)
-		if weight <= 0 {
-			weight = 1
-		}
+		weight := float64(binding.DownstreamWeight + 10)
 		for _, group := range decodeRoutingGroups(binding.DownstreamGroups) {
 			downRatio := ctx.downstreamRatios[group]
 			if downRatio <= 0 {

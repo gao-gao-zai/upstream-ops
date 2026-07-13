@@ -19,6 +19,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
+	strategyservice "github.com/bejix/upstream-ops/backend/strategy"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -71,6 +72,21 @@ type downstreamService interface {
 	UnbindChannel(ctx context.Context, downstreamChannelID int64) error
 }
 
+type strategyService interface {
+	Policy() (*storage.StrategyPolicy, error)
+	UpdatePolicy(input strategyservice.PolicyUpdate) (*storage.StrategyPolicy, error)
+	Overview() (*strategyservice.Overview, error)
+	Evaluate(ctx context.Context, trigger string) (*strategyservice.PlanDetail, error)
+	ListPlans(limit int) ([]strategyservice.RecommendationPlanSummary, error)
+	Plan(id uint) (*strategyservice.PlanDetail, error)
+	Approve(planID uint, actor string) (*strategyservice.PlanDetail, error)
+	Reject(planID uint, reason string) error
+	Execute(ctx context.Context, planID uint, actor string) (*strategyservice.ExecutionDetail, error)
+	ExecuteAction(ctx context.Context, planID, actionID uint, actor string) (*strategyservice.ExecutionDetail, error)
+	ListExecutions(limit int) ([]storage.StrategyExecutionRun, error)
+	Execution(id uint) (*strategyservice.ExecutionDetail, error)
+}
+
 // Deps 把所有 handler 需要的依赖打包传入。
 type Deps struct {
 	DB            *gorm.DB
@@ -86,6 +102,7 @@ type Deps struct {
 	ChannelSvc    channelService
 	DownstreamSvc downstreamService
 	MarginSvc     marginService
+	StrategySvc   strategyService
 	Monitor       monitorService
 	Dispatcher    *notify.Dispatcher
 	Log           *slog.Logger
@@ -119,6 +136,7 @@ func Register(r *gin.Engine, d *Deps) {
 		registerChannels(api, d)
 		registerDownstream(api, d)
 		registerMargins(api, d)
+		registerStrategy(api, d)
 		registerCaptchas(api, d)
 		registerNotifications(api, d)
 		registerAnnouncements(api, d)

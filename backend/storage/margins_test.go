@@ -75,6 +75,13 @@ func TestAggregateMarginsReturnsNullForZeroRevenue(t *testing.T) {
 	}
 }
 
+func TestAggregateMarginsEmptyFacts(t *testing.T) {
+	got := AggregateMargins(nil)
+	if got.Quality != MarginQualityUnavailable || got.GrossMarginRate != nil || got.Cost != nil {
+		t.Fatalf("unexpected empty aggregate: %#v", got)
+	}
+}
+
 func TestMarginsUpsertFactsIsIdempotent(t *testing.T) {
 	db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: filepath.Join(t.TempDir(), "margin.db")})
 	if err != nil {

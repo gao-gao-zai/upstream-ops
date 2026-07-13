@@ -719,6 +719,9 @@ export default function SettingsPage() {
                 <Field label="毛利校准 Cron" description="重新核对最近三天的延迟日志。">
                   <Input value={form.scheduler.marginReconcileCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, marginReconcileCron: e.target.value } } : prev)} />
                 </Field>
+                <Field label="策略评估 Cron" description="生成推荐计划；仅 execute 模式可能自动执行。">
+                  <Input value={form.scheduler.strategyCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, strategyCron: e.target.value } } : prev)} />
+                </Field>
                 <Field
                   label="并发数"
                   description="调度器每轮最多同时处理的任务数。"

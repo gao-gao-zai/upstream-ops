@@ -310,6 +310,130 @@ type MarginJobState struct {
 
 func (MarginJobState) TableName() string { return "margin_job_states" }
 
+// StrategyPolicy controls recommendation generation and action-level automation.
+// The first release intentionally excludes channel health signals.
+type StrategyPolicy struct {
+	ID                 uint      `gorm:"primaryKey" json:"id"`
+	Name               string    `gorm:"size:128;not null" json:"name"`
+	Enabled            bool      `gorm:"not null;default:true" json:"enabled"`
+	Mode               string    `gorm:"size:16;not null;default:'recommend'" json:"mode"`
+	TargetMargin       float64   `gorm:"not null;default:0.15" json:"target_margin"`
+	BandLow            float64   `gorm:"not null;default:0.13" json:"band_low"`
+	BandHigh           float64   `gorm:"not null;default:0.17" json:"band_high"`
+	HardFloor          float64   `gorm:"not null;default:0.10" json:"hard_floor"`
+	MaxPrimaryShare    float64   `gorm:"not null;default:0.70" json:"max_primary_share"`
+	MinPrimaryChannels int       `gorm:"not null;default:2" json:"min_primary_channels"`
+	MaxRaisePct        float64   `gorm:"not null;default:0.05" json:"max_raise_pct"`
+	MaxLowerPct        float64   `gorm:"not null;default:0.02" json:"max_lower_pct"`
+	PriceGain          float64   `gorm:"not null;default:0.40" json:"price_gain"`
+	AutoWeight         bool      `gorm:"not null;default:true" json:"auto_weight"`
+	AutoPriority       bool      `gorm:"not null;default:false" json:"auto_priority"`
+	AutoRaisePrice     bool      `gorm:"not null;default:false" json:"auto_raise_price"`
+	AutoLowerPrice     bool      `gorm:"not null;default:false" json:"auto_lower_price"`
+	CooldownMinutes    int       `gorm:"not null;default:30" json:"cooldown_minutes"`
+	Version            int       `gorm:"not null;default:1" json:"version"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+func (StrategyPolicy) TableName() string { return "strategy_policies" }
+
+type RecommendationPlan struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	PolicyID       uint       `gorm:"not null;index" json:"policy_id"`
+	Status         string     `gorm:"size:32;not null;index" json:"status"`
+	Trigger        string     `gorm:"size:32;not null" json:"trigger"`
+	PlannerVersion int        `gorm:"not null;default:1" json:"planner_version"`
+	ObservationAt  time.Time  `gorm:"not null;index" json:"observation_at"`
+	ValidUntil     time.Time  `gorm:"not null;index" json:"valid_until"`
+	BaseStateHash  string     `gorm:"size:64;not null" json:"base_state_hash"`
+	InputDigest    string     `gorm:"size:64;not null;index" json:"input_digest"`
+	PlanDigest     string     `gorm:"size:64;not null;uniqueIndex" json:"plan_digest"`
+	ExpectedMargin *float64   `json:"expected_margin,omitempty"`
+	WorstMargin    *float64   `json:"worst_margin,omitempty"`
+	Confidence     string     `gorm:"size:24;not null" json:"confidence"`
+	SummaryJSON    string     `gorm:"type:text;not null" json:"-"`
+	BlockedReason  string     `gorm:"type:text" json:"blocked_reason,omitempty"`
+	ApprovedAt     *time.Time `json:"approved_at,omitempty"`
+	ApprovedBy     string     `gorm:"size:128" json:"approved_by,omitempty"`
+	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+func (RecommendationPlan) TableName() string { return "recommendation_plans" }
+
+type RecommendationAction struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	PlanID         uint       `gorm:"not null;index:idx_plan_action_sequence" json:"plan_id"`
+	Sequence       int        `gorm:"not null;index:idx_plan_action_sequence" json:"sequence"`
+	ActionType     string     `gorm:"size:32;not null;index" json:"action_type"`
+	Status         string     `gorm:"size:32;not null;default:'pending';index" json:"status"`
+	RiskLevel      int        `gorm:"not null" json:"risk_level"`
+	ScopeType      string     `gorm:"size:32;not null" json:"scope_type"`
+	ScopeID        string     `gorm:"size:128;not null" json:"scope_id"`
+	ReasonCode     string     `gorm:"size:64;not null" json:"reason_code"`
+	BeforeJSON     string     `gorm:"type:text;not null" json:"-"`
+	AfterJSON      string     `gorm:"type:text;not null" json:"-"`
+	ImpactJSON     string     `gorm:"type:text;not null" json:"-"`
+	AutoEligible   bool       `gorm:"not null" json:"auto_eligible"`
+	BlockedReason  string     `gorm:"type:text" json:"blocked_reason,omitempty"`
+	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
+	ExecutedBy     string     `gorm:"size:128" json:"executed_by,omitempty"`
+	ExecutionRunID *uint      `json:"execution_run_id,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+func (RecommendationAction) TableName() string { return "recommendation_actions" }
+
+type StrategyScenarioResult struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	PlanID       uint      `gorm:"not null;index:idx_plan_scenario" json:"plan_id"`
+	ScenarioCode string    `gorm:"size:64;not null;index:idx_plan_scenario" json:"scenario_code"`
+	ScopeID      string    `gorm:"size:128;not null;index:idx_plan_scenario" json:"scope_id"`
+	Passed       bool      `gorm:"not null" json:"passed"`
+	Revenue      float64   `gorm:"not null" json:"revenue"`
+	Cost         float64   `gorm:"not null" json:"cost"`
+	Margin       *float64  `json:"margin,omitempty"`
+	CoverageGap  string    `gorm:"type:text" json:"coverage_gap,omitempty"`
+	ResultJSON   string    `gorm:"type:text;not null" json:"-"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func (StrategyScenarioResult) TableName() string { return "strategy_scenario_results" }
+
+type StrategyExecutionRun struct {
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	PlanID            uint       `gorm:"not null;index" json:"plan_id"`
+	Status            string     `gorm:"size:32;not null;index" json:"status"`
+	StartedAt         time.Time  `gorm:"not null;index" json:"started_at"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	InitialStateHash  string     `gorm:"size:64;not null" json:"initial_state_hash"`
+	FinalStateHash    string     `gorm:"size:64" json:"final_state_hash,omitempty"`
+	ErrorMessage      string     `gorm:"type:text" json:"error_message,omitempty"`
+	CompensationState string     `gorm:"size:32" json:"compensation_state,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+func (StrategyExecutionRun) TableName() string { return "strategy_execution_runs" }
+
+type StrategyExecutionStep struct {
+	ID           uint       `gorm:"primaryKey" json:"id"`
+	RunID        uint       `gorm:"not null;index:idx_run_step_sequence" json:"run_id"`
+	ActionID     uint       `gorm:"not null;index" json:"action_id"`
+	Sequence     int        `gorm:"not null;index:idx_run_step_sequence" json:"sequence"`
+	Status       string     `gorm:"size:32;not null" json:"status"`
+	BeforeHash   string     `gorm:"size:64" json:"before_hash,omitempty"`
+	AfterHash    string     `gorm:"size:64" json:"after_hash,omitempty"`
+	BeforeJSON   string     `gorm:"type:text" json:"-"`
+	AfterJSON    string     `gorm:"type:text" json:"-"`
+	ErrorMessage string     `gorm:"type:text" json:"error_message,omitempty"`
+	StartedAt    time.Time  `gorm:"not null" json:"started_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
+func (StrategyExecutionStep) TableName() string { return "strategy_execution_steps" }
+
 // UpstreamAnnouncement 保存从上游渠道同步到的公告。
 type UpstreamAnnouncement struct {
 	ID              uint       `gorm:"primaryKey" json:"id"`

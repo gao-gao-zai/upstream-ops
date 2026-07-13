@@ -27,6 +27,7 @@ type Scheduler struct {
 	cipher        *crypto.Cipher
 	proxy         config.ProxyConfig
 	margin        marginService
+	strategy      strategyService
 }
 
 type marginService interface {
@@ -35,6 +36,10 @@ type marginService interface {
 	Settle(ctx context.Context, start, end time.Time, backfill bool) error
 	Reconcile(ctx context.Context) error
 	DeleteFactsBefore(cutoff time.Time) (int64, error)
+}
+
+type strategyService interface {
+	EvaluateScheduled(ctx context.Context) error
 }
 
 func New(
@@ -48,6 +53,7 @@ func New(
 	cipher *crypto.Cipher,
 	proxy config.ProxyConfig,
 	margin marginService,
+	strategy strategyService,
 	log *slog.Logger,
 ) *Scheduler {
 	return &Scheduler{
@@ -63,6 +69,7 @@ func New(
 		cipher:        cipher,
 		proxy:         proxy,
 		margin:        margin,
+		strategy:      strategy,
 	}
 }
 
@@ -92,6 +99,11 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 	}
+	if s.strategy != nil && s.cfg.StrategyCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.StrategyCron, s.runStrategy); err != nil {
+			return err
+		}
+	}
 	if s.cfg.Retention.Cron != "" && s.hasRetention() {
 		if _, err := s.cron.AddFunc(s.cfg.Retention.Cron, s.runRetention); err != nil {
 			return err
@@ -104,6 +116,7 @@ func (s *Scheduler) Start() error {
 		"rateCron", s.cfg.RateCron,
 		"marginCollectCron", s.cfg.MarginCollectCron,
 		"marginSettleCron", s.cfg.MarginSettleCron,
+		"strategyCron", s.cfg.StrategyCron,
 		"retentionCron", s.cfg.Retention.Cron,
 		"concurrency", s.cfg.Concurrency,
 	)
@@ -147,6 +160,14 @@ func (s *Scheduler) runMarginSettle() {
 	end := time.Now().Truncate(time.Hour)
 	if err := s.margin.Settle(ctx, end.Add(-time.Hour), end, false); err != nil {
 		s.log.Warn("margin settle failed", "err", err)
+	}
+}
+
+func (s *Scheduler) runStrategy() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := s.strategy.EvaluateScheduled(ctx); err != nil {
+		s.log.Warn("strategy evaluation failed", "err", err)
 	}
 }
 

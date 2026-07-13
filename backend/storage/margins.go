@@ -234,10 +234,10 @@ func worstMarginQuality(values []MarginQuality) MarginQuality {
 		MarginQualityExact: 0, MarginQualityEstimated: 1, MarginQualityBackfilledEstimate: 2,
 		MarginQualityIncomplete: 3, MarginQualityUnavailable: 4,
 	}
-	worst := MarginQualityUnavailable
-	if len(values) > 0 {
-		worst = values[0]
+	if len(values) == 0 {
+		return MarginQualityUnavailable
 	}
+	worst := values[0]
 	for _, value := range values[1:] {
 		if rank[value] > rank[worst] {
 			worst = value

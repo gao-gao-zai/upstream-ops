@@ -2,12 +2,14 @@ package downstream
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +120,19 @@ type RemoteChannel struct {
 	BaseURL  *string                       `json:"base_url,omitempty"`
 	Balance  float64                       `json:"balance"`
 	Binding  *storage.DownstreamKeyBinding `json:"binding,omitempty"`
+}
+
+type ControlState struct {
+	Channels    []RemoteChannel    `json:"channels"`
+	GroupRatios map[string]float64 `json:"group_ratios"`
+	Hash        string             `json:"hash"`
+	ObservedAt  time.Time          `json:"observed_at"`
+}
+
+type ChannelControlChange struct {
+	ID       int64 `json:"id"`
+	Priority *int  `json:"priority,omitempty"`
+	Weight   *int  `json:"weight,omitempty"`
 }
 
 type remoteChannelRaw struct {
@@ -427,6 +442,130 @@ func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {
 		}
 	}
 	return channels, nil
+}
+
+// ReadControlState reads the complete NewAPI state used by the strategy planner.
+// The hash is used as an optimistic concurrency token before execution.
+func (s *Service) ReadControlState(ctx context.Context) (*ControlState, error) {
+	channels, err := s.ListChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	groupRatios, err := s.readGroupRatios(ctx, item.SiteURL, item.UserID, token)
+	if err != nil {
+		return nil, err
+	}
+	state := &ControlState{Channels: channels, GroupRatios: groupRatios, ObservedAt: time.Now()}
+	state.Hash = controlStateHash(state.Channels, state.GroupRatios)
+	return state, nil
+}
+
+func (s *Service) UpdateChannelControl(ctx context.Context, change ChannelControlChange) error {
+	if change.ID <= 0 || (change.Priority == nil && change.Weight == nil) {
+		return errors.New("下游渠道控制变更无效")
+	}
+	item, token, err := s.credentials()
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(change)
+	if err != nil {
+		return err
+	}
+	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
+		return fmt.Errorf("更新下游渠道路由失败: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) UpdateGroupRatio(ctx context.Context, group string, ratio float64, expectedHash string) error {
+	group = strings.TrimSpace(group)
+	if group == "" || ratio <= 0 {
+		return errors.New("分组或倍率无效")
+	}
+	state, err := s.ReadControlState(ctx)
+	if err != nil {
+		return err
+	}
+	if expectedHash != "" && state.Hash != expectedHash {
+		return errors.New("下游配置已被修改，请重新生成建议")
+	}
+	state.GroupRatios[group] = ratio
+	value, err := json.Marshal(state.GroupRatios)
+	if err != nil {
+		return err
+	}
+	item, token, err := s.credentials()
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]string{"key": "GroupRatio", "value": string(value)})
+	if err != nil {
+		return err
+	}
+	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/option/", item.UserID, token, payload); err != nil {
+		return fmt.Errorf("更新下游分组倍率失败: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) readGroupRatios(ctx context.Context, siteURL, userID, token string) (map[string]float64, error) {
+	body, err := s.get(ctx, siteURL+"/api/option/", userID, token)
+	if err != nil {
+		return nil, fmt.Errorf("读取下游分组倍率失败: %w", err)
+	}
+	var response struct {
+		Data []struct {
+			Key   string          `json:"key"`
+			Value json.RawMessage `json:"value"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("解析下游分组倍率失败: %w", err)
+	}
+	ratios := map[string]float64{}
+	for _, option := range response.Data {
+		if option.Key != "GroupRatio" {
+			continue
+		}
+		var raw string
+		if err := json.Unmarshal(option.Value, &raw); err == nil {
+			_ = json.Unmarshal([]byte(raw), &ratios)
+		} else {
+			_ = json.Unmarshal(option.Value, &ratios)
+		}
+		break
+	}
+	if ratios == nil {
+		ratios = map[string]float64{}
+	}
+	return ratios, nil
+}
+
+func controlStateHash(channels []RemoteChannel, ratios map[string]float64) string {
+	type hashChannel struct {
+		ID       int64    `json:"id"`
+		Status   int      `json:"status"`
+		Priority int      `json:"priority"`
+		Weight   int      `json:"weight"`
+		Groups   []string `json:"groups"`
+		Models   string   `json:"models"`
+	}
+	items := make([]hashChannel, 0, len(channels))
+	for _, channel := range channels {
+		items = append(items, hashChannel{ID: channel.ID, Status: channel.Status, Priority: channel.Priority, Weight: channel.Weight, Groups: channel.Groups, Models: channel.Models})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	data, _ := json.Marshal(struct {
+		Channels []hashChannel      `json:"channels"`
+		Ratios   map[string]float64 `json:"ratios"`
+	}{items, ratios})
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:])
 }
 
 func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error) {

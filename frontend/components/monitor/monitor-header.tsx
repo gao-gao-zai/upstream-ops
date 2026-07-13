@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
-import { Activity, Github, Home, LogOut, Network, RefreshCw, Sun, Moon, Settings } from "lucide-react"
+import { Activity, Github, Home, LogOut, Network, RefreshCw, Route, Sun, Moon, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Tooltip,
@@ -167,6 +167,23 @@ export function MonitorHeader() {
             </TooltipTrigger>
             <TooltipContent side="bottom" className="text-xs">
               {"刷新视图"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip delayDuration={200}>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => navigate("/strategy")}
+                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                aria-label="策略控制台"
+              >
+                <Route className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="text-xs">
+              {"策略控制台"}
             </TooltipContent>
           </Tooltip>
 

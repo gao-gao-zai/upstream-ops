@@ -108,6 +108,7 @@ type SchedulerConfig struct {
 	MarginCollectCron   string          `mapstructure:"marginCollectCron" yaml:"marginCollectCron" json:"marginCollectCron"`
 	MarginSettleCron    string          `mapstructure:"marginSettleCron" yaml:"marginSettleCron" json:"marginSettleCron"`
 	MarginReconcileCron string          `mapstructure:"marginReconcileCron" yaml:"marginReconcileCron" json:"marginReconcileCron"`
+	StrategyCron        string          `mapstructure:"strategyCron" yaml:"strategyCron" json:"strategyCron"`
 	Concurrency         int             `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
 	Retention           RetentionConfig `mapstructure:"retention" yaml:"retention" json:"retention"`
 }
@@ -335,6 +336,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.marginCollectCron", "47 */15 * * * *")
 	v.SetDefault("scheduler.marginSettleCron", "0 15 * * * *")
 	v.SetDefault("scheduler.marginReconcileCron", "0 30 0 * * *")
+	v.SetDefault("scheduler.strategyCron", "0 25 * * * *")
 	v.SetDefault("scheduler.concurrency", 4)
 
 	// 历史清理：每天凌晨 3:17 跑一次（6 字段 cron 含秒），

@@ -25,6 +25,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/scheduler"
 	"github.com/bejix/upstream-ops/backend/storage"
+	strategyservice "github.com/bejix/upstream-ops/backend/strategy"
 	"github.com/bejix/upstream-ops/web"
 	"github.com/gin-gonic/gin"
 
@@ -103,6 +104,7 @@ func main() {
 	rates := storage.NewRates(db)
 	monLogs := storage.NewMonitorLogs(db)
 	margins := storage.NewMargins(db)
+	strategies := storage.NewStrategies(db)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
 	downstreamSvc := downstream.NewService(downstreams, cipher)
@@ -123,9 +125,14 @@ func main() {
 	dispatcher.UpdateProxyConfig(cfg.Proxy)
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
 	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
+	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, downstreamSvc, log)
+	if err != nil {
+		log.Error("init strategy service failed", "err", err)
+		os.Exit(1)
+	}
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
-		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, log)
+		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, strategySvc, log)
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
@@ -177,6 +184,7 @@ func main() {
 		ChannelSvc:    channelSvc,
 		DownstreamSvc: downstreamSvc,
 		MarginSvc:     marginSvc,
+		StrategySvc:   strategySvc,
 		Monitor:       monitorSvc,
 		Dispatcher:    dispatcher,
 		Log:           log,

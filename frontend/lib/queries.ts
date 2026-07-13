@@ -25,6 +25,9 @@ import type {
   RateScope,
   RateSnapshot,
   SystemConfigResponse,
+  StrategyExecution,
+  StrategyOverview,
+  StrategyPlanSummary,
   UpstreamAnnouncementPage,
 } from "@/lib/api-types"
 
@@ -167,6 +170,18 @@ export function useMarginTrend(enabled: boolean, start: number, end: number, int
 export function useMarginBreakdown(enabled: boolean, scope: "group" | "channel", start: number, end: number, page = 1, pageSize = 20) {
   const query = new URLSearchParams({ scope, start: String(start), end: String(end), page: String(page), page_size: String(pageSize), sort: "margin_asc" })
   return useApi<MarginBreakdown>(enabled ? `/downstream/margins/breakdown?${query}` : null)
+}
+
+export function useStrategyOverview() {
+  return useApi<StrategyOverview>("/strategy/overview")
+}
+
+export function useStrategyPlans(limit = 50) {
+  return useApi<StrategyPlanSummary[]>(`/strategy/plans?limit=${limit}`)
+}
+
+export function useStrategyExecutions(limit = 50) {
+  return useApi<StrategyExecution[]>(`/strategy/executions?limit=${limit}`)
 }
 
 export function useBalanceTrend(days = 7) {

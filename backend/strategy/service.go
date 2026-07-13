@@ -1,0 +1,387 @@
+package strategy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
+)
+
+const plannerVersion = 1
+
+type controlClient interface {
+	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
+	UpdateChannelControl(ctx context.Context, change downstream.ChannelControlChange) error
+	UpdateGroupRatio(ctx context.Context, group string, ratio float64, expectedHash string) error
+}
+
+type Service struct {
+	repo        *storage.Strategies
+	margins     *storage.Margins
+	downstreams *storage.Downstreams
+	rates       *storage.Rates
+	channels    *storage.Channels
+	control     controlClient
+	log         *slog.Logger
+	executeMu   sync.Mutex
+}
+
+func NewService(repo *storage.Strategies, margins *storage.Margins, downstreams *storage.Downstreams, rates *storage.Rates, channels *storage.Channels, control controlClient, log *slog.Logger) (*Service, error) {
+	service := &Service{repo: repo, margins: margins, downstreams: downstreams, rates: rates, channels: channels, control: control, log: log}
+	if _, err := repo.EnsureDefaultPolicy(); err != nil {
+		return nil, err
+	}
+	return service, nil
+}
+
+type PolicyUpdate struct {
+	Enabled            bool    `json:"enabled"`
+	Mode               string  `json:"mode"`
+	TargetMargin       float64 `json:"target_margin"`
+	BandLow            float64 `json:"band_low"`
+	BandHigh           float64 `json:"band_high"`
+	HardFloor          float64 `json:"hard_floor"`
+	MaxPrimaryShare    float64 `json:"max_primary_share"`
+	MinPrimaryChannels int     `json:"min_primary_channels"`
+	MaxRaisePct        float64 `json:"max_raise_pct"`
+	MaxLowerPct        float64 `json:"max_lower_pct"`
+	PriceGain          float64 `json:"price_gain"`
+	AutoWeight         bool    `json:"auto_weight"`
+	AutoPriority       bool    `json:"auto_priority"`
+	AutoRaisePrice     bool    `json:"auto_raise_price"`
+	AutoLowerPrice     bool    `json:"auto_lower_price"`
+	CooldownMinutes    int     `json:"cooldown_minutes"`
+}
+
+func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
+
+func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, error) {
+	if input.Mode != "observe" && input.Mode != "recommend" && input.Mode != "execute" {
+		return nil, errors.New("策略模式必须是 observe、recommend 或 execute")
+	}
+	if input.HardFloor < 0 || input.HardFloor >= input.BandLow || input.BandLow >= input.TargetMargin || input.TargetMargin >= input.BandHigh || input.BandHigh >= 1 {
+		return nil, errors.New("利润率必须满足 hard_floor < band_low < target < band_high < 1")
+	}
+	if input.MaxPrimaryShare <= 0 || input.MaxPrimaryShare > 1 || input.MinPrimaryChannels < 1 || input.MinPrimaryChannels > 20 {
+		return nil, errors.New("路由集中度或主渠道数量无效")
+	}
+	if input.MaxRaisePct < 0 || input.MaxRaisePct > 0.5 || input.MaxLowerPct < 0 || input.MaxLowerPct > 0.5 || input.PriceGain <= 0 || input.PriceGain > 1 {
+		return nil, errors.New("倍率控制参数无效")
+	}
+	if input.CooldownMinutes < 0 || input.CooldownMinutes > 10080 {
+		return nil, errors.New("冷却时间无效")
+	}
+	policy, err := s.repo.Policy()
+	if err != nil {
+		return nil, err
+	}
+	policy.Enabled, policy.Mode = input.Enabled, input.Mode
+	policy.TargetMargin, policy.BandLow, policy.BandHigh, policy.HardFloor = input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor
+	policy.MaxPrimaryShare, policy.MinPrimaryChannels = input.MaxPrimaryShare, input.MinPrimaryChannels
+	policy.MaxRaisePct, policy.MaxLowerPct, policy.PriceGain = input.MaxRaisePct, input.MaxLowerPct, input.PriceGain
+	policy.AutoWeight, policy.AutoPriority = input.AutoWeight, input.AutoPriority
+	policy.AutoRaisePrice, policy.AutoLowerPrice = input.AutoRaisePrice, input.AutoLowerPrice
+	policy.CooldownMinutes = input.CooldownMinutes
+	policy.Version++
+	if err := s.repo.SavePolicy(policy); err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
+type ActionView struct {
+	storage.RecommendationAction
+	Before map[string]any `json:"before"`
+	After  map[string]any `json:"after"`
+	Impact map[string]any `json:"impact"`
+}
+
+type ScenarioView struct {
+	storage.StrategyScenarioResult
+	Result map[string]any `json:"result"`
+}
+
+type PlanDetail struct {
+	storage.RecommendationPlan
+	Summary   map[string]any `json:"summary"`
+	Actions   []ActionView   `json:"actions"`
+	Scenarios []ScenarioView `json:"scenarios"`
+}
+
+type Overview struct {
+	Policy           *storage.StrategyPolicy       `json:"policy"`
+	LatestPlan       *PlanDetail                   `json:"latest_plan,omitempty"`
+	PendingApprovals int                           `json:"pending_approvals"`
+	LastExecution    *storage.StrategyExecutionRun `json:"last_execution,omitempty"`
+}
+
+func (s *Service) Overview() (*Overview, error) {
+	policy, err := s.repo.Policy()
+	if err != nil {
+		return nil, err
+	}
+	plans, err := s.repo.ListPlans(50)
+	if err != nil {
+		return nil, err
+	}
+	overview := &Overview{Policy: policy}
+	for _, plan := range plans {
+		if plan.Status == "approval_required" || plan.Status == "approved" || plan.Status == "partially_applied" {
+			overview.PendingApprovals++
+		}
+	}
+	if len(plans) > 0 {
+		overview.LatestPlan, _ = s.Plan(plans[0].ID)
+	}
+	if run, runErr := s.repo.LastSuccessfulExecution(); runErr == nil {
+		overview.LastExecution = run
+	}
+	return overview, nil
+}
+
+func (s *Service) ListPlans(limit int) ([]RecommendationPlanSummary, error) {
+	plans, err := s.repo.ListPlans(limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RecommendationPlanSummary, 0, len(plans))
+	for _, plan := range plans {
+		actions, _ := s.repo.Actions(plan.ID)
+		executable, blocked := 0, 0
+		for _, action := range actions {
+			if action.BlockedReason == "" && action.ActionType != "notify_only" && action.Status != "applied" {
+				executable++
+			} else if action.BlockedReason != "" || action.ActionType == "notify_only" {
+				blocked++
+			}
+		}
+		out = append(out, RecommendationPlanSummary{RecommendationPlan: plan, ActionCount: len(actions), ExecutableCount: executable, BlockedCount: blocked})
+	}
+	return out, nil
+}
+
+type RecommendationPlanSummary struct {
+	storage.RecommendationPlan
+	ActionCount     int `json:"action_count"`
+	ExecutableCount int `json:"executable_count"`
+	BlockedCount    int `json:"blocked_count"`
+}
+
+func (s *Service) Plan(id uint) (*PlanDetail, error) {
+	plan, err := s.repo.Plan(id)
+	if err != nil {
+		return nil, err
+	}
+	actions, err := s.repo.Actions(id)
+	if err != nil {
+		return nil, err
+	}
+	scenarios, err := s.repo.Scenarios(id)
+	if err != nil {
+		return nil, err
+	}
+	detail := &PlanDetail{RecommendationPlan: *plan, Summary: decodeMap(plan.SummaryJSON)}
+	for _, action := range actions {
+		detail.Actions = append(detail.Actions, ActionView{RecommendationAction: action, Before: decodeMap(action.BeforeJSON), After: decodeMap(action.AfterJSON), Impact: decodeMap(action.ImpactJSON)})
+	}
+	for _, scenario := range scenarios {
+		detail.Scenarios = append(detail.Scenarios, ScenarioView{StrategyScenarioResult: scenario, Result: decodeMap(scenario.ResultJSON)})
+	}
+	return detail, nil
+}
+
+func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, error) {
+	policy, err := s.repo.Policy()
+	if err != nil {
+		return nil, err
+	}
+	if !policy.Enabled {
+		return nil, errors.New("策略已停用")
+	}
+	downstreamItem, err := s.downstreams.Get()
+	if err != nil {
+		return nil, err
+	}
+	if !downstreamItem.Enabled {
+		return nil, errors.New("下游实例已停用")
+	}
+	state, err := s.control.ReadControlState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	facts24, err := s.margins.ListFacts(downstreamItem.ID, now.Add(-24*time.Hour), now)
+	if err != nil {
+		return nil, err
+	}
+	if len(facts24) == 0 {
+		return nil, errors.New("最近 24 小时没有可用于策略评估的毛利数据")
+	}
+	facts1, err := s.margins.ListFacts(downstreamItem.ID, now.Add(-time.Hour), now)
+	if err != nil {
+		return nil, err
+	}
+	plan, actions, scenarios, err := s.buildPlan(*policy, state, facts24, facts1, trigger, now)
+	if err != nil {
+		return nil, err
+	}
+	if existing, existingErr := s.repo.PlanByDigest(plan.PlanDigest); existingErr == nil {
+		return s.Plan(existing.ID)
+	} else if !errors.Is(existingErr, gorm.ErrRecordNotFound) {
+		return nil, existingErr
+	}
+	if err := s.repo.CreatePlan(plan, actions, scenarios); err != nil {
+		return nil, err
+	}
+	detail, err := s.Plan(plan.ID)
+	if err != nil {
+		return nil, err
+	}
+	if policy.Mode == "execute" && plan.Status == "ready" && allAutoEligible(actions) {
+		if cooldownReason := s.automaticCooldownReason(*policy, now); cooldownReason != "" {
+			_ = s.repo.UpdatePlanStatus(plan.ID, "approval_required", cooldownReason)
+			detail, _ = s.Plan(plan.ID)
+		} else if _, execErr := s.Execute(ctx, plan.ID, "scheduler"); execErr != nil {
+			s.log.Warn("automatic strategy execution failed", "plan", plan.ID, "err", execErr)
+		} else {
+			detail, _ = s.Plan(plan.ID)
+		}
+	}
+	return detail, nil
+}
+
+func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, now time.Time) string {
+	if policy.CooldownMinutes <= 0 {
+		return ""
+	}
+	last, err := s.repo.LastSuccessfulExecution()
+	if err != nil || last.FinishedAt == nil {
+		return ""
+	}
+	until := last.FinishedAt.Add(time.Duration(policy.CooldownMinutes) * time.Minute)
+	if now.Before(until) {
+		return fmt.Sprintf("自动执行冷却至 %s", until.Format("2006-01-02 15:04:05"))
+	}
+	return ""
+}
+
+func (s *Service) EvaluateScheduled(ctx context.Context) error {
+	_, err := s.Evaluate(ctx, "scheduler")
+	return err
+}
+
+func allAutoEligible(actions []storage.RecommendationAction) bool {
+	count := 0
+	for _, action := range actions {
+		if action.ActionType == "notify_only" || action.BlockedReason != "" {
+			return false
+		}
+		count++
+		if !action.AutoEligible {
+			return false
+		}
+	}
+	return count > 0
+}
+
+func decodeMap(raw string) map[string]any {
+	value := map[string]any{}
+	_ = json.Unmarshal([]byte(raw), &value)
+	return value
+}
+
+func jsonString(value any) string {
+	data, _ := json.Marshal(value)
+	return string(data)
+}
+
+func digest(value any) string {
+	data, _ := json.Marshal(value)
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum[:])
+}
+
+func floatValue(value *float64) float64 {
+	if value == nil {
+		return math.NaN()
+	}
+	return *value
+}
+
+func almostEqual(left, right float64) bool { return math.Abs(left-right) < 0.00005 }
+
+func contains(values []string, target string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func parseModels(raw string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, value := range strings.Split(raw, ",") {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			out[value] = struct{}{}
+		}
+	}
+	return out
+}
+
+func supportsModels(channel downstream.RemoteChannel, required map[string]struct{}) bool {
+	models := parseModels(channel.Models)
+	if len(required) == 0 {
+		return true
+	}
+	for model := range required {
+		if _, ok := models[model]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func qualityConfidence(aggregate storage.MarginAggregate) string {
+	if aggregate.SettlementStatus == "settled" && aggregate.CoverageRate >= 0.9 && (aggregate.Quality == storage.MarginQualityExact || aggregate.Quality == storage.MarginQualityEstimated) {
+		return "high"
+	}
+	if aggregate.CoverageRate >= 0.5 && aggregate.GrossMarginRate != nil {
+		return "medium"
+	}
+	return "low"
+}
+
+func uniqueInt(values []int) (int, bool) {
+	if len(values) == 0 {
+		return 0, false
+	}
+	first := values[0]
+	for _, value := range values[1:] {
+		if value != first {
+			return 0, false
+		}
+	}
+	return first, true
+}
+
+func mapKeysSorted(values map[string][]storage.MarginFact) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
