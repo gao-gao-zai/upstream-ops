@@ -120,6 +120,29 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	if len(plan.Scenarios) != 3 {
 		t.Fatalf("scenario count = %d", len(plan.Scenarios))
 	}
+	state, err := control.ReadControlState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := repo.Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutHour, _, _, err := service.buildPlan(*policy, state, facts, nil, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var summary struct {
+		Groups []struct {
+			HourMargin *float64 `json:"hour_margin"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal([]byte(withoutHour.SummaryJSON), &summary); err != nil {
+		t.Fatalf("summary with empty hour window is invalid JSON: %q: %v", withoutHour.SummaryJSON, err)
+	}
+	if len(summary.Groups) != 1 || summary.Groups[0].HourMargin != nil {
+		t.Fatalf("summary hour margin = %#v", summary.Groups)
+	}
 	run, err := service.ExecuteAction(context.Background(), plan.ID, routingAction.ID, "test")
 	if err != nil {
 		t.Fatal(err)

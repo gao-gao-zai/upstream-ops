@@ -137,7 +137,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			if !result.Passed {
 				passed = false
 			}
-			row := storage.StrategyScenarioResult{ScenarioCode: result.Code, ScopeID: group, Passed: result.Passed, Revenue: result.Revenue, Cost: result.Cost, Margin: result.Margin, ResultJSON: jsonString(result.Detail)}
+			resultJSON, marshalErr := jsonString(result.Detail)
+			if marshalErr != nil {
+				return nil, nil, nil, marshalErr
+			}
+			row := storage.StrategyScenarioResult{ScenarioCode: result.Code, ScopeID: group, Passed: result.Passed, Revenue: result.Revenue, Cost: result.Cost, Margin: result.Margin, ResultJSON: resultJSON}
 			scenarioRows = append(scenarioRows, row)
 		}
 		if groupWorst != nil && (worstMargin == nil || *groupWorst < *worstMargin) {
@@ -202,7 +206,19 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if action.actionType == "notify_only" || action.blockedReason != "" {
 			status = "blocked"
 		}
-		row := storage.RecommendationAction{Sequence: index + 1, ActionType: action.actionType, Status: status, RiskLevel: action.risk, ScopeType: action.scopeType, ScopeID: action.scopeID, ReasonCode: action.reason, BeforeJSON: jsonString(action.before), AfterJSON: jsonString(action.after), ImpactJSON: jsonString(action.impact), AutoEligible: action.autoEligible, BlockedReason: action.blockedReason}
+		beforeJSON, marshalErr := jsonString(action.before)
+		if marshalErr != nil {
+			return nil, nil, nil, marshalErr
+		}
+		afterJSON, marshalErr := jsonString(action.after)
+		if marshalErr != nil {
+			return nil, nil, nil, marshalErr
+		}
+		impactJSON, marshalErr := jsonString(action.impact)
+		if marshalErr != nil {
+			return nil, nil, nil, marshalErr
+		}
+		row := storage.RecommendationAction{Sequence: index + 1, ActionType: action.actionType, Status: status, RiskLevel: action.risk, ScopeType: action.scopeType, ScopeID: action.scopeID, ReasonCode: action.reason, BeforeJSON: beforeJSON, AfterJSON: afterJSON, ImpactJSON: impactJSON, AutoEligible: action.autoEligible, BlockedReason: action.blockedReason}
 		actions = append(actions, row)
 		if row.ActionType != "notify_only" && row.BlockedReason == "" {
 			executable++
@@ -227,13 +243,17 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		expectedMargin = &value
 	}
 	summary := map[string]any{"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked, "health_signals_used": false}
-	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "facts24": facts24, "facts1": facts1})
+	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": plannerVersion, "facts24": facts24, "facts1": facts1})
 	planDigest := digest(map[string]any{"input": inputDigest, "actions": actions, "scenarios": scenarioRows})
 	blockedReason := ""
 	if blocked > 0 {
 		blockedReason = fmt.Sprintf("%d 个动作被门禁阻止", blocked)
 	}
-	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: plannerVersion, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: jsonString(summary), BlockedReason: blockedReason}
+	summaryJSON, marshalErr := jsonString(summary)
+	if marshalErr != nil {
+		return nil, nil, nil, marshalErr
+	}
+	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: plannerVersion, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: summaryJSON, BlockedReason: blockedReason}
 	return plan, actions, scenarioRows, nil
 }
 

@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 1
+const plannerVersion = 2
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -301,9 +301,12 @@ func decodeMap(raw string) map[string]any {
 	return value
 }
 
-func jsonString(value any) string {
-	data, _ := json.Marshal(value)
-	return string(data)
+func jsonString(value any) (string, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "", fmt.Errorf("策略数据 JSON 序列化失败: %w", err)
+	}
+	return string(data), nil
 }
 
 func digest(value any) string {
@@ -312,9 +315,9 @@ func digest(value any) string {
 	return fmt.Sprintf("%x", sum[:])
 }
 
-func floatValue(value *float64) float64 {
+func floatValue(value *float64) any {
 	if value == nil {
-		return math.NaN()
+		return nil
 	}
 	return *value
 }
