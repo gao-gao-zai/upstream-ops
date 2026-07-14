@@ -37,16 +37,15 @@ type SaveInput struct {
 	ExcludePeriodConsumed bool
 	ExcludeTotalBalance   bool
 	ExcludeTotalConsumed  bool
+	ExcludeMargin         bool
 }
 
-func defaultExcludedUserIDs() []string { return []string{"1"} }
-
 // DecodeExcludedUserIDs returns the configured downstream user exclusion list.
-// Empty legacy values are treated as the product default: user ID 1.
+// Empty or invalid legacy values mean no users are excluded.
 func DecodeExcludedUserIDs(raw string) []string {
 	value := strings.TrimSpace(raw)
 	if value == "" {
-		return defaultExcludedUserIDs()
+		return nil
 	}
 	var ids []string
 	if err := json.Unmarshal([]byte(value), &ids); err != nil {
@@ -257,7 +256,7 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encrypt downstream token: %w", err)
 		}
-		excludedUserIDs := defaultExcludedUserIDs()
+		excludedUserIDs := []string{}
 		if input.ExcludedUserIDsSet {
 			excludedUserIDs = normalizeExcludedUserIDs(input.ExcludedUserIDs, nil)
 		}
@@ -268,6 +267,7 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 			ExcludePeriodConsumed: input.ExcludePeriodConsumed,
 			ExcludeTotalBalance:   input.ExcludeTotalBalance,
 			ExcludeTotalConsumed:  input.ExcludeTotalConsumed,
+			ExcludeMargin:         input.ExcludeMargin,
 		}
 		if err := s.items.Create(item); err != nil {
 			return nil, err
@@ -284,11 +284,12 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	if input.ExcludedUserIDsSet {
 		item.ExcludedUserIDs = encodeExcludedUserIDs(input.ExcludedUserIDs)
 	} else if strings.TrimSpace(item.ExcludedUserIDs) == "" {
-		item.ExcludedUserIDs = encodeExcludedUserIDs(defaultExcludedUserIDs())
+		item.ExcludedUserIDs = encodeExcludedUserIDs(nil)
 	}
 	item.ExcludePeriodConsumed = input.ExcludePeriodConsumed
 	item.ExcludeTotalBalance = input.ExcludeTotalBalance
 	item.ExcludeTotalConsumed = input.ExcludeTotalConsumed
+	item.ExcludeMargin = input.ExcludeMargin
 	if token := strings.TrimSpace(input.AccessToken); token != "" {
 		ciphertext, err := s.cipher.Encrypt(token)
 		if err != nil {
@@ -645,12 +646,35 @@ func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, do
 	binding := &storage.DownstreamKeyBinding{
 		DownstreamID: item.ID, DownstreamChannelID: downstreamChannelID, DownstreamChannelName: downstreamChannelName,
 		UpstreamChannelID: upstream.ID, UpstreamChannelName: upstream.Name,
-		UpstreamKeyID: key.ID, UpstreamKeyName: key.Name, UpstreamKeyStatus: key.Status, UpstreamKeyGroup: group,
+		UpstreamKeyID: key.ID, UpstreamKeyName: key.Name, UpstreamKeyStatus: key.Status,
+		UpstreamGroupID: key.GroupID, UpstreamKeyGroup: group,
+		UpstreamGroupDescription: key.GroupDescription, UpstreamRatio: key.GroupRatio,
 	}
 	if err := s.items.UpsertKeyBinding(binding); err != nil {
 		return nil, fmt.Errorf("保存绑定关系失败（下游 Key 已更新）: %w", err)
 	}
 	return binding, nil
+}
+
+func (s *Service) SetBindingRatioOverride(downstreamChannelID int64, ratio *float64, mode string, currentRatio float64) (*storage.DownstreamKeyBinding, error) {
+	if downstreamChannelID <= 0 {
+		return nil, errors.New("下游渠道 ID 无效")
+	}
+	item, _, err := s.credentials()
+	if err != nil {
+		return nil, err
+	}
+	if ratio == nil {
+		return s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, nil, "", nil)
+	}
+	if *ratio <= 0 || currentRatio <= 0 {
+		return nil, errors.New("覆写倍率和当前上游倍率必须大于 0")
+	}
+	if mode != "until_change" && mode != "always" {
+		return nil, errors.New("覆写模式无效")
+	}
+	base := currentRatio
+	return s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, ratio, mode, &base)
 }
 
 func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) error {

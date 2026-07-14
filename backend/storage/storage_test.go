@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,157 @@ func TestAggregateBalanceTrend(t *testing.T) {
 		if got[i].Balance != want[i].Balance {
 			t.Fatalf("balance %d mismatch: got %v want %v", i, got[i].Balance, want[i].Balance)
 		}
+	}
+}
+
+func TestRateUpsertClearsOnlyTemporaryRatioOverridesOnChange(t *testing.T) {
+	db := openTestDB(t)
+	rates := NewRates(db)
+	now := time.Now()
+	if _, err := rates.Upsert(&RateSnapshot{ChannelID: 7, ModelName: "pro", Ratio: 1, LastSeenAt: now}); err != nil {
+		t.Fatalf("create rate: %v", err)
+	}
+	temporaryRatio, permanentRatio, base := 0.8, 0.7, 1.0
+	bindings := []DownstreamKeyBinding{
+		{DownstreamID: 1, DownstreamChannelID: 11, DownstreamChannelName: "temporary", UpstreamChannelID: 7, UpstreamChannelName: "up", UpstreamKeyID: 1, UpstreamKeyName: "key-1", UpstreamKeyStatus: "active", UpstreamKeyGroup: "pro", UpstreamRatio: 1, UpstreamRatioOverride: &temporaryRatio, UpstreamRatioOverrideMode: "until_change", UpstreamRatioOverrideBase: &base},
+		{DownstreamID: 1, DownstreamChannelID: 12, DownstreamChannelName: "permanent", UpstreamChannelID: 7, UpstreamChannelName: "up", UpstreamKeyID: 2, UpstreamKeyName: "key-2", UpstreamKeyStatus: "active", UpstreamKeyGroup: "pro", UpstreamRatio: 1, UpstreamRatioOverride: &permanentRatio, UpstreamRatioOverrideMode: "always", UpstreamRatioOverrideBase: &base},
+	}
+	if err := db.Create(&bindings).Error; err != nil {
+		t.Fatalf("create bindings: %v", err)
+	}
+	if _, err := rates.Upsert(&RateSnapshot{ChannelID: 7, ModelName: "pro", Ratio: 1, LastSeenAt: now.Add(time.Minute)}); err != nil {
+		t.Fatalf("upsert unchanged rate: %v", err)
+	}
+	var unchanged DownstreamKeyBinding
+	if err := db.First(&unchanged, bindings[0].ID).Error; err != nil || unchanged.UpstreamRatioOverride == nil {
+		t.Fatalf("temporary override cleared without a rate change: binding=%#v err=%v", unchanged, err)
+	}
+	if _, err := rates.Upsert(&RateSnapshot{ChannelID: 7, ModelName: "pro", Ratio: 1.2, LastSeenAt: now.Add(2 * time.Minute)}); err != nil {
+		t.Fatalf("upsert changed rate: %v", err)
+	}
+	var temporary, permanent DownstreamKeyBinding
+	if err := db.First(&temporary, bindings[0].ID).Error; err != nil {
+		t.Fatalf("load temporary binding: %v", err)
+	}
+	if err := db.First(&permanent, bindings[1].ID).Error; err != nil {
+		t.Fatalf("load permanent binding: %v", err)
+	}
+	if temporary.UpstreamRatioOverride != nil || temporary.UpstreamRatioOverrideMode != "" || temporary.UpstreamRatio != 1.2 {
+		t.Fatalf("temporary binding not reset: %#v", temporary)
+	}
+	if permanent.UpstreamRatioOverride == nil || *permanent.UpstreamRatioOverride != permanentRatio || permanent.UpstreamRatioOverrideMode != "always" || permanent.UpstreamRatio != 1.2 {
+		t.Fatalf("permanent binding changed unexpectedly: %#v", permanent)
+	}
+	if got := EffectiveUpstreamRatio(permanent, 1.2); got != permanentRatio {
+		t.Fatalf("effective permanent ratio = %v, want %v", got, permanentRatio)
+	}
+}
+
+func TestRateUpsertAdoptsStableGroupIDAcrossRename(t *testing.T) {
+	db := openTestDB(t)
+	rates := NewRates(db)
+	now := time.Now()
+	legacy, err := rates.Upsert(&RateSnapshot{ChannelID: 9, ModelName: "old-name", Ratio: 0.5, LastSeenAt: now})
+	if err != nil || legacy != nil {
+		t.Fatalf("create legacy rate: previous=%#v err=%v", legacy, err)
+	}
+	oldRatio := 0.4
+	if err := rates.AppendChange(&RateChangeLog{ChannelID: 9, ModelName: "old-name", OldRatio: &oldRatio, NewRatio: 0.5, ChangedAt: now}); err != nil {
+		t.Fatalf("append legacy change: %v", err)
+	}
+	groupID := int64(31)
+	override := 0.45
+	binding := DownstreamKeyBinding{
+		DownstreamID: 1, DownstreamChannelID: 11, DownstreamChannelName: "downstream",
+		UpstreamChannelID: 9, UpstreamChannelName: "upstream", UpstreamKeyID: 77,
+		UpstreamKeyName: "key", UpstreamKeyStatus: "active", UpstreamGroupID: &groupID,
+		UpstreamKeyGroup: "old-name", UpstreamRatio: 0.5,
+		UpstreamRatioOverride: &override, UpstreamRatioOverrideMode: "until_change",
+	}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+	if _, err := rates.Upsert(&RateSnapshot{ChannelID: 9, GroupID: &groupID, ModelName: "old-name", Ratio: 0.5, LastSeenAt: now.Add(time.Minute)}); err != nil {
+		t.Fatalf("adopt group id: %v", err)
+	}
+	previous, err := rates.Upsert(&RateSnapshot{ChannelID: 9, GroupID: &groupID, ModelName: "new-name", Ratio: 0.5, LastSeenAt: now.Add(2 * time.Minute)})
+	if err != nil || previous == nil || previous.ModelName != "old-name" {
+		t.Fatalf("rename rate: previous=%#v err=%v", previous, err)
+	}
+	items, err := rates.ListByChannel(9)
+	if err != nil || len(items) != 1 || items[0].ModelName != "new-name" || items[0].GroupID == nil || *items[0].GroupID != groupID {
+		t.Fatalf("renamed snapshots=%#v err=%v", items, err)
+	}
+	var updated DownstreamKeyBinding
+	if err := db.First(&updated, binding.ID).Error; err != nil {
+		t.Fatalf("load binding: %v", err)
+	}
+	if updated.UpstreamKeyGroup != "new-name" || updated.UpstreamRatioOverride == nil || *updated.UpstreamRatioOverride != override {
+		t.Fatalf("binding after rename=%#v", updated)
+	}
+	var change RateChangeLog
+	if err := db.Where("channel_id = ?", 9).First(&change).Error; err != nil || change.GroupID == nil || *change.GroupID != groupID {
+		t.Fatalf("legacy change group id=%#v err=%v", change.GroupID, err)
+	}
+}
+
+func TestSyncKeyBindingMetadataUsesStableKeyID(t *testing.T) {
+	db := openTestDB(t)
+	rates := NewRates(db)
+	now := time.Now()
+	if _, err := rates.Upsert(&RateSnapshot{ChannelID: 4, ModelName: "old-group", Ratio: 0.5, LastSeenAt: now}); err != nil {
+		t.Fatalf("create legacy snapshot: %v", err)
+	}
+	oldRatio := 0.6
+	if err := rates.AppendChange(&RateChangeLog{ChannelID: 4, ModelName: "old-group", OldRatio: &oldRatio, NewRatio: 0.5, ChangedAt: now}); err != nil {
+		t.Fatalf("create legacy change: %v", err)
+	}
+	binding := DownstreamKeyBinding{
+		DownstreamID: 1, DownstreamChannelID: 12, DownstreamChannelName: "downstream",
+		UpstreamChannelID: 4, UpstreamChannelName: "upstream", UpstreamKeyID: 88,
+		UpstreamKeyName: "old-key", UpstreamKeyStatus: "active", UpstreamKeyGroup: "old-group", UpstreamRatio: 0.5,
+	}
+	if err := db.Create(&binding).Error; err != nil {
+		t.Fatalf("create binding: %v", err)
+	}
+	notifyChannel := NotificationChannel{
+		Name: "notify", Type: NotifyWebhook, ConfigCipher: "x", Enabled: true,
+		Subscriptions: `[{"channel_ids":[4],"mode":"groups","groups":["old-group"]}]`,
+	}
+	if err := db.Create(&notifyChannel).Error; err != nil {
+		t.Fatalf("create notification channel: %v", err)
+	}
+	groupID := int64(7)
+	if err := rates.SyncKeyBindingMetadata(4, []KeyBindingMetadata{{
+		KeyID: 88, KeyName: "renamed-key", KeyStatus: "disabled", GroupID: &groupID,
+		GroupName: "renamed-group", GroupDescription: "current", GroupRatio: 0.3,
+	}}); err != nil {
+		t.Fatalf("sync metadata: %v", err)
+	}
+	var updated DownstreamKeyBinding
+	if err := db.First(&updated, binding.ID).Error; err != nil {
+		t.Fatalf("load binding: %v", err)
+	}
+	if updated.UpstreamKeyName != "renamed-key" || updated.UpstreamKeyGroup != "renamed-group" ||
+		updated.UpstreamGroupID == nil || *updated.UpstreamGroupID != groupID || updated.UpstreamRatio != 0.3 {
+		t.Fatalf("updated binding=%#v", updated)
+	}
+	previous, err := rates.Upsert(&RateSnapshot{ChannelID: 4, GroupID: &groupID, ModelName: "renamed-group", Ratio: 0.3, LastSeenAt: now.Add(time.Minute)})
+	if err != nil || previous == nil || previous.ModelName != "old-group" {
+		t.Fatalf("rename after metadata sync: previous=%#v err=%v", previous, err)
+	}
+	var change RateChangeLog
+	if err := db.Where("channel_id = ?", 4).First(&change).Error; err != nil || change.GroupID == nil || *change.GroupID != groupID {
+		t.Fatalf("migrated change=%#v err=%v", change, err)
+	}
+	if err := db.First(&notifyChannel, notifyChannel.ID).Error; err != nil {
+		t.Fatalf("load notification channel: %v", err)
+	}
+	var subscriptions []storedSubscription
+	if err := json.Unmarshal([]byte(notifyChannel.Subscriptions), &subscriptions); err != nil || len(subscriptions) != 1 ||
+		len(subscriptions[0].GroupRefs) != 1 || subscriptions[0].GroupRefs[0].GroupID == nil || *subscriptions[0].GroupRefs[0].GroupID != groupID ||
+		subscriptions[0].GroupRefs[0].Name != "renamed-group" {
+		t.Fatalf("migrated subscriptions=%s err=%v", notifyChannel.Subscriptions, err)
 	}
 }
 

@@ -27,7 +27,14 @@ type Subscription struct {
 	ChannelIDs []uint                      `json:"channel_ids"`
 	Mode       SubscriptionMode            `json:"mode"`
 	Groups     []string                    `json:"groups,omitempty"`
+	GroupRefs  []SubscriptionGroup         `json:"group_refs,omitempty"`
 	Events     []storage.NotificationEvent `json:"events,omitempty"`
+}
+
+type SubscriptionGroup struct {
+	ChannelID uint   `json:"channel_id"`
+	GroupID   *int64 `json:"group_id,omitempty"`
+	Name      string `json:"name"`
 }
 
 // UnmarshalJSON 兼容旧的 channel_id 单值格式：
@@ -38,6 +45,7 @@ func (s *Subscription) UnmarshalJSON(data []byte) error {
 		ChannelID  uint                        `json:"channel_id"`
 		Mode       SubscriptionMode            `json:"mode"`
 		Groups     []string                    `json:"groups"`
+		GroupRefs  []SubscriptionGroup         `json:"group_refs"`
 		Events     []storage.NotificationEvent `json:"events"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -49,6 +57,7 @@ func (s *Subscription) UnmarshalJSON(data []byte) error {
 	}
 	s.Mode = raw.Mode
 	s.Groups = raw.Groups
+	s.GroupRefs = raw.GroupRefs
 	s.Events = raw.Events
 	return nil
 }
@@ -80,6 +89,23 @@ func (s Subscription) Matches(msg Message) bool {
 	}
 	if !isRateEvent(msg.Event) || s.Mode != SubscriptionModeGroups {
 		return true
+	}
+	for _, group := range s.GroupRefs {
+		if group.ChannelID != 0 && group.ChannelID != msg.ChannelID {
+			continue
+		}
+		if group.GroupID != nil && msg.GroupID != nil {
+			if *group.GroupID == *msg.GroupID {
+				return true
+			}
+			continue
+		}
+		if group.Name == msg.ModelName {
+			return true
+		}
+	}
+	if len(s.GroupRefs) > 0 {
+		return false
 	}
 	for _, g := range s.Groups {
 		if g == msg.ModelName {

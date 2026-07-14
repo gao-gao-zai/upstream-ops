@@ -232,15 +232,89 @@ func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, sess
 	if query.KeyID <= 0 {
 		return nil, errors.New("sub2api margin usage requires key id")
 	}
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/keys/"+strconv.FormatInt(query.KeyID, 10), session)
+	if !query.End.After(query.Start) {
+		return nil, errors.New("sub2api margin usage requires a valid time range")
+	}
+	result, detailErr := c.getMarginUsageRecords(ctx, ch, session, query)
+	if detailErr == nil {
+		return result, nil
+	}
+
+	result, cumulativeErr := c.getCumulativeMarginUsage(ctx, ch, session, query.KeyID)
+	if cumulativeErr != nil {
+		return nil, fmt.Errorf("sub2api margin usage details: %v; cumulative fallback: %w", detailErr, cumulativeErr)
+	}
+	return result, nil
+}
+
+func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	const pageSize = 1000
+	site := strings.TrimRight(ch.SiteURL, "/")
+	endInclusive := query.End.Add(-time.Nanosecond)
+	records := make([]connector.MarginUsageRecord, 0)
+	for page := 1; ; page++ {
+		params := url.Values{}
+		params.Set("page", strconv.Itoa(page))
+		params.Set("page_size", strconv.Itoa(pageSize))
+		params.Set("api_key_id", strconv.FormatInt(query.KeyID, 10))
+		params.Set("start_date", query.Start.Format("2006-01-02"))
+		params.Set("end_date", endInclusive.Format("2006-01-02"))
+		body, err := c.getJSON(ctx, site+"/api/v1/usage?"+params.Encode(), session)
+		if err != nil {
+			return nil, err
+		}
+		var response struct {
+			Items []struct {
+				ID                  int64     `json:"id"`
+				CreatedAt           time.Time `json:"created_at"`
+				Model               string    `json:"model"`
+				ActualCost          float64   `json:"actual_cost"`
+				InputTokens         int64     `json:"input_tokens"`
+				OutputTokens        int64     `json:"output_tokens"`
+				CacheCreationTokens int64     `json:"cache_creation_tokens"`
+				CacheReadTokens     int64     `json:"cache_read_tokens"`
+				Group               *struct {
+					Name string `json:"name"`
+				} `json:"group"`
+			} `json:"items"`
+			Total int `json:"total"`
+			Pages int `json:"pages"`
+		}
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, fmt.Errorf("decode: %w", err)
+		}
+		for _, item := range response.Items {
+			if item.CreatedAt.Before(query.Start) || !item.CreatedAt.Before(query.End) {
+				continue
+			}
+			groupName := ""
+			if item.Group != nil {
+				groupName = item.Group.Name
+			}
+			records = append(records, connector.MarginUsageRecord{
+				RemoteID: item.ID, CreatedAt: item.CreatedAt, ModelName: item.Model, GroupName: groupName,
+				Quota: item.ActualCost, PromptTokens: item.InputTokens, CompletionTokens: item.OutputTokens,
+				CacheTokens: item.CacheCreationTokens + item.CacheReadTokens,
+			})
+		}
+		if len(response.Items) == 0 || len(response.Items) < pageSize ||
+			(response.Pages > 0 && page >= response.Pages) || (response.Total > 0 && page*pageSize >= response.Total) {
+			break
+		}
+	}
+	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: 1}, nil
+}
+
+func (c *Client) getCumulativeMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, keyID int64) (*connector.MarginUsageResult, error) {
+	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/keys/"+strconv.FormatInt(keyID, 10), session)
 	if err != nil {
-		return nil, fmt.Errorf("sub2api margin key usage: %w", err)
+		return nil, err
 	}
 	var raw struct {
 		QuotaUsed float64 `json:"quota_used"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("sub2api margin key usage decode: %w", err)
+		return nil, fmt.Errorf("decode: %w", err)
 	}
 	return &connector.MarginUsageResult{QuotaPerUnit: 1, CumulativeUsage: &raw.QuotaUsed}, nil
 }
@@ -290,7 +364,9 @@ func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *c
 		if v, ok := overrides[strconv.FormatUint(g.ID, 10)]; ok {
 			rate = v
 		}
+		groupID := int64(g.ID)
 		out = append(out, connector.RateResult{
+			GroupID:     &groupID,
 			ModelName:   g.Name,
 			Description: g.Description,
 			Ratio:       rate,

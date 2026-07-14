@@ -81,6 +81,21 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		}
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"refreshed": true}})
 	})
+	g.POST("/downstream/margins/reconcile", func(c *gin.Context) {
+		start, end, ok := marginRange(c)
+		if !ok {
+			return
+		}
+		if end.Sub(start) > 3*24*time.Hour {
+			fail(c, http.StatusBadRequest, errors.New("手动清算范围不能超过 3 天"))
+			return
+		}
+		if err := d.MarginSvc.Settle(c.Request.Context(), start, end, false); err != nil {
+			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"reconciled": true, "start": start, "end": end}})
+	})
 	g.GET("/downstream/margins/jobs", func(c *gin.Context) {
 		result, err := d.MarginSvc.Jobs()
 		marginResponse(c, result, err)

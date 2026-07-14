@@ -177,7 +177,12 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
 		return err
 	}
-	keyCounts, keyCountsErr := listAPIKeyGroupCounts(ctx, conn, resolved, session)
+	keyCountsByID, keyCountsByName, keyMetadata, keyCountsErr := listAPIKeyGroupCounts(ctx, conn, resolved, session)
+	if keyCountsErr == nil {
+		if err := s.rates.SyncKeyBindingMetadata(c.ID, keyMetadata); err != nil {
+			s.log.Warn("key binding metadata update failed", "channel", c.Name, "err", err)
+		}
+	}
 
 	now := time.Now()
 	existing, err := s.rates.ListByChannel(c.ID)
@@ -185,17 +190,17 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		return err
 	}
 	isFirstSync := len(existing) == 0
-	existingByName := make(map[string]storage.RateSnapshot, len(existing))
+	remaining := make(map[uint]storage.RateSnapshot, len(existing))
 	for _, snapshot := range existing {
-		existingByName[snapshot.ModelName] = snapshot
+		remaining[snapshot.ID] = snapshot
 	}
-	seen := make(map[string]struct{}, len(results))
 	changes := make([]notify.RateChange, 0, len(results))
 	added := make([]notify.RateChange, 0)
+	upsertFailed := false
 	for _, r := range results {
-		seen[r.ModelName] = struct{}{}
 		prev, err := s.rates.Upsert(&storage.RateSnapshot{
 			ChannelID:       c.ID,
+			GroupID:         r.GroupID,
 			ModelName:       r.ModelName,
 			Description:     r.Description,
 			Ratio:           r.Ratio,
@@ -203,12 +208,14 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 			LastSeenAt:      now,
 		})
 		if err != nil {
+			upsertFailed = true
 			s.log.Warn("rate upsert failed", "channel", c.Name, "model", r.ModelName, "err", err)
 			continue
 		}
 		if prev == nil {
 			if !isFirstSync {
 				added = append(added, notify.RateChange{
+					GroupID:   r.GroupID,
 					GroupName: r.ModelName,
 					NewRatio:  r.Ratio,
 					NewComp:   r.CompletionRatio,
@@ -217,6 +224,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 			}
 			continue
 		}
+		delete(remaining, prev.ID)
 		if prev.Ratio == r.Ratio && prev.CompletionRatio == r.CompletionRatio {
 			continue
 		}
@@ -224,6 +232,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		oldComp := prev.CompletionRatio
 		_ = s.rates.AppendChange(&storage.RateChangeLog{
 			ChannelID:          c.ID,
+			GroupID:            r.GroupID,
 			ModelName:          r.ModelName,
 			InitialRatio:       prev.InitialRatio,
 			OldRatio:           &oldRatio,
@@ -233,6 +242,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 			ChangedAt:          now,
 		})
 		changes = append(changes, notify.RateChange{
+			GroupID:   r.GroupID,
 			GroupName: r.ModelName,
 			OldRatio:  oldRatio,
 			NewRatio:  r.Ratio,
@@ -242,15 +252,16 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		})
 	}
 	removed := make([]notify.RateChange, 0)
-	for _, snapshot := range existingByName {
-		if _, ok := seen[snapshot.ModelName]; ok {
-			continue
-		}
-		if err := s.rates.DeleteSnapshot(c.ID, snapshot.ModelName); err != nil {
+	if upsertFailed {
+		remaining = nil
+	}
+	for _, snapshot := range remaining {
+		if err := s.rates.DeleteSnapshot(c.ID, snapshot.GroupID, snapshot.ModelName); err != nil {
 			s.log.Warn("rate delete failed", "channel", c.Name, "model", snapshot.ModelName, "err", err)
 			continue
 		}
 		removed = append(removed, notify.RateChange{
+			GroupID:   snapshot.GroupID,
 			GroupName: snapshot.ModelName,
 			OldRatio:  snapshot.Ratio,
 			OldComp:   snapshot.CompletionRatio,
@@ -259,8 +270,10 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	}
 	if keyCountsErr != nil {
 		s.log.Debug("rate key presence sync skipped", "channel", c.Name, "err", keyCountsErr)
-	} else if err := s.rates.ReplaceKeyCounts(c.ID, keyCounts); err != nil {
-		s.log.Warn("rate key presence update failed", "channel", c.Name, "err", err)
+	} else {
+		if err := s.rates.ReplaceKeyCounts(c.ID, keyCountsByID, keyCountsByName); err != nil {
+			s.log.Warn("rate key presence update failed", "channel", c.Name, "err", err)
+		}
 	}
 	// 一次扫描的所有变化打包推送：去抖策略（合并 / 涨跌幅过滤）由 Dispatcher.Policy 决定。
 	if len(changes) > 0 {
@@ -280,31 +293,39 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	return nil
 }
 
-func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *connector.Channel, session *connector.AuthSession) (map[string]int, error) {
+func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *connector.Channel, session *connector.AuthSession) (map[int64]int, map[string]int, []storage.KeyBindingMetadata, error) {
 	const pageSize = 100
-	counts := make(map[string]int)
+	countsByID := make(map[int64]int)
+	countsByName := make(map[string]int)
+	metadata := make([]storage.KeyBindingMetadata, 0)
 	for page := 1; page <= 1000; page++ {
 		result, err := conn.ListAPIKeys(ctx, ch, session, connector.APIKeyQuery{
 			Page:     page,
 			PageSize: pageSize,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		for _, key := range result.Items {
 			group := strings.TrimSpace(key.GroupName)
 			if group == "" {
 				group = strings.TrimSpace(key.Group)
 			}
-			if group != "" {
-				counts[group]++
+			if key.GroupID != nil {
+				countsByID[*key.GroupID]++
+			} else if group != "" {
+				countsByName[group]++
 			}
+			metadata = append(metadata, storage.KeyBindingMetadata{
+				KeyID: key.ID, KeyName: key.Name, KeyStatus: key.Status,
+				GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio,
+			})
 		}
 		if page >= result.Pages || len(result.Items) == 0 {
-			return counts, nil
+			return countsByID, countsByName, metadata, nil
 		}
 	}
-	return nil, fmt.Errorf("api key pagination exceeded limit")
+	return nil, nil, nil, fmt.Errorf("api key pagination exceeded limit")
 }
 
 func (s *Service) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.Channel) error {

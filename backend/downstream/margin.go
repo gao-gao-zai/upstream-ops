@@ -67,7 +67,10 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 	if err != nil {
 		return nil, err
 	}
-	excluded := excludedUserIDSet(DecodeExcludedUserIDs(item.ExcludedUserIDs))
+	excluded := map[string]struct{}{}
+	if item.ExcludeMargin {
+		excluded = excludedUserIDSet(DecodeExcludedUserIDs(item.ExcludedUserIDs))
+	}
 	const pageSize = 100
 	logs := make([]MarginLog, 0)
 	for page := 1; ; page++ {
@@ -121,31 +124,38 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 			(response.Data.Total > 0 && page*pageSize >= response.Data.Total) {
 			break
 		}
+		if err := waitMarginLogPage(ctx, time.Second); err != nil {
+			return nil, err
+		}
 	}
 	return logs, nil
 }
 
 func (s *Service) marginLogPage(ctx context.Context, endpoint, userID, token string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		body, err := s.get(ctx, endpoint, userID, token)
 		if err == nil {
-			// Keep historical pagination below provider rate limits even when no retry was needed.
-			time.Sleep(200 * time.Millisecond)
 			return body, nil
 		}
 		lastErr = err
-		if !strings.Contains(err.Error(), "HTTP 429") || attempt == 3 {
+		if !strings.Contains(err.Error(), "HTTP 429") || attempt == 4 {
 			break
 		}
-		delay := time.Duration(1<<attempt) * time.Second
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+		if err := waitMarginLogPage(ctx, time.Duration(1<<(attempt+1))*time.Second); err != nil {
+			return nil, err
 		}
 	}
 	return nil, lastErr
+}
+
+func waitMarginLogPage(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

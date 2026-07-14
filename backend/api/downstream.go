@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/downstream"
@@ -22,6 +23,7 @@ type downstreamInput struct {
 	ExcludePeriodConsumed bool     `json:"exclude_period_consumed"`
 	ExcludeTotalBalance   bool     `json:"exclude_total_balance"`
 	ExcludeTotalConsumed  bool     `json:"exclude_total_consumed"`
+	ExcludeMargin         bool     `json:"exclude_margin"`
 }
 
 type downstreamOutput struct {
@@ -50,9 +52,12 @@ type downstreamBindingInput struct {
 	DownstreamChannelName string `json:"downstream_channel_name"`
 	UpstreamChannelID     uint   `json:"upstream_channel_id" binding:"required"`
 	UpstreamKeyID         int64  `json:"upstream_key_id" binding:"required"`
-	UpstreamKeyName       string `json:"upstream_key_name"`
-	UpstreamKeyStatus     string `json:"upstream_key_status"`
-	UpstreamKeyGroup      string `json:"upstream_key_group"`
+}
+
+type downstreamRatioOverrideInput struct {
+	Ratio        *float64 `json:"ratio"`
+	Mode         string   `json:"mode"`
+	CurrentRatio float64  `json:"current_ratio"`
 }
 
 func registerDownstream(g *gin.RouterGroup, d *Deps) {
@@ -81,6 +86,7 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			ExcludePeriodConsumed: input.ExcludePeriodConsumed,
 			ExcludeTotalBalance:   input.ExcludeTotalBalance,
 			ExcludeTotalConsumed:  input.ExcludeTotalConsumed,
+			ExcludeMargin:         input.ExcludeMargin,
 		})
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
@@ -153,13 +159,28 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 					errorsByChannel[upstream.Name] = listErr.Error()
 					break
 				}
+				metadata := make([]storage.KeyBindingMetadata, 0, len(result.Items))
 				for _, key := range result.Items {
+					group := strings.TrimSpace(key.GroupName)
+					if group == "" {
+						group = strings.TrimSpace(key.Group)
+					}
+					metadata = append(metadata, storage.KeyBindingMetadata{
+						KeyID: key.ID, KeyName: key.Name, KeyStatus: key.Status,
+						GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio,
+					})
 					key.Key = ""
 					options = append(options, downstreamKeyOption{
 						UpstreamChannelID: upstream.ID, UpstreamChannelName: upstream.Name,
 						UpstreamType: string(upstream.Type), Key: key,
 						BoundChannelCount: counts[[2]int64{int64(upstream.ID), key.ID}],
 					})
+				}
+				if d.Rates != nil {
+					if syncErr := d.Rates.SyncKeyBindingMetadata(upstream.ID, metadata); syncErr != nil {
+						errorsByChannel[upstream.Name] = syncErr.Error()
+						break
+					}
 				}
 				if len(result.Items) == 0 || page >= result.Pages || int64(page*pageSize) >= result.Total {
 					break
@@ -184,19 +205,17 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, errors.New("上游渠道不存在"))
 			return
 		}
+		key, err := d.ChannelSvc.FindAPIKey(c.Request.Context(), upstream.ID, input.UpstreamKeyID)
+		if err != nil {
+			fail(c, http.StatusBadGateway, err)
+			return
+		}
 		plaintext, err := d.ChannelSvc.RevealAPIKey(c.Request.Context(), upstream.ID, input.UpstreamKeyID)
 		if err != nil {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}
-		key := connector.APIKey{
-			ID:        input.UpstreamKeyID,
-			Name:      input.UpstreamKeyName,
-			Status:    input.UpstreamKeyStatus,
-			GroupName: input.UpstreamKeyGroup,
-			Group:     input.UpstreamKeyGroup,
-		}
-		binding, err := d.DownstreamSvc.BindChannel(c.Request.Context(), downstreamChannelID, input.DownstreamChannelName, *upstream, key, plaintext)
+		binding, err := d.DownstreamSvc.BindChannel(c.Request.Context(), downstreamChannelID, input.DownstreamChannelName, *upstream, *key, plaintext)
 		if err != nil {
 			var conflict *downstream.KeyBindingConflictError
 			if errors.As(err, &conflict) {
@@ -204,6 +223,28 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 				return
 			}
 			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": binding})
+	})
+	g.PUT("/downstream/channels/:channel_id/ratio-override", func(c *gin.Context) {
+		downstreamChannelID, err := strconv.ParseInt(c.Param("channel_id"), 10, 64)
+		if err != nil || downstreamChannelID <= 0 {
+			fail(c, http.StatusBadRequest, errors.New("下游渠道 ID 无效"))
+			return
+		}
+		var input downstreamRatioOverrideInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		binding, err := d.DownstreamSvc.SetBindingRatioOverride(downstreamChannelID, input.Ratio, input.Mode, input.CurrentRatio)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": binding})

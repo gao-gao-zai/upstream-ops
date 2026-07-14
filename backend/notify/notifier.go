@@ -21,6 +21,7 @@ import (
 type Message struct {
 	Event     storage.NotificationEvent
 	ChannelID uint
+	GroupID   *int64
 	ModelName string
 	Subject   string
 	Body      string

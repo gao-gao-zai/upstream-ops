@@ -75,6 +75,13 @@ interface SubRow {
   events: NotificationEvent[]
   mode: "all" | "groups"
   groups: string[]
+  group_refs: SubscriptionGroupRef[]
+}
+
+interface SubscriptionGroupRef {
+  channel_id: number
+  group_id?: number
+  name: string
 }
 
 interface FormState {
@@ -164,6 +171,7 @@ function initialState(c?: NotificationChannel | null): FormState {
           events,
           mode: s.mode === "groups" ? "groups" : "all",
           groups: (s.groups as string[] | undefined) ?? [],
+          group_refs: (s.group_refs as SubscriptionGroupRef[] | undefined) ?? [],
         }
       })
     } catch {
@@ -261,7 +269,7 @@ export function NotificationFormDialog({
   function addSub() {
     setForm((f) => ({
       ...f,
-      subs: [...f.subs, { channel_ids: [], event_mode: "all", events: [], mode: "all", groups: [] }],
+      subs: [...f.subs, { channel_ids: [], event_mode: "all", events: [], mode: "all", groups: [], group_refs: [] }],
     }))
   }
 
@@ -322,6 +330,7 @@ export function NotificationFormDialog({
             channel_ids: s.channel_ids,
             mode,
             groups: mode === "groups" ? s.groups : [],
+            group_refs: mode === "groups" ? s.group_refs : [],
             events: s.event_mode === "custom" ? s.events : [],
           }
         }),
@@ -795,7 +804,15 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
     for (const r of rates.data ?? []) set.add(r.model_name)
     return Array.from(set).sort((a, b) => a.localeCompare(b))
   }, [rates.data])
-  const selectedGroupCount = groupNames.filter((name) => row.groups.includes(name)).length
+  function groupSelected(name: string) {
+    if (row.groups.includes(name)) return true
+    return (rates.data ?? []).some((rate) =>
+      rate.model_name === name && row.group_refs.some((ref) =>
+        ref.channel_id === rate.channel_id && ref.group_id != null && ref.group_id === rate.group_id,
+      ),
+    )
+  }
+  const selectedGroupCount = groupNames.filter(groupSelected).length
   const allGroupsSelected = groupNames.length > 0 && selectedGroupCount === groupNames.length
   const someGroupsSelected = selectedGroupCount > 0 && !allGroupsSelected
   const allGroupsChecked = allGroupsSelected ? true : someGroupsSelected ? "indeterminate" : false
@@ -808,11 +825,27 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
   const someEventsSelected = row.events.length > 0 && !allEventsSelected
   const allEventsChecked = allEventsSelected ? true : someEventsSelected ? "indeterminate" : false
 
+  function refsForNames(names: string[], channelIDs = row.channel_ids) {
+    const selectedNames = new Set(names)
+    const selectedChannels = new Set(channelIDs)
+    const refs = new Map<string, SubscriptionGroupRef>()
+    for (const rate of rates.data ?? []) {
+      if (!selectedChannels.has(rate.channel_id) || !selectedNames.has(rate.model_name)) continue
+      const ref = {
+        channel_id: rate.channel_id,
+        group_id: rate.group_id ?? undefined,
+        name: rate.model_name,
+      }
+      refs.set(`${ref.channel_id}:${ref.group_id ?? `name:${ref.name}`}`, ref)
+    }
+    return Array.from(refs.values())
+  }
+
   function toggleGroup(name: string, checked: boolean) {
     const next = checked
       ? Array.from(new Set([...row.groups, name]))
       : row.groups.filter((g) => g !== name)
-    onChange({ groups: next })
+    onChange({ groups: next, group_refs: refsForNames(next) })
   }
 
   function eventOptionChecked(events: NotificationEvent[]) {
@@ -840,7 +873,7 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
     const next = checked
       ? Array.from(new Set([...row.channel_ids, id]))
       : row.channel_ids.filter((c) => c !== id)
-    onChange({ channel_ids: next })
+    onChange({ channel_ids: next, group_refs: refsForNames(row.groups, next) })
   }
 
   return (
@@ -892,9 +925,10 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
                   <label className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-accent">
                     <Checkbox
                       checked={allChannelsChecked}
-                      onCheckedChange={(v) =>
-                        onChange({ channel_ids: v === true ? channels.map((c) => c.id) : [] })
-                      }
+                      onCheckedChange={(v) => {
+                        const next = v === true ? channels.map((c) => c.id) : []
+                        onChange({ channel_ids: next, group_refs: refsForNames(row.groups, next) })
+                      }}
                       disabled={disabled}
                     />
                     <span className="font-medium">全选</span>
@@ -1005,7 +1039,7 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
           <p className="text-xs font-medium text-muted-foreground">倍率分组</p>
           <RadioGroup
             value={row.mode}
-            onValueChange={(v) => onChange({ mode: v as "all" | "groups", groups: [] })}
+            onValueChange={(v) => onChange({ mode: v as "all" | "groups", groups: [], group_refs: [] })}
             className="flex flex-wrap gap-4"
             disabled={disabled}
           >
@@ -1041,7 +1075,10 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
                 <label className="flex cursor-pointer items-center gap-1.5">
                   <Checkbox
                     checked={allGroupsChecked}
-                    onCheckedChange={(v) => onChange({ groups: v === true ? groupNames : [] })}
+                    onCheckedChange={(v) => {
+                      const next = v === true ? groupNames : []
+                      onChange({ groups: next, group_refs: refsForNames(next) })
+                    }}
                     disabled={disabled}
                   />
                   <span>全选</span>
@@ -1060,7 +1097,7 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
                       <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                         {groups.map((name) => {
                           const id = `grp-${rowIndex}-${channelId}-${name}`
-                          const checked = row.groups.includes(name)
+                          const checked = groupSelected(name)
                           return (
                             <label
                               key={name}

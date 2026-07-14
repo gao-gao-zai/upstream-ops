@@ -239,19 +239,19 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 			continue
 		}
 		usage := bindingUsage{costByBucket: map[time.Time]float64{}, quotaByBucket: map[time.Time]float64{}, quality: storage.MarginQualityExact}
-		if channel.Type == storage.ChannelTypeNewAPI {
-			result, usageErr := s.upstream.GetMarginUsage(ctx, channel.ID, connector.MarginUsageQuery{Start: start, End: end, KeyID: binding.UpstreamKeyID})
-			if usageErr != nil {
-				usage.quality = storage.MarginQualityIncomplete
-			} else {
-				usage.quotaPerUnit = result.QuotaPerUnit
-				for _, record := range result.Records {
-					bucket := record.CreatedAt.In(shanghai).Truncate(time.Hour)
-					cost := record.Quota / maxFloat(result.QuotaPerUnit, 1)
-					cost = connector.ApplyRechargeMultiplier(cost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
-					usage.costByBucket[bucket] += cost
-					usage.quotaByBucket[bucket] += record.Quota
-				}
+		result, usageErr := s.upstream.GetMarginUsage(ctx, channel.ID, connector.MarginUsageQuery{Start: start, End: end, KeyID: binding.UpstreamKeyID})
+		if usageErr != nil {
+			usage.quality = storage.MarginQualityIncomplete
+		} else if result == nil {
+			usage.quality = storage.MarginQualityIncomplete
+		} else if result.CumulativeUsage == nil {
+			usage.quotaPerUnit = result.QuotaPerUnit
+			for _, record := range result.Records {
+				bucket := record.CreatedAt.In(shanghai).Truncate(time.Hour)
+				cost := record.Quota / maxFloat(result.QuotaPerUnit, 1)
+				cost = connector.ApplyRechargeMultiplier(cost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
+				usage.costByBucket[bucket] += cost
+				usage.quotaByBucket[bucket] += record.Quota
 			}
 		} else {
 			left, right, usageErr := s.repo.KeyUsageAround(channel.ID, binding.UpstreamKeyID, start, end)
@@ -310,7 +310,7 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 			totalRevenue += fact.Revenue
 		}
 		bucket := time.Unix(bucketKey[1], 0).In(shanghai)
-		actualCost := usage.costByBucket[bucket]
+		actualCost, costObserved := usage.costByBucket[bucket]
 		upstreamQuota := usage.quotaByBucket[bucket]
 		for _, fact := range bucketFacts {
 			share := 0.0
@@ -329,7 +329,7 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 					fact.ExpectedCost = connector.ApplyRechargeMultiplier(fact.ExpectedCost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
 				}
 			}
-			if bound && actualCost > 0 {
+			if bound && costObserved {
 				fact.Cost = actualCost * share
 				fact.UpstreamQuota = upstreamQuota * share
 				fact.Quality = usage.quality
@@ -364,13 +364,12 @@ func (s *Service) upstreamGroupRatio(binding storage.DownstreamKeyBinding) float
 	if err != nil {
 		return 0
 	}
-	group := strings.TrimSpace(binding.UpstreamKeyGroup)
 	for _, rate := range rates {
-		if rate.ModelName == group {
-			return rate.Ratio
+		if storage.RateMatchesBinding(rate, binding) {
+			return storage.EffectiveUpstreamRatio(binding, rate.Ratio)
 		}
 	}
-	return 0
+	return storage.EffectiveUpstreamRatio(binding, 0)
 }
 
 func (s *Service) runJob(ctx context.Context, name string, fn func() error) error {

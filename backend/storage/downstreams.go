@@ -78,6 +78,38 @@ func (r *Downstreams) DeleteKeyBinding(downstreamID uint, downstreamChannelID in
 		Delete(&DownstreamKeyBinding{}).Error
 }
 
+func (r *Downstreams) SetKeyBindingRatioOverride(downstreamID uint, downstreamChannelID int64, ratio *float64, mode string, base *float64) (*DownstreamKeyBinding, error) {
+	updates := map[string]any{
+		"upstream_ratio_override":      ratio,
+		"upstream_ratio_override_mode": mode,
+		"upstream_ratio_override_base": base,
+	}
+	result := r.db.Model(&DownstreamKeyBinding{}).
+		Where("downstream_id = ? AND downstream_channel_id = ?", downstreamID, downstreamChannelID).
+		Updates(updates)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var binding DownstreamKeyBinding
+	if err := r.db.Where("downstream_id = ? AND downstream_channel_id = ?", downstreamID, downstreamChannelID).First(&binding).Error; err != nil {
+		return nil, err
+	}
+	return &binding, nil
+}
+
+func EffectiveUpstreamRatio(binding DownstreamKeyBinding, current float64) float64 {
+	if binding.UpstreamRatioOverride != nil && *binding.UpstreamRatioOverride > 0 {
+		return *binding.UpstreamRatioOverride
+	}
+	if current > 0 {
+		return current
+	}
+	return binding.UpstreamRatio
+}
+
 func (r *Downstreams) Delete() error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(&DownstreamKeyBinding{}).Error; err != nil {

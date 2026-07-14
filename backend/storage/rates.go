@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,16 @@ type RateChangeView struct {
 	Bindings     []DownstreamBindingRef `json:"bindings"`
 }
 
+type KeyBindingMetadata struct {
+	KeyID            int64
+	KeyName          string
+	KeyStatus        string
+	GroupID          *int64
+	GroupName        string
+	GroupDescription string
+	GroupRatio       float64
+}
+
 func NewRates(db *gorm.DB) *Rates { return &Rates{db: db} }
 
 var trendNow = time.Now
@@ -66,6 +77,20 @@ func loadTrendLocation() *time.Location {
 		return time.FixedZone("Asia/Shanghai", 8*60*60)
 	}
 	return loc
+}
+
+func RateMatchesBinding(rate RateSnapshot, binding DownstreamKeyBinding) bool {
+	if rate.GroupID != nil && binding.UpstreamGroupID != nil {
+		return *rate.GroupID == *binding.UpstreamGroupID
+	}
+	return rate.ModelName == binding.UpstreamKeyGroup
+}
+
+func rateIdentityKey(groupID *int64, name string) string {
+	if groupID != nil {
+		return "id:" + strconv.FormatInt(*groupID, 10)
+	}
+	return "name:" + name
 }
 
 // ListByChannel 返回渠道当前所有倍率快照。
@@ -80,9 +105,17 @@ func (r *Rates) ListByChannel(channelID uint) ([]RateSnapshot, error) {
 // Upsert 更新或插入倍率快照，返回此前的记录（若有），调用方据此判断是否变化。
 func (r *Rates) Upsert(snapshot *RateSnapshot) (*RateSnapshot, error) {
 	var prev RateSnapshot
-	err := r.db.
-		Where("channel_id = ? AND model_name = ?", snapshot.ChannelID, snapshot.ModelName).
-		First(&prev).Error
+	adoptedLegacy := false
+	var err error
+	if snapshot.GroupID != nil {
+		err = r.db.Where("channel_id = ? AND group_id = ?", snapshot.ChannelID, *snapshot.GroupID).First(&prev).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			err = r.db.Where("channel_id = ? AND group_id IS NULL AND model_name = ?", snapshot.ChannelID, snapshot.ModelName).First(&prev).Error
+			adoptedLegacy = err == nil
+		}
+	} else {
+		err = r.db.Where("channel_id = ? AND group_id IS NULL AND model_name = ?", snapshot.ChannelID, snapshot.ModelName).First(&prev).Error
+	}
 	switch {
 	case err == nil:
 		if prev.InitialRatio == nil {
@@ -90,11 +123,54 @@ func (r *Rates) Upsert(snapshot *RateSnapshot) (*RateSnapshot, error) {
 			prev.InitialRatio = &initial
 		}
 		old := prev
+		prev.GroupID = snapshot.GroupID
+		prev.ModelName = snapshot.ModelName
 		prev.Ratio = snapshot.Ratio
 		prev.CompletionRatio = snapshot.CompletionRatio
 		prev.Description = snapshot.Description
 		prev.LastSeenAt = snapshot.LastSeenAt
-		if err := r.db.Save(&prev).Error; err != nil {
+		if err := r.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Save(&prev).Error; err != nil {
+				return err
+			}
+			if adoptedLegacy {
+				if err := tx.Model(&RateChangeLog{}).
+					Where("channel_id = ? AND group_id IS NULL AND model_name = ?", snapshot.ChannelID, old.ModelName).
+					Update("group_id", snapshot.GroupID).Error; err != nil {
+					return err
+				}
+				if snapshot.GroupID != nil {
+					if err := backfillSubscriptionGroupRefs(tx, snapshot.ChannelID, *snapshot.GroupID, snapshot.ModelName, []string{old.ModelName, snapshot.ModelName}); err != nil {
+						return err
+					}
+				}
+			}
+			if snapshot.GroupID != nil && old.ModelName != snapshot.ModelName {
+				if err := backfillSubscriptionGroupRefs(tx, snapshot.ChannelID, *snapshot.GroupID, snapshot.ModelName, []string{old.ModelName, snapshot.ModelName}); err != nil {
+					return err
+				}
+			}
+			bindingQuery := rateBindingQuery(tx, snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName, old.ModelName)
+			if err := bindingQuery.Updates(map[string]any{
+				"upstream_group_id":          snapshot.GroupID,
+				"upstream_key_group":         snapshot.ModelName,
+				"upstream_group_description": snapshot.Description,
+				"upstream_ratio":             snapshot.Ratio,
+			}).Error; err != nil {
+				return err
+			}
+			if old.Ratio != snapshot.Ratio {
+				return rateBindingQuery(tx, snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName, old.ModelName).
+					Where("upstream_ratio_override_mode = ?", "until_change").
+					Updates(map[string]any{
+						"upstream_ratio":               snapshot.Ratio,
+						"upstream_ratio_override":      nil,
+						"upstream_ratio_override_mode": "",
+						"upstream_ratio_override_base": nil,
+					}).Error
+			}
+			return nil
+		}); err != nil {
 			return nil, err
 		}
 		return &old, nil
@@ -104,7 +180,18 @@ func (r *Rates) Upsert(snapshot *RateSnapshot) (*RateSnapshot, error) {
 			snapshot.InitialRatio = &initial
 		}
 		snapshot.FirstSeenAt = snapshot.LastSeenAt
-		if err := r.db.Create(snapshot).Error; err != nil {
+		if err := r.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(snapshot).Error; err != nil {
+				return err
+			}
+			return rateBindingQuery(tx, snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName).
+				Updates(map[string]any{
+					"upstream_group_id":          snapshot.GroupID,
+					"upstream_key_group":         snapshot.ModelName,
+					"upstream_group_description": snapshot.Description,
+					"upstream_ratio":             snapshot.Ratio,
+				}).Error
+		}); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -113,18 +200,58 @@ func (r *Rates) Upsert(snapshot *RateSnapshot) (*RateSnapshot, error) {
 	}
 }
 
+func rateBindingQuery(db *gorm.DB, channelID uint, groupID *int64, names ...string) *gorm.DB {
+	query := db.Model(&DownstreamKeyBinding{}).Where("upstream_channel_id = ?", channelID)
+	if groupID == nil {
+		return query.Where("upstream_group_id IS NULL AND upstream_key_group = ?", firstNonEmpty(names))
+	}
+	uniqueNames := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		uniqueNames = append(uniqueNames, name)
+	}
+	if len(uniqueNames) == 0 {
+		return query.Where("upstream_group_id = ?", *groupID)
+	}
+	return query.Where("upstream_group_id = ? OR (upstream_group_id IS NULL AND upstream_key_group IN ?)", *groupID, uniqueNames)
+}
+
+func firstNonEmpty(values []string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 // ReplaceKeyCounts updates the current key presence for all known groups of a
 // channel. It is called only after a complete upstream key listing succeeds.
-func (r *Rates) ReplaceKeyCounts(channelID uint, counts map[string]int) error {
+func (r *Rates) ReplaceKeyCounts(channelID uint, countsByID map[int64]int, countsByName map[string]int) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&RateSnapshot{}).Where("channel_id = ?", channelID).
 			Update("key_count", 0).Error; err != nil {
 			return err
 		}
-		for group, count := range counts {
+		for groupID, count := range countsByID {
+			if err := tx.Model(&RateSnapshot{}).
+				Where("channel_id = ? AND group_id = ?", channelID, groupID).
+				Update("key_count", count).Error; err != nil {
+				return err
+			}
+		}
+		for group, count := range countsByName {
 			if err := tx.Model(&RateSnapshot{}).
 				Where("channel_id = ? AND model_name = ?", channelID, group).
-				Update("key_count", count).Error; err != nil {
+				Update("key_count", gorm.Expr("key_count + ?", count)).Error; err != nil {
 				return err
 			}
 		}
@@ -132,12 +259,196 @@ func (r *Rates) ReplaceKeyCounts(channelID uint, counts map[string]int) error {
 	})
 }
 
-func applyRateScope(q *gorm.DB, scope RateScope, channelExpr, groupExpr string) *gorm.DB {
+func (r *Rates) SyncKeyBindingMetadata(channelID uint, items []KeyBindingMetadata) error {
+	if len(items) == 0 {
+		return nil
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		for _, item := range items {
+			if item.KeyID <= 0 {
+				continue
+			}
+			var currentBindings []DownstreamKeyBinding
+			if err := tx.Where("upstream_channel_id = ? AND upstream_key_id = ?", channelID, item.KeyID).
+				Find(&currentBindings).Error; err != nil {
+				return err
+			}
+			if item.GroupID != nil {
+				names := []string{item.GroupName}
+				for _, binding := range currentBindings {
+					names = append(names, binding.UpstreamKeyGroup)
+				}
+				names = uniqueNonEmptyStrings(names)
+				if err := adoptGroupIDForExistingData(tx, channelID, *item.GroupID, item.GroupName, names); err != nil {
+					return err
+				}
+			}
+			updates := map[string]any{
+				"upstream_key_name":          item.KeyName,
+				"upstream_key_status":        item.KeyStatus,
+				"upstream_group_id":          item.GroupID,
+				"upstream_key_group":         item.GroupName,
+				"upstream_group_description": item.GroupDescription,
+			}
+			if item.GroupRatio > 0 {
+				updates["upstream_ratio"] = item.GroupRatio
+			}
+			if err := tx.Model(&DownstreamKeyBinding{}).
+				Where("upstream_channel_id = ? AND upstream_key_id = ?", channelID, item.KeyID).
+				Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func adoptGroupIDForExistingData(tx *gorm.DB, channelID uint, groupID int64, currentName string, knownNames []string) error {
+	var count int64
+	if err := tx.Model(&RateSnapshot{}).Where("channel_id = ? AND group_id = ?", channelID, groupID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		var candidate RateSnapshot
+		err := tx.Where("channel_id = ? AND group_id IS NULL AND model_name = ?", channelID, currentName).First(&candidate).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) && len(knownNames) > 0 {
+			err = tx.Where("channel_id = ? AND group_id IS NULL AND model_name IN ?", channelID, knownNames).
+				Order("id DESC").First(&candidate).Error
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil {
+			if err := tx.Model(&RateSnapshot{}).Where("id = ?", candidate.ID).Update("group_id", groupID).Error; err != nil {
+				return err
+			}
+		}
+	}
+	if len(knownNames) > 0 {
+		if err := tx.Model(&RateChangeLog{}).
+			Where("channel_id = ? AND group_id IS NULL AND model_name IN ?", channelID, knownNames).
+			Update("group_id", groupID).Error; err != nil {
+			return err
+		}
+	}
+	return backfillSubscriptionGroupRefs(tx, channelID, groupID, currentName, knownNames)
+}
+
+type storedSubscriptionGroup struct {
+	ChannelID uint   `json:"channel_id"`
+	GroupID   *int64 `json:"group_id,omitempty"`
+	Name      string `json:"name"`
+}
+
+type storedSubscription struct {
+	ChannelIDs []uint                    `json:"channel_ids,omitempty"`
+	ChannelID  uint                      `json:"channel_id,omitempty"`
+	Mode       string                    `json:"mode"`
+	Groups     []string                  `json:"groups,omitempty"`
+	GroupRefs  []storedSubscriptionGroup `json:"group_refs,omitempty"`
+	Events     []NotificationEvent       `json:"events,omitempty"`
+}
+
+func backfillSubscriptionGroupRefs(tx *gorm.DB, channelID uint, groupID int64, currentName string, knownNames []string) error {
+	known := make(map[string]struct{}, len(knownNames))
+	for _, name := range knownNames {
+		if name = strings.TrimSpace(name); name != "" {
+			known[name] = struct{}{}
+		}
+	}
+	if len(known) == 0 {
+		return nil
+	}
+	var channels []NotificationChannel
+	if err := tx.Find(&channels).Error; err != nil {
+		return err
+	}
+	for _, notifyChannel := range channels {
+		var subscriptions []storedSubscription
+		if err := json.Unmarshal([]byte(notifyChannel.Subscriptions), &subscriptions); err != nil {
+			continue
+		}
+		changed := false
+		for i := range subscriptions {
+			if subscriptions[i].Mode != "groups" || !subscriptionIncludesChannel(subscriptions[i], channelID) || !subscriptionIncludesGroup(subscriptions[i], known) {
+				continue
+			}
+			refFound := false
+			for j := range subscriptions[i].GroupRefs {
+				ref := &subscriptions[i].GroupRefs[j]
+				if ref.ChannelID == channelID && ref.GroupID != nil && *ref.GroupID == groupID {
+					if ref.Name != currentName {
+						ref.Name = currentName
+						changed = true
+					}
+					refFound = true
+				}
+			}
+			if !refFound {
+				id := groupID
+				subscriptions[i].GroupRefs = append(subscriptions[i].GroupRefs, storedSubscriptionGroup{ChannelID: channelID, GroupID: &id, Name: currentName})
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		encoded, err := json.Marshal(subscriptions)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&NotificationChannel{}).Where("id = ?", notifyChannel.ID).Update("subscriptions", string(encoded)).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func subscriptionIncludesChannel(subscription storedSubscription, channelID uint) bool {
+	if subscription.ChannelID == channelID {
+		return true
+	}
+	for _, id := range subscription.ChannelIDs {
+		if id == channelID {
+			return true
+		}
+	}
+	return false
+}
+
+func subscriptionIncludesGroup(subscription storedSubscription, known map[string]struct{}) bool {
+	for _, name := range subscription.Groups {
+		if _, ok := known[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func uniqueNonEmptyStrings(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+func applyRateScope(q *gorm.DB, scope RateScope, channelExpr, groupIDExpr, groupNameExpr string) *gorm.DB {
+	identity := "((" + groupIDExpr + " IS NOT NULL AND rs_scope.group_id = " + groupIDExpr + ") OR (" + groupIDExpr + " IS NULL AND rs_scope.group_id IS NULL AND rs_scope.model_name = " + groupNameExpr + "))"
 	switch scope {
 	case RateScopeWithKey:
-		return q.Where("EXISTS (SELECT 1 FROM rate_snapshots rs_scope WHERE rs_scope.channel_id = " + channelExpr + " AND rs_scope.model_name = " + groupExpr + " AND rs_scope.key_count > 0)")
+		return q.Where("EXISTS (SELECT 1 FROM rate_snapshots rs_scope WHERE rs_scope.channel_id = " + channelExpr + " AND " + identity + " AND rs_scope.key_count > 0)")
 	case RateScopeBound:
-		return q.Where("EXISTS (SELECT 1 FROM downstream_channel_bindings db_scope WHERE db_scope.channel_id = "+channelExpr+" AND db_scope.group_name = "+groupExpr+" AND db_scope.active = ?)", true)
+		return q.Where("(EXISTS (SELECT 1 FROM downstream_key_bindings db_scope WHERE db_scope.upstream_channel_id = "+channelExpr+" AND (("+groupIDExpr+" IS NOT NULL AND db_scope.upstream_group_id = "+groupIDExpr+") OR (db_scope.upstream_group_id IS NULL AND db_scope.upstream_key_group = "+groupNameExpr+"))) OR EXISTS (SELECT 1 FROM downstream_channel_bindings legacy_scope WHERE legacy_scope.channel_id = "+channelExpr+" AND legacy_scope.group_name = "+groupNameExpr+" AND legacy_scope.active = ?))", true)
 	default:
 		return q
 	}
@@ -145,7 +456,7 @@ func applyRateScope(q *gorm.DB, scope RateScope, channelExpr, groupExpr string) 
 
 func (r *Rates) ListRateGroups(scope RateScope) ([]RateGroupView, error) {
 	var snapshots []RateSnapshot
-	q := applyRateScope(r.db.Model(&RateSnapshot{}), scope, "rate_snapshots.channel_id", "rate_snapshots.model_name")
+	q := applyRateScope(r.db.Model(&RateSnapshot{}), scope, "rate_snapshots.channel_id", "rate_snapshots.group_id", "rate_snapshots.model_name")
 	if err := q.Order("channel_id ASC, model_name ASC").Find(&snapshots).Error; err != nil {
 		return nil, err
 	}
@@ -156,7 +467,7 @@ func (r *Rates) ListRateGroups(scope RateScope) ([]RateGroupView, error) {
 	out := make([]RateGroupView, 0, len(snapshots))
 	for _, snapshot := range snapshots {
 		channel := channels[snapshot.ChannelID]
-		groupBindings := bindings[rateContextKey{snapshot.ChannelID, snapshot.ModelName}]
+		groupBindings := bindings[newRateContextKey(snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName)]
 		if groupBindings == nil {
 			groupBindings = make([]DownstreamBindingRef, 0)
 		}
@@ -177,8 +488,26 @@ func (r *Rates) AppendChange(log *RateChangeLog) error {
 	return r.db.Create(log).Error
 }
 
-func (r *Rates) DeleteSnapshot(channelID uint, modelName string) error {
-	return r.db.Where("channel_id = ? AND model_name = ?", channelID, modelName).Delete(&RateSnapshot{}).Error
+func (r *Rates) DeleteSnapshot(channelID uint, groupID *int64, modelName string) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		query := tx.Where("channel_id = ?", channelID)
+		if groupID != nil {
+			query = query.Where("group_id = ?", *groupID)
+		} else {
+			query = query.Where("group_id IS NULL AND model_name = ?", modelName)
+		}
+		if err := query.Delete(&RateSnapshot{}).Error; err != nil {
+			return err
+		}
+		return rateBindingQuery(tx, channelID, groupID, modelName).
+			Where("upstream_ratio_override_mode = ?", "until_change").
+			Updates(map[string]any{
+				"upstream_ratio":               0,
+				"upstream_ratio_override":      nil,
+				"upstream_ratio_override_mode": "",
+				"upstream_ratio_override_base": nil,
+			}).Error
+	})
 }
 
 // ListChanges 倒序拉取倍率变化日志。channelID 为 0 表示不过滤。
@@ -237,7 +566,7 @@ func (r *Rates) ListChangeViewsPage(channelID uint, scope RateScope, page, pageS
 	if channelID != 0 {
 		q = q.Where("rate_change_logs.channel_id = ?", channelID)
 	}
-	q = applyRateScope(q, scope, "rate_change_logs.channel_id", "rate_change_logs.model_name")
+	q = applyRateScope(q, scope, "rate_change_logs.channel_id", "rate_change_logs.group_id", "rate_change_logs.model_name")
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -258,7 +587,7 @@ func (r *Rates) ListChangeViewsPage(channelID uint, scope RateScope, page, pageS
 	}
 	out := make([]RateChangeView, 0, len(logs))
 	for _, log := range logs {
-		key := rateContextKey{log.ChannelID, log.ModelName}
+		key := newRateContextKey(log.ChannelID, log.GroupID, log.ModelName)
 		channel := channels[log.ChannelID]
 		snapshot := snapshots[key]
 		changeBindings := bindings[key]
@@ -289,13 +618,17 @@ func (r *Rates) ListChangeViewsPage(channelID uint, scope RateScope, page, pageS
 
 type rateContextKey struct {
 	ChannelID uint
-	GroupName string
+	Identity  string
+}
+
+func newRateContextKey(channelID uint, groupID *int64, groupName string) rateContextKey {
+	return rateContextKey{ChannelID: channelID, Identity: rateIdentityKey(groupID, groupName)}
 }
 
 func snapshotsToKeys(items []RateSnapshot) []rateContextKey {
 	out := make([]rateContextKey, 0, len(items))
 	for _, item := range items {
-		out = append(out, rateContextKey{item.ChannelID, item.ModelName})
+		out = append(out, newRateContextKey(item.ChannelID, item.GroupID, item.ModelName))
 	}
 	return out
 }
@@ -303,7 +636,7 @@ func snapshotsToKeys(items []RateSnapshot) []rateContextKey {
 func changesToKeys(items []RateChangeLog) []rateContextKey {
 	out := make([]rateContextKey, 0, len(items))
 	for _, item := range items {
-		out = append(out, rateContextKey{item.ChannelID, item.ModelName})
+		out = append(out, newRateContextKey(item.ChannelID, item.GroupID, item.ModelName))
 	}
 	return out
 }
@@ -329,8 +662,8 @@ func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[ra
 	for _, channel := range channelRows {
 		channels[channel.ID] = channel
 	}
-	var bindingRows []DownstreamChannelBinding
-	if err := r.db.Where("channel_id IN ? AND active = ?", channelIDs, true).
+	var bindingRows []DownstreamKeyBinding
+	if err := r.db.Where("upstream_channel_id IN ?", channelIDs).
 		Order("downstream_channel_name ASC").Find(&bindingRows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -339,14 +672,53 @@ func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[ra
 		if strings.TrimSpace(binding.DownstreamGroups) != "" {
 			_ = json.Unmarshal([]byte(binding.DownstreamGroups), &groups)
 		}
-		key := rateContextKey{binding.ChannelID, binding.GroupName}
-		bindings[key] = append(bindings[key], DownstreamBindingRef{
+		key := newRateContextKey(binding.UpstreamChannelID, binding.UpstreamGroupID, binding.UpstreamKeyGroup)
+		bindings[key] = appendBindingRef(bindings[key], DownstreamBindingRef{
 			ChannelID:   binding.DownstreamChannelID,
 			ChannelName: binding.DownstreamChannelName,
 			Groups:      groups,
 		})
 	}
+	legacyKeys := make(map[string]rateContextKey)
+	var currentSnapshots []RateSnapshot
+	if err := r.db.Where("channel_id IN ?", channelIDs).Find(&currentSnapshots).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, snapshot := range currentSnapshots {
+		legacyKeys[rateNameLookupKey(snapshot.ChannelID, snapshot.ModelName)] = newRateContextKey(snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName)
+	}
+	var legacyRows []DownstreamChannelBinding
+	if err := r.db.Where("channel_id IN ? AND active = ?", channelIDs, true).
+		Order("downstream_channel_name ASC").Find(&legacyRows).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, binding := range legacyRows {
+		var groups []string
+		if strings.TrimSpace(binding.DownstreamGroups) != "" {
+			_ = json.Unmarshal([]byte(binding.DownstreamGroups), &groups)
+		}
+		key, ok := legacyKeys[rateNameLookupKey(binding.ChannelID, binding.GroupName)]
+		if !ok {
+			key = newRateContextKey(binding.ChannelID, nil, binding.GroupName)
+		}
+		bindings[key] = appendBindingRef(bindings[key], DownstreamBindingRef{
+			ChannelID: binding.DownstreamChannelID, ChannelName: binding.DownstreamChannelName, Groups: groups,
+		})
+	}
 	return channels, bindings, nil
+}
+
+func rateNameLookupKey(channelID uint, name string) string {
+	return strconv.FormatUint(uint64(channelID), 10) + "\x00" + name
+}
+
+func appendBindingRef(items []DownstreamBindingRef, item DownstreamBindingRef) []DownstreamBindingRef {
+	for _, existing := range items {
+		if existing.ChannelID == item.ChannelID {
+			return items
+		}
+	}
+	return append(items, item)
 }
 
 func (r *Rates) loadSnapshots(keys []rateContextKey) (map[rateContextKey]RateSnapshot, error) {
@@ -367,7 +739,7 @@ func (r *Rates) loadSnapshots(keys []rateContextKey) (map[rateContextKey]RateSna
 		return nil, err
 	}
 	for _, snapshot := range snapshots {
-		out[rateContextKey{snapshot.ChannelID, snapshot.ModelName}] = snapshot
+		out[newRateContextKey(snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName)] = snapshot
 	}
 	return out, nil
 }

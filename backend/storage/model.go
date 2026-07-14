@@ -112,11 +112,13 @@ type CaptchaConfig struct {
 
 func (CaptchaConfig) TableName() string { return "captcha_configs" }
 
-// RateSnapshot 渠道当前观察到的模型 / 分组倍率快照。upsert per (channel_id, model_name)。
+// RateSnapshot 渠道当前观察到的模型 / 分组倍率快照。Sub2API 按稳定 GroupID 关联，
+// 不提供分组 ID 的上游按 (channel_id, model_name) 兼容关联。
 // 实际的"变化历史"在 RateChangeLog；此表只保存当前状态。
 type RateSnapshot struct {
 	ID              uint     `gorm:"primaryKey" json:"id"`
-	ChannelID       uint     `gorm:"not null;uniqueIndex:idx_rate_chan_model" json:"channel_id"`
+	ChannelID       uint     `gorm:"not null;uniqueIndex:idx_rate_chan_model;uniqueIndex:idx_rate_chan_group" json:"channel_id"`
+	GroupID         *int64   `gorm:"uniqueIndex:idx_rate_chan_group" json:"group_id,omitempty"`
 	ModelName       string   `gorm:"size:256;not null;uniqueIndex:idx_rate_chan_model" json:"model_name"`
 	Description     string   `gorm:"size:512" json:"description,omitempty"`
 	Ratio           float64  `gorm:"not null" json:"ratio"`
@@ -134,6 +136,7 @@ func (RateSnapshot) TableName() string { return "rate_snapshots" }
 type RateChangeLog struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
 	ChannelID          uint      `gorm:"not null;index" json:"channel_id"`
+	GroupID            *int64    `gorm:"index" json:"group_id,omitempty"`
 	ModelName          string    `gorm:"size:256;not null;index" json:"model_name"`
 	InitialRatio       *float64  `json:"-"`
 	OldRatio           *float64  `json:"old_ratio,omitempty"`
@@ -167,19 +170,25 @@ func (DownstreamChannelBinding) TableName() string { return "downstream_channel_
 // downstream NewAPI channel. A downstream channel has at most one binding;
 // the same upstream key may be reused by any number of downstream channels.
 type DownstreamKeyBinding struct {
-	ID                    uint   `gorm:"primaryKey" json:"id"`
-	DownstreamID          uint   `gorm:"not null;index;uniqueIndex:idx_downstream_key_binding" json:"downstream_id"`
-	DownstreamChannelID   int64  `gorm:"not null;uniqueIndex:idx_downstream_key_binding" json:"downstream_channel_id"`
-	DownstreamChannelName string `gorm:"size:256;not null" json:"downstream_channel_name"`
-	DownstreamGroups      string `gorm:"type:text" json:"-"`
-	DownstreamPriority    int    `json:"downstream_priority"`
-	DownstreamWeight      int    `json:"downstream_weight"`
-	UpstreamChannelID     uint   `gorm:"not null;index" json:"upstream_channel_id"`
-	UpstreamChannelName   string `gorm:"size:128;not null" json:"upstream_channel_name"`
-	UpstreamKeyID         int64  `gorm:"not null;index" json:"upstream_key_id"`
-	UpstreamKeyName       string `gorm:"size:256;not null" json:"upstream_key_name"`
-	UpstreamKeyStatus     string `gorm:"size:32;not null" json:"upstream_key_status"`
-	UpstreamKeyGroup      string `gorm:"size:256" json:"upstream_key_group,omitempty"`
+	ID                        uint     `gorm:"primaryKey" json:"id"`
+	DownstreamID              uint     `gorm:"not null;index;uniqueIndex:idx_downstream_key_binding" json:"downstream_id"`
+	DownstreamChannelID       int64    `gorm:"not null;uniqueIndex:idx_downstream_key_binding" json:"downstream_channel_id"`
+	DownstreamChannelName     string   `gorm:"size:256;not null" json:"downstream_channel_name"`
+	DownstreamGroups          string   `gorm:"type:text" json:"-"`
+	DownstreamPriority        int      `json:"downstream_priority"`
+	DownstreamWeight          int      `json:"downstream_weight"`
+	UpstreamChannelID         uint     `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamChannelName       string   `gorm:"size:128;not null" json:"upstream_channel_name"`
+	UpstreamKeyID             int64    `gorm:"not null;index" json:"upstream_key_id"`
+	UpstreamKeyName           string   `gorm:"size:256;not null" json:"upstream_key_name"`
+	UpstreamKeyStatus         string   `gorm:"size:32;not null" json:"upstream_key_status"`
+	UpstreamGroupID           *int64   `gorm:"index" json:"upstream_group_id,omitempty"`
+	UpstreamKeyGroup          string   `gorm:"size:256" json:"upstream_key_group,omitempty"`
+	UpstreamGroupDescription  string   `gorm:"size:512" json:"upstream_group_description,omitempty"`
+	UpstreamRatio             float64  `gorm:"not null;default:0" json:"upstream_ratio"`
+	UpstreamRatioOverride     *float64 `json:"upstream_ratio_override,omitempty"`
+	UpstreamRatioOverrideMode string   `gorm:"size:32;not null;default:''" json:"upstream_ratio_override_mode,omitempty"`
+	UpstreamRatioOverrideBase *float64 `json:"upstream_ratio_override_base,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -197,11 +206,12 @@ type Downstream struct {
 	UserID            string `gorm:"size:64;not null" json:"user_id"`
 	AccessTokenCipher string `gorm:"type:text;not null" json:"-"`
 	Enabled           bool   `gorm:"not null" json:"enabled"`
-	ExcludedUserIDs   string `gorm:"size:2048;not null;default:'[\"1\"]'" json:"-"`
+	ExcludedUserIDs   string `gorm:"size:2048;not null;default:'[]'" json:"-"`
 
 	ExcludePeriodConsumed bool `gorm:"not null;default:false" json:"exclude_period_consumed"`
 	ExcludeTotalBalance   bool `gorm:"not null;default:false" json:"exclude_total_balance"`
 	ExcludeTotalConsumed  bool `gorm:"not null;default:false" json:"exclude_total_consumed"`
+	ExcludeMargin         bool `gorm:"not null;default:false" json:"exclude_margin"`
 
 	RemoteVersion string     `gorm:"size:64" json:"remote_version,omitempty"`
 	RemoteRole    int        `json:"remote_role,omitempty"`
@@ -248,6 +258,7 @@ type MarginBindingSnapshot struct {
 	UpstreamChannelName   string     `gorm:"size:128;not null" json:"upstream_channel_name"`
 	UpstreamKeyID         int64      `gorm:"not null;index" json:"upstream_key_id"`
 	UpstreamKeyName       string     `gorm:"size:256;not null" json:"upstream_key_name"`
+	UpstreamGroupID       *int64     `gorm:"index" json:"upstream_group_id,omitempty"`
 	UpstreamGroup         string     `gorm:"size:256" json:"upstream_group,omitempty"`
 	EffectiveFrom         time.Time  `gorm:"not null;index" json:"effective_from"`
 	EffectiveTo           *time.Time `gorm:"index" json:"effective_to,omitempty"`

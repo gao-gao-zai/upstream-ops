@@ -73,6 +73,23 @@ func TestSubscriptionMatchesSpecifiedEventsAndGroups(t *testing.T) {
 	}
 }
 
+func TestSubscriptionGroupRefSurvivesRename(t *testing.T) {
+	groupID := int64(42)
+	sub := Subscription{
+		ChannelIDs: []uint{1},
+		Mode:       SubscriptionModeGroups,
+		Groups:     []string{"old-name"},
+		GroupRefs:  []SubscriptionGroup{{ChannelID: 1, GroupID: &groupID, Name: "old-name"}},
+	}
+	if !sub.Matches(Message{ChannelID: 1, GroupID: &groupID, Event: storage.EventRateChanged, ModelName: "new-name"}) {
+		t.Fatal("stable group reference should match after rename")
+	}
+	otherID := int64(43)
+	if sub.Matches(Message{ChannelID: 1, GroupID: &otherID, Event: storage.EventRateChanged, ModelName: "old-name"}) {
+		t.Fatal("stable group reference should reject a different group with the old name")
+	}
+}
+
 // 多选渠道：一条规则覆盖多个上游，任一命中即放行。
 func TestSubscriptionMatchesMultipleChannels(t *testing.T) {
 	sub := Subscription{

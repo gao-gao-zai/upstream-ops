@@ -37,7 +37,7 @@ func (r *Margins) ReplaceActiveBindingSnapshots(downstreamID uint, bindings []Do
 				DownstreamChannelName: binding.DownstreamChannelName,
 				UpstreamChannelID:     binding.UpstreamChannelID, UpstreamChannelName: binding.UpstreamChannelName,
 				UpstreamKeyID: binding.UpstreamKeyID, UpstreamKeyName: binding.UpstreamKeyName,
-				UpstreamGroup: binding.UpstreamKeyGroup, EffectiveFrom: at,
+				UpstreamGroupID: binding.UpstreamGroupID, UpstreamGroup: binding.UpstreamKeyGroup, EffectiveFrom: at,
 			}
 			if err := tx.Create(&item).Error; err != nil {
 				return err
@@ -55,11 +55,16 @@ func bindingSnapshotsEqual(active []MarginBindingSnapshot, bindings []Downstream
 		left, right := active[i], bindings[i]
 		if left.DownstreamChannelID != right.DownstreamChannelID || left.DownstreamChannelName != right.DownstreamChannelName ||
 			left.UpstreamChannelID != right.UpstreamChannelID || left.UpstreamKeyID != right.UpstreamKeyID ||
-			left.UpstreamKeyName != right.UpstreamKeyName || left.UpstreamGroup != right.UpstreamKeyGroup {
+			left.UpstreamKeyName != right.UpstreamKeyName || !equalInt64Ptr(left.UpstreamGroupID, right.UpstreamGroupID) ||
+			left.UpstreamGroup != right.UpstreamKeyGroup {
 			return false
 		}
 	}
 	return true
+}
+
+func equalInt64Ptr(left, right *int64) bool {
+	return left == nil && right == nil || left != nil && right != nil && *left == *right
 }
 
 func (r *Margins) SavePriceSnapshot(snapshot *MarginPriceSnapshot) error {

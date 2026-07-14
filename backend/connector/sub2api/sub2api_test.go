@@ -152,6 +152,59 @@ func TestGetCostsAppliesUpstreamRechargeMultiplier(t *testing.T) {
 	}
 }
 
+func TestGetMarginUsageReturnsActualCostRecords(t *testing.T) {
+	start := time.Date(2026, 7, 14, 0, 0, 0, 0, time.FixedZone("UTC+8", 8*60*60))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/usage", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if query.Get("api_key_id") != "1470" || query.Get("start_date") != "2026-07-14" || query.Get("end_date") != "2026-07-14" || query.Get("page_size") != "1000" {
+			t.Fatalf("query = %v", query)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"items":[{"id":91,"api_key_id":1470,"model":"gpt-image-2","actual_cost":0,"input_tokens":12,"output_tokens":34,"cache_creation_tokens":5,"cache_read_tokens":6,"created_at":"2026-07-14T00:15:00+08:00","group":{"name":"free-image"}},{"id":92,"api_key_id":1470,"model":"gpt-image-2","actual_cost":1.25,"input_tokens":20,"output_tokens":40,"cache_creation_tokens":0,"cache_read_tokens":3,"created_at":"2026-07-14T01:15:00+08:00","group":{"name":"paid-image"}}],"total":2,"page":1,"page_size":1000,"pages":1}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	result, err := New().GetMarginUsage(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"}, connector.MarginUsageQuery{
+		Start: start, End: start.Add(2 * time.Hour), KeyID: 1470,
+	})
+	if err != nil {
+		t.Fatalf("GetMarginUsage: %v", err)
+	}
+	if result.CumulativeUsage != nil || result.QuotaPerUnit != 1 || len(result.Records) != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+	if result.Records[0].Quota != 0 || result.Records[0].GroupName != "free-image" || result.Records[0].CacheTokens != 11 {
+		t.Fatalf("zero-cost record = %#v", result.Records[0])
+	}
+	if result.Records[1].Quota != 1.25 || result.Records[1].PromptTokens != 20 || result.Records[1].CompletionTokens != 40 {
+		t.Fatalf("paid record = %#v", result.Records[1])
+	}
+}
+
+func TestGetMarginUsageFallsBackToCumulativeUsage(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/usage", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("/api/v1/keys/1470", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"quota_used":7.5}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	start := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
+	result, err := New().GetMarginUsage(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"}, connector.MarginUsageQuery{
+		Start: start, End: start.Add(time.Hour), KeyID: 1470,
+	})
+	if err != nil {
+		t.Fatalf("GetMarginUsage: %v", err)
+	}
+	if result.CumulativeUsage == nil || *result.CumulativeUsage != 7.5 || len(result.Records) != 0 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
 func TestGetBalanceAppliesManualRechargeMultiplier(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
@@ -200,6 +253,26 @@ func TestGetRechargeInfo(t *testing.T) {
 	}
 	if !info.AlipayForceQRCode {
 		t.Fatal("want force qrcode")
+	}
+}
+
+func TestGetRatesCarriesStableGroupID(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/groups/available", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":17,"name":"renamed-later","rate_multiplier":0.3}]}`))
+	})
+	mux.HandleFunc("/api/v1/groups/rates", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"17":0.25}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	rates, err := New().GetRates(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"})
+	if err != nil {
+		t.Fatalf("GetRates: %v", err)
+	}
+	if len(rates) != 1 || rates[0].GroupID == nil || *rates[0].GroupID != 17 || rates[0].Ratio != 0.25 {
+		t.Fatalf("rates=%#v", rates)
 	}
 }
 

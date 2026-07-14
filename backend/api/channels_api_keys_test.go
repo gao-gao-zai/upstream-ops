@@ -20,6 +20,7 @@ type apiKeyChannelServiceStub struct {
 	groups    []connector.APIKeyGroup
 	created   *connector.APIKey
 	updated   *connector.APIKey
+	found     *connector.APIKey
 	revealed  string
 	lastQuery connector.APIKeyQuery
 }
@@ -49,6 +50,10 @@ func (s *apiKeyChannelServiceStub) ListAPIKeys(ctx context.Context, channelID ui
 	return s.page, nil
 }
 
+func (s *apiKeyChannelServiceStub) FindAPIKey(ctx context.Context, channelID uint, keyID int64) (*connector.APIKey, error) {
+	return s.found, nil
+}
+
 func (s *apiKeyChannelServiceStub) ListAPIKeyGroups(ctx context.Context, channelID uint) ([]connector.APIKeyGroup, error) {
 	return s.groups, nil
 }
@@ -67,6 +72,55 @@ func (s *apiKeyChannelServiceStub) DeleteAPIKey(ctx context.Context, channelID u
 
 func (s *apiKeyChannelServiceStub) RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error) {
 	return s.revealed, nil
+}
+
+type bindingDownstreamServiceStub struct {
+	downstreamService
+	key connector.APIKey
+}
+
+func (s *bindingDownstreamServiceStub) BindChannel(_ context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error) {
+	s.key = key
+	return &storage.DownstreamKeyBinding{
+		DownstreamChannelID: downstreamChannelID, DownstreamChannelName: downstreamChannelName,
+		UpstreamChannelID: upstream.ID, UpstreamKeyID: key.ID, UpstreamKeyName: key.Name,
+		UpstreamKeyStatus: key.Status, UpstreamGroupID: key.GroupID, UpstreamKeyGroup: key.GroupName,
+		UpstreamRatio: key.GroupRatio,
+	}, nil
+}
+
+func TestDownstreamBindingUsesAuthoritativeKeyMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	if err := channels.Create(&storage.Channel{
+		Name: "upstream", Type: storage.ChannelTypeSub2API, SiteURL: "https://example.com",
+		Username: "u", PasswordCipher: "x", MonitorEnabled: true,
+	}); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	groupID := int64(9)
+	channelStub := &apiKeyChannelServiceStub{
+		found:    &connector.APIKey{ID: 77, Name: "authoritative", Status: "active", GroupID: &groupID, GroupName: "current", GroupRatio: 0.3},
+		revealed: "sk-real",
+	}
+	downstreamStub := &bindingDownstreamServiceStub{}
+	router := gin.New()
+	registerDownstream(router.Group("/api"), &Deps{DB: db, Channels: channels, ChannelSvc: channelStub, DownstreamSvc: downstreamStub})
+	req := httptest.NewRequest(http.MethodPut, "/api/downstream/channels/12/binding", strings.NewReader(`{
+		"downstream_channel_name":"downstream","upstream_channel_id":1,"upstream_key_id":77,
+		"upstream_key_name":"spoofed","upstream_key_group":"stale","upstream_ratio":99
+	}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if downstreamStub.key.Name != "authoritative" || downstreamStub.key.GroupName != "current" ||
+		downstreamStub.key.GroupID == nil || *downstreamStub.key.GroupID != groupID || downstreamStub.key.GroupRatio != 0.3 {
+		t.Fatalf("bound key=%#v", downstreamStub.key)
+	}
 }
 
 func TestChannelAPIKeyEndpoints(t *testing.T) {

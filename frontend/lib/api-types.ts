@@ -96,6 +96,7 @@ export interface CaptchaConfig {
 export interface RateSnapshot {
   id: number
   channel_id: number
+  group_id?: number | null
   model_name: string
   description?: string
   ratio: number
@@ -349,6 +350,7 @@ export interface Downstream {
   exclude_period_consumed: boolean
   exclude_total_balance: boolean
   exclude_total_consumed: boolean
+  exclude_margin: boolean
   has_access_token: boolean
   remote_version?: string
   remote_role?: number
@@ -373,7 +375,13 @@ export interface DownstreamKeyBinding {
   upstream_key_id: number
   upstream_key_name: string
   upstream_key_status: ChannelAPIKeyStatus | string
+  upstream_group_id?: number | null
   upstream_key_group?: string
+  upstream_group_description?: string
+  upstream_ratio: number
+  upstream_ratio_override?: number | null
+  upstream_ratio_override_mode?: "until_change" | "always" | ""
+  upstream_ratio_override_base?: number | null
   created_at: string
   updated_at: string
 }

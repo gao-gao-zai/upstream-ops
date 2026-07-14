@@ -321,7 +321,7 @@ func (s *Service) channelCostRate(channel downstream.RemoteChannel, currentRatio
 		}
 	}
 	binding := channel.Binding
-	if binding == nil || strings.TrimSpace(binding.UpstreamKeyGroup) == "" || currentRatio <= 0 {
+	if binding == nil || binding.UpstreamGroupID == nil && strings.TrimSpace(binding.UpstreamKeyGroup) == "" || currentRatio <= 0 {
 		return 0, "low", false
 	}
 	rates, err := s.rates.ListByChannel(binding.UpstreamChannelID)
@@ -329,10 +329,10 @@ func (s *Service) channelCostRate(channel downstream.RemoteChannel, currentRatio
 		return 0, "low", false
 	}
 	for _, rate := range rates {
-		if rate.ModelName != binding.UpstreamKeyGroup || rate.Ratio <= 0 {
+		if !storage.RateMatchesBinding(rate, *binding) || rate.Ratio <= 0 {
 			continue
 		}
-		cost := rate.Ratio
+		cost := storage.EffectiveUpstreamRatio(*binding, rate.Ratio)
 		if upstream, findErr := s.channels.FindByID(binding.UpstreamChannelID); findErr == nil {
 			cost = connector.ApplyRechargeMultiplier(cost, upstream.RechargeMultiplier, upstream.RechargeMultiplierMode)
 		}

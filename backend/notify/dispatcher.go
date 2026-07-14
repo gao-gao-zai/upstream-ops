@@ -214,6 +214,7 @@ func subsetForSubscriptions(upstreamID uint, event storage.NotificationEvent, ch
 		stub := Message{
 			Event:     event,
 			ChannelID: upstreamID,
+			GroupID:   c.GroupID,
 			ModelName: c.GroupName,
 		}
 		if AnyMatch(subs, stub) {

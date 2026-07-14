@@ -58,6 +58,7 @@ type marginService interface {
 	Breakdown(scope string, start, end time.Time, page, pageSize int, sortValue string) (*marginservice.Breakdown, error)
 	Detail(scope, id string, start, end time.Time) ([]storage.MarginFact, error)
 	Refresh(ctx context.Context) error
+	Settle(ctx context.Context, start, end time.Time, backfill bool) error
 	Jobs() ([]storage.MarginJobState, error)
 }
 
@@ -69,6 +70,7 @@ type downstreamService interface {
 	Summary(ctx context.Context, days int) (*downstream.Summary, error)
 	ListChannels(ctx context.Context) ([]downstream.RemoteChannel, error)
 	BindChannel(ctx context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error)
+	SetBindingRatioOverride(downstreamChannelID int64, ratio *float64, mode string, currentRatio float64) (*storage.DownstreamKeyBinding, error)
 	UnbindChannel(ctx context.Context, downstreamChannelID int64) error
 }
 

@@ -38,6 +38,7 @@ type CooldownStore interface {
 
 // RateChange 是一条待发送的倍率相关记录（去抖 / 合并的基本单元）。
 type RateChange struct {
+	GroupID   *int64
 	GroupName string
 	OldRatio  float64
 	NewRatio  float64
@@ -81,6 +82,7 @@ func BuildRateBatchMessage(channel *storage.Channel, event storage.NotificationE
 			return Message{
 				Event:     storage.EventRateAdded,
 				ChannelID: channel.ID,
+				GroupID:   c.GroupID,
 				ModelName: c.GroupName,
 				Subject:   fmt.Sprintf("【分组新增提醒】%s · %s", channel.Name, c.GroupName),
 				Body: fmt.Sprintf(
@@ -93,6 +95,7 @@ func BuildRateBatchMessage(channel *storage.Channel, event storage.NotificationE
 			return Message{
 				Event:     storage.EventRateRemoved,
 				ChannelID: channel.ID,
+				GroupID:   c.GroupID,
 				ModelName: c.GroupName,
 				Subject:   fmt.Sprintf("【分组删除提醒】%s · %s", channel.Name, c.GroupName),
 				Body: fmt.Sprintf(
@@ -104,6 +107,7 @@ func BuildRateBatchMessage(channel *storage.Channel, event storage.NotificationE
 		return Message{
 			Event:     storage.EventRateChanged,
 			ChannelID: channel.ID,
+			GroupID:   c.GroupID,
 			ModelName: c.GroupName,
 			Subject:   fmt.Sprintf("【倍率变化提醒】%s · %s", channel.Name, c.GroupName),
 			Body: fmt.Sprintf(

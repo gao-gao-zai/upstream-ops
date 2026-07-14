@@ -5,6 +5,7 @@ import { useSearchParams } from "react-router-dom"
 import {
   AlertTriangle,
   ArrowRight,
+  ArrowUpDown,
   Check,
   CheckCircle2,
   Filter,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  Settings2,
   SlidersHorizontal,
   Trash2,
   Unlink,
@@ -76,6 +78,7 @@ interface FormState {
   exclude_period_consumed: boolean
   exclude_total_balance: boolean
   exclude_total_consumed: boolean
+  exclude_margin: boolean
 }
 
 const emptyForm: FormState = {
@@ -84,13 +87,16 @@ const emptyForm: FormState = {
   user_id: "",
   access_token: "",
   enabled: true,
-  excluded_user_ids: "1",
+  excluded_user_ids: "",
   exclude_period_consumed: false,
   exclude_total_balance: false,
   exclude_total_consumed: false,
+  exclude_margin: false,
 }
 
 type KeyStatusFilter = "all" | "active" | "abnormal"
+type BindingSort = "name" | "price" | "priority"
+type RatioOverrideMode = "until_change" | "always"
 
 function keyOptionID(option: DownstreamKeyOption) {
   return `${option.upstream_channel_id}:${option.key.id}`
@@ -132,7 +138,17 @@ function groupDisplay(option: DownstreamKeyOption) {
 function bindingUpstreamRatio(binding: DownstreamKeyBinding, options: DownstreamKeyOption[]) {
   return options.find((option) => (
     option.upstream_channel_id === binding.upstream_channel_id && option.key.id === binding.upstream_key_id
-  ))?.key.group_ratio ?? null
+  ))?.key.group_ratio ?? binding.upstream_ratio ?? null
+}
+
+function bindingEffectiveRatio(binding: DownstreamKeyBinding, options: DownstreamKeyOption[]) {
+  return binding.upstream_ratio_override ?? bindingUpstreamRatio(binding, options)
+}
+
+function bindingGroupDescription(binding: DownstreamKeyBinding, options: DownstreamKeyOption[]) {
+  return options.find((option) => (
+    option.upstream_channel_id === binding.upstream_channel_id && option.key.id === binding.upstream_key_id
+  ))?.key.group_description || binding.upstream_group_description || ""
 }
 
 function channelStatusLabel(status: number) {
@@ -189,6 +205,11 @@ export default function DownstreamPage() {
   const [keyStatus, setKeyStatus] = useState<KeyStatusFilter>("all")
   const [bindingSaving, setBindingSaving] = useState(false)
   const [statsSheetOpen, setStatsSheetOpen] = useState(false)
+  const [bindingSort, setBindingSort] = useState<BindingSort>("name")
+  const [ratioChannel, setRatioChannel] = useState<DownstreamRemoteChannel | null>(null)
+  const [ratioOverride, setRatioOverride] = useState("")
+  const [ratioOverrideMode, setRatioOverrideMode] = useState<RatioOverrideMode>("until_change")
+  const [ratioSaving, setRatioSaving] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -201,10 +222,11 @@ export default function DownstreamPage() {
         user_id: data.user_id,
         access_token: "",
         enabled: data.enabled,
-        excluded_user_ids: (data.excluded_user_ids ?? ["1"]).join("\n"),
+        excluded_user_ids: (data.excluded_user_ids ?? []).join("\n"),
         exclude_period_consumed: data.exclude_period_consumed,
         exclude_total_balance: data.exclude_total_balance,
         exclude_total_consumed: data.exclude_total_consumed,
+        exclude_margin: data.exclude_margin,
       } : emptyForm)
       if (!data?.enabled) {
         setChannels([])
@@ -266,7 +288,19 @@ export default function DownstreamPage() {
     const groups: Array<{ key: string; name: string; channels: DownstreamRemoteChannel[]; ungrouped: boolean }> = []
     const indexes = new Map<string, number>()
 
-    for (const channel of channels) {
+    const sortedChannels = [...channels].sort((left, right) => {
+      if (bindingSort === "priority") {
+        return right.priority - left.priority || left.name.localeCompare(right.name, "zh-CN")
+      }
+      if (bindingSort === "price") {
+        const leftRatio = left.binding ? bindingEffectiveRatio(left.binding, keyOptions.items) : Number.POSITIVE_INFINITY
+        const rightRatio = right.binding ? bindingEffectiveRatio(right.binding, keyOptions.items) : Number.POSITIVE_INFINITY
+        return (leftRatio ?? Number.POSITIVE_INFINITY) - (rightRatio ?? Number.POSITIVE_INFINITY) || left.name.localeCompare(right.name, "zh-CN")
+      }
+      return left.name.localeCompare(right.name, "zh-CN")
+    })
+
+    for (const channel of sortedChannels) {
       const channelGroups = downstreamChannelGroups(channel)
       const names = channelGroups.length > 0 ? channelGroups : [""]
       for (const rawGroup of names) {
@@ -282,7 +316,7 @@ export default function DownstreamPage() {
     }
 
     return groups.sort((a, b) => Number(a.ungrouped) - Number(b.ungrouped))
-  }, [channels])
+  }, [bindingSort, channels, keyOptions.items])
 
   const groupedKeyOptions = useMemo(() => {
     const groups: Array<{ key: string; name: string; type: string; options: DownstreamKeyOption[] }> = []
@@ -313,8 +347,9 @@ export default function DownstreamPage() {
     if (form.exclude_period_consumed) labels.push("今日消费")
     if (form.exclude_total_balance) labels.push("用户总额度")
     if (form.exclude_total_consumed) labels.push("累计消费")
+    if (form.exclude_margin) labels.push("毛利计算")
     return labels
-  }, [form.exclude_period_consumed, form.exclude_total_balance, form.exclude_total_consumed])
+  }, [form.exclude_period_consumed, form.exclude_total_balance, form.exclude_total_consumed, form.exclude_margin])
 
   async function persist() {
     if (!item && !form.access_token.trim()) {
@@ -394,9 +429,6 @@ export default function DownstreamPage() {
           downstream_channel_name: selectedChannel.name,
           upstream_channel_id: selectedOption.upstream_channel_id,
           upstream_key_id: selectedOption.key.id,
-          upstream_key_name: selectedOption.key.name,
-          upstream_key_status: selectedOption.key.status,
-          upstream_key_group: groupDisplay(selectedOption),
         }),
       })
       setChannels((current) => current.map((channel) => (
@@ -424,6 +456,41 @@ export default function DownstreamPage() {
       toast.error((error as Error).message || "保存绑定失败")
     } finally {
       setBindingSaving(false)
+    }
+  }
+
+  function openRatioOverride(channel: DownstreamRemoteChannel) {
+    if (!channel.binding) return
+    setRatioChannel(channel)
+    setRatioOverride(channel.binding.upstream_ratio_override?.toString() ?? "")
+    setRatioOverrideMode(channel.binding.upstream_ratio_override_mode === "always" ? "always" : "until_change")
+  }
+
+  async function saveRatioOverride(clear = false) {
+    if (!ratioChannel?.binding) return
+    const currentRatio = bindingUpstreamRatio(ratioChannel.binding, keyOptions.items)
+    const value = Number(ratioOverride)
+    if (!clear && (!Number.isFinite(value) || value <= 0)) {
+      toast.error("覆写倍率必须大于 0")
+      return
+    }
+    if (!clear && (!currentRatio || currentRatio <= 0)) {
+      toast.error("无法读取当前上游倍率")
+      return
+    }
+    setRatioSaving(true)
+    try {
+      const binding = await apiFetch<DownstreamKeyBinding>(`/downstream/channels/${ratioChannel.id}/ratio-override`, {
+        method: "PUT",
+        body: JSON.stringify({ ratio: clear ? null : value, mode: clear ? "" : ratioOverrideMode, current_ratio: currentRatio ?? 0 }),
+      })
+      setChannels((current) => current.map((channel) => channel.id === ratioChannel.id ? { ...channel, binding } : channel))
+      setRatioChannel(null)
+      toast.success(clear ? "倍率覆写已清除" : "倍率覆写已保存")
+    } catch (error) {
+      toast.error((error as Error).message || "保存倍率覆写失败")
+    } finally {
+      setRatioSaving(false)
     }
   }
 
@@ -574,10 +641,23 @@ export default function DownstreamPage() {
               {item?.enabled && optionErrorCount > 0 ? ` · ${optionErrorCount} 个上游 Key 读取失败` : ""}
             </p>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={loadBindings} disabled={!item?.enabled || bindingsLoading}>
-            {bindingsLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-            刷新
-          </Button>
+          <div className="flex items-center gap-2">
+            <Select value={bindingSort} onValueChange={(value) => setBindingSort(value as BindingSort)}>
+              <SelectTrigger className="w-36" aria-label="绑定渠道排序">
+                <ArrowUpDown className="size-3.5" />
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="name">按名称排序</SelectItem>
+                <SelectItem value="price">按价格排序</SelectItem>
+                <SelectItem value="priority">按优先级排序</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button type="button" variant="outline" size="sm" onClick={loadBindings} disabled={!item?.enabled || bindingsLoading}>
+              {bindingsLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+              刷新
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           {!item || !item.enabled ? (
@@ -635,7 +715,7 @@ export default function DownstreamPage() {
                               <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{channelStatusLabel(channel.status)}</Badge>
                             </div>
                             <p className="mt-0.5 max-w-72 truncate text-xs text-muted-foreground">
-                              #{channel.id}{channel.models ? ` · ${channel.models}` : ""}
+                              #{channel.id} · 优先级 {channel.priority}{channel.models ? ` · ${channel.models}` : ""}
                             </p>
                           </div>
                         </TableCell>
@@ -650,6 +730,11 @@ export default function DownstreamPage() {
                                 {channel.binding.upstream_channel_name}
                                 {channel.binding.upstream_key_group ? ` · ${channel.binding.upstream_key_group}` : ""}
                               </p>
+                              {bindingGroupDescription(channel.binding, keyOptions.items) ? (
+                                <p className="mt-0.5 max-w-72 truncate text-xs text-muted-foreground" title={bindingGroupDescription(channel.binding, keyOptions.items)}>
+                                  {bindingGroupDescription(channel.binding, keyOptions.items)}
+                                </p>
+                              ) : null}
                             </div>
                           ) : (
                             <Badge variant="outline" className="bg-muted text-muted-foreground">未绑定</Badge>
@@ -657,7 +742,19 @@ export default function DownstreamPage() {
                         </TableCell>
                         <TableCell>
                           {channel.binding ? (
-                            <span className="text-xs font-medium tabular-nums">{formatRatio(bindingUpstreamRatio(channel.binding, keyOptions.items))}</span>
+                            <div className="flex items-center gap-2">
+                              <div>
+                                <span className="text-xs font-medium tabular-nums">{formatRatio(bindingEffectiveRatio(channel.binding, keyOptions.items))}</span>
+                                {channel.binding.upstream_ratio_override != null ? (
+                                  <p className="mt-0.5 text-[10px] text-warning">
+                                    已覆写 · {channel.binding.upstream_ratio_override_mode === "always" ? "永久" : "变动时撤销"}
+                                  </p>
+                                ) : null}
+                              </div>
+                              <Button type="button" variant="ghost" size="icon-sm" title="设置上游倍率覆写" onClick={() => openRatioOverride(channel)}>
+                                <Settings2 className="size-3.5" />
+                              </Button>
+                            </div>
                           ) : (
                             <span className="text-xs text-muted-foreground">—</span>
                           )}
@@ -710,7 +807,7 @@ export default function DownstreamPage() {
               <Textarea
                 id="downstream-excluded-users"
                 className="min-h-32 resize-y font-mono text-sm"
-                placeholder="1"
+                placeholder="例如 1"
                 value={form.excluded_user_ids}
                 onChange={(event) => setForm({ ...form, excluded_user_ids: event.target.value })}
               />
@@ -739,6 +836,13 @@ export default function DownstreamPage() {
                 </div>
                 <Switch id="downstream-exclude-consumed" checked={form.exclude_total_consumed} onCheckedChange={(exclude_total_consumed) => setForm({ ...form, exclude_total_consumed })} />
               </div>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border px-3 py-2.5">
+                <div>
+                  <Label htmlFor="downstream-exclude-margin">毛利计算</Label>
+                  <p className="mt-0.5 text-xs text-muted-foreground">毛利收入日志中的排除用户；上游成本仍会单独发生。</p>
+                </div>
+                <Switch id="downstream-exclude-margin" checked={form.exclude_margin} onCheckedChange={(exclude_margin) => setForm({ ...form, exclude_margin })} />
+              </div>
             </div>
           </div>
 
@@ -752,6 +856,50 @@ export default function DownstreamPage() {
             >
               {saving ? <Loader2 className="animate-spin" /> : <Save />}
               保存统计口径
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={ratioChannel != null} onOpenChange={(open) => { if (!open) setRatioChannel(null) }}>
+        <SheetContent className="w-full sm:max-w-md">
+          <SheetHeader>
+            <SheetTitle>上游倍率覆写</SheetTitle>
+            <SheetDescription>
+              {ratioChannel?.binding ? `${ratioChannel.name} · 当前上游倍率 ${formatRatio(bindingUpstreamRatio(ratioChannel.binding, keyOptions.items))}` : "设置绑定渠道使用的上游倍率"}
+            </SheetDescription>
+          </SheetHeader>
+          <div className="space-y-4 px-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="upstream-ratio-override">覆写倍率</Label>
+              <Input
+                id="upstream-ratio-override"
+                type="number"
+                min="0.0001"
+                step="0.0001"
+                value={ratioOverride}
+                onChange={(event) => setRatioOverride(event.target.value)}
+                placeholder="例如 1.25"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>覆写方式</Label>
+              <Select value={ratioOverrideMode} onValueChange={(value) => setRatioOverrideMode(value as RatioOverrideMode)}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="until_change">上游倍率变动时撤销</SelectItem>
+                  <SelectItem value="always">一直覆写</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <SheetFooter className="flex-row justify-between sm:justify-between">
+            <Button type="button" variant="ghost" onClick={() => void saveRatioOverride(true)} disabled={ratioSaving || ratioChannel?.binding?.upstream_ratio_override == null}>
+              清除覆写
+            </Button>
+            <Button type="button" onClick={() => void saveRatioOverride()} disabled={ratioSaving}>
+              {ratioSaving ? <Loader2 className="animate-spin" /> : <Save />}
+              保存覆写
             </Button>
           </SheetFooter>
         </SheetContent>
@@ -825,6 +973,9 @@ export default function DownstreamPage() {
                           <p className="mt-1 truncate text-xs text-muted-foreground">
                             {groupDisplay(option)} · 上游倍率 {formatRatio(option.key.group_ratio)}
                           </p>
+                          {option.key.group_description ? (
+                            <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{option.key.group_description}</p>
+                          ) : null}
                           {option.key.model_limits_enabled && option.key.model_limits ? (
                             <p className="mt-1 line-clamp-1 text-xs text-muted-foreground">模型限制：{option.key.model_limits}</p>
                           ) : null}

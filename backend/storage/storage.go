@@ -159,8 +159,13 @@ func backfillInitialRatios(db *gorm.DB) error {
 	for _, snapshot := range snapshots {
 		initial := snapshot.Ratio
 		var first RateChangeLog
-		err := db.Where("channel_id = ? AND model_name = ?", snapshot.ChannelID, snapshot.ModelName).
-			Order("changed_at ASC, id ASC").First(&first).Error
+		query := db.Where("channel_id = ?", snapshot.ChannelID)
+		if snapshot.GroupID != nil {
+			query = query.Where("group_id = ?", *snapshot.GroupID)
+		} else {
+			query = query.Where("group_id IS NULL AND model_name = ?", snapshot.ModelName)
+		}
+		err := query.Order("changed_at ASC, id ASC").First(&first).Error
 		if err == nil && first.OldRatio != nil {
 			initial = *first.OldRatio
 		} else if err != nil && err != gorm.ErrRecordNotFound {
@@ -173,6 +178,8 @@ func backfillInitialRatios(db *gorm.DB) error {
 	}
 	type groupKey struct {
 		ChannelID uint
+		GroupID   int64
+		HasID     bool
 		Name      string
 	}
 	var missingLogs int64
@@ -189,6 +196,11 @@ func backfillInitialRatios(db *gorm.DB) error {
 	initials := make(map[groupKey]float64)
 	for _, log := range logs {
 		key := groupKey{ChannelID: log.ChannelID, Name: log.ModelName}
+		if log.GroupID != nil {
+			key.GroupID = *log.GroupID
+			key.HasID = true
+			key.Name = ""
+		}
 		if _, ok := initials[key]; ok {
 			continue
 		}
@@ -202,8 +214,13 @@ func backfillInitialRatios(db *gorm.DB) error {
 		}
 	}
 	for key, initial := range initials {
-		if err := db.Model(&RateChangeLog{}).
-			Where("channel_id = ? AND model_name = ? AND initial_ratio IS NULL", key.ChannelID, key.Name).
+		query := db.Model(&RateChangeLog{}).Where("channel_id = ? AND initial_ratio IS NULL", key.ChannelID)
+		if key.HasID {
+			query = query.Where("group_id = ?", key.GroupID)
+		} else {
+			query = query.Where("group_id IS NULL AND model_name = ?", key.Name)
+		}
+		if err := query.
 			Update("initial_ratio", initial).Error; err != nil {
 			return err
 		}

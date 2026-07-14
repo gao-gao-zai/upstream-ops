@@ -294,7 +294,7 @@ func TestRefreshRatesEmitsRateAddedAndRemoved(t *testing.T) {
 				return
 			}
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[
-				{"id":2,"name":"beta","description":"b","rate_multiplier":2.0},
+				{"id":2,"name":"beta-renamed","description":"b","rate_multiplier":2.0},
 				{"id":3,"name":"gamma","description":"c","rate_multiplier":3.0}
 			]}`))
 		case "/api/v1/groups/rates":
@@ -376,7 +376,7 @@ func TestRefreshRatesEmitsRateAddedAndRemoved(t *testing.T) {
 	for _, item := range list {
 		got[item.ModelName] = true
 	}
-	if !got["beta"] || !got["gamma"] || got["alpha"] {
+	if !got["beta-renamed"] || !got["gamma"] || got["alpha"] || got["beta"] {
 		t.Fatalf("rate snapshots = %#v", got)
 	}
 }

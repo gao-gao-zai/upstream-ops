@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo, useState } from "react"
-import { AlertTriangle, Loader2, RefreshCw } from "lucide-react"
+import { AlertTriangle, Calculator, Loader2, RefreshCw } from "lucide-react"
 import { Line, LineChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -57,6 +57,7 @@ export function DownstreamMarginAnalytics({ enabled }: { enabled: boolean }) {
   const [custom, setCustom] = useState<{ start: string; end: string } | null>(null)
   const [scope, setScope] = useState<"group" | "channel">("group")
   const [refreshing, setRefreshing] = useState(false)
+  const [reconciling, setReconciling] = useState(false)
   const [selected, setSelected] = useState<MarginBreakdownItem | null>(null)
   const [detail, setDetail] = useState<MarginFact[]>([])
   const range = useMemo(() => {
@@ -92,6 +93,21 @@ export function DownstreamMarginAnalytics({ enabled }: { enabled: boolean }) {
     }
   }
 
+  async function reconcile() {
+    setReconciling(true)
+    try {
+      await apiFetch("/downstream/margins/reconcile", { method: "POST" })
+      summary.refetch()
+      trend.refetch()
+      breakdown.refetch()
+      toast.success("今日毛利数据已清算")
+    } catch (error) {
+      toast.error((error as Error).message || "清算失败")
+    } finally {
+      setReconciling(false)
+    }
+  }
+
   async function openDetail(item: MarginBreakdownItem) {
     setSelected(item)
     setDetail([])
@@ -120,9 +136,14 @@ export function DownstreamMarginAnalytics({ enabled }: { enabled: boolean }) {
           </label>
         </div>
         {custom ? <div className="flex items-center gap-1 text-xs text-muted-foreground"><input aria-label="开始日期" type="date" value={custom.start} onChange={(event) => setCustom({ ...custom, start: event.target.value })} className="h-8 rounded-md border border-border bg-background px-2" /><span>至</span><input aria-label="结束日期" type="date" value={custom.end} onChange={(event) => setCustom({ ...custom, end: event.target.value })} className="h-8 rounded-md border border-border bg-background px-2" /></div> : null}
-        <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={refreshing}>
-          {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}刷新当前周期
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={refreshing || reconciling}>
+            {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}刷新当前小时
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={reconcile} disabled={refreshing || reconciling}>
+            {reconciling ? <Loader2 className="animate-spin" /> : <Calculator />}清算今日
+          </Button>
+        </div>
       </div>
 
       <Card className="gap-0 overflow-hidden border border-border py-0 shadow-none">

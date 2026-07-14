@@ -8,6 +8,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func registerNotifications(g *gin.RouterGroup, d *Deps) {
@@ -103,7 +104,7 @@ type notifyChannelInput struct {
 
 // normalizeSubscriptions 把输入的订阅 JSON 字符串规整为 "[]" 或合法订阅规则数组。
 // 解析失败返回错误以便 API 返回 400。
-func normalizeSubscriptions(raw string) (string, error) {
+func normalizeSubscriptions(raw string, db *gorm.DB) (string, error) {
 	if raw == "" || raw == "null" {
 		return "[]", nil
 	}
@@ -111,11 +112,43 @@ func normalizeSubscriptions(raw string) (string, error) {
 	if err := json.Unmarshal([]byte(raw), &list); err != nil {
 		return "", err
 	}
+	if db != nil {
+		for i := range list {
+			if list[i].Mode != notify.SubscriptionModeGroups || len(list[i].ChannelIDs) == 0 || len(list[i].Groups) == 0 {
+				continue
+			}
+			var snapshots []storage.RateSnapshot
+			if err := db.Where("channel_id IN ? AND model_name IN ?", list[i].ChannelIDs, list[i].Groups).Find(&snapshots).Error; err != nil {
+				return "", err
+			}
+			for _, snapshot := range snapshots {
+				ref := notify.SubscriptionGroup{ChannelID: snapshot.ChannelID, GroupID: snapshot.GroupID, Name: snapshot.ModelName}
+				if !containsSubscriptionGroup(list[i].GroupRefs, ref) {
+					list[i].GroupRefs = append(list[i].GroupRefs, ref)
+				}
+			}
+		}
+	}
 	out, err := json.Marshal(list)
 	if err != nil {
 		return "", err
 	}
 	return string(out), nil
+}
+
+func containsSubscriptionGroup(items []notify.SubscriptionGroup, target notify.SubscriptionGroup) bool {
+	for _, item := range items {
+		if item.ChannelID != target.ChannelID {
+			continue
+		}
+		if item.GroupID != nil && target.GroupID != nil && *item.GroupID == *target.GroupID {
+			return true
+		}
+		if item.GroupID == nil && target.GroupID == nil && item.Name == target.Name {
+			return true
+		}
+	}
+	return false
 }
 
 func createNotifyChannel(c *gin.Context, d *Deps) {
@@ -128,7 +161,7 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, errors.New("config is required"))
 		return
 	}
-	subs, err := normalizeSubscriptions(in.Subscriptions)
+	subs, err := normalizeSubscriptions(in.Subscriptions, d.DB)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
@@ -169,7 +202,7 @@ func updateNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	subs, err := normalizeSubscriptions(in.Subscriptions)
+	subs, err := normalizeSubscriptions(in.Subscriptions, d.DB)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
