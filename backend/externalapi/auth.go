@@ -221,7 +221,7 @@ func normalizeClientInput(input ClientInput) ClientInput {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Scopes = uniqueStrings(input.Scopes)
 	if len(input.Scopes) == 0 {
-		input.Scopes = []string{ScopeEventsSubscribe}
+		input.Scopes = SupportedScopes()
 	}
 	if input.MaxConnections <= 0 {
 		input.MaxConnections = 1

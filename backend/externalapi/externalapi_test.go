@@ -71,6 +71,15 @@ func TestAuthenticatorCreateRotateDisableAndExpire(t *testing.T) {
 	if credential.Client.SecretHash == "" || strings.Contains(credential.APIKey, credential.Client.SecretHash) {
 		t.Fatal("secret hash was not stored safely")
 	}
+	permissions, err := PermissionsFromRecord(&credential.Client)
+	if err != nil {
+		t.Fatalf("PermissionsFromRecord: %v", err)
+	}
+	for _, scope := range SupportedScopes() {
+		if !contains(permissions.Scopes, scope) {
+			t.Fatalf("default scopes %v do not include %q", permissions.Scopes, scope)
+		}
+	}
 	if _, err := env.auth.Authenticate("Bearer " + credential.APIKey); err != nil {
 		t.Fatalf("Authenticate: %v", err)
 	}
