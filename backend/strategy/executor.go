@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -34,6 +35,14 @@ func (s *Service) Approve(planID uint, actor string) (*PlanDetail, error) {
 	if err := s.repo.ApprovePlan(planID, actor, time.Now()); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "strategy.plan.approved",
+		Source:        "strategy",
+		AggregateType: "strategy_plan",
+		AggregateID:   fmt.Sprint(planID),
+		Summary:       "策略计划已批准",
+		Data:          map[string]any{"plan_id": planID, "actor": actor},
+	})
 	return s.Plan(planID)
 }
 
@@ -48,7 +57,19 @@ func (s *Service) Reject(planID uint, reason string) error {
 	if reason == "" {
 		reason = "人工拒绝"
 	}
-	return s.repo.UpdatePlanStatus(planID, "rejected", reason)
+	if err := s.repo.UpdatePlanStatus(planID, "rejected", reason); err != nil {
+		return err
+	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "strategy.plan.rejected",
+		Source:        "strategy",
+		AggregateType: "strategy_plan",
+		AggregateID:   fmt.Sprint(planID),
+		Severity:      eventbus.SeverityWarning,
+		Summary:       "策略计划已拒绝",
+		Data:          map[string]any{"plan_id": planID, "reason": reason},
+	})
+	return nil
 }
 
 func (s *Service) Execute(ctx context.Context, planID uint, actor string) (*ExecutionDetail, error) {
@@ -125,10 +146,28 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 	if err := s.repo.CreateRun(run); err != nil {
 		return nil, err
 	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "strategy.execution.started",
+		Source:        "strategy",
+		AggregateType: "strategy_execution",
+		AggregateID:   fmt.Sprint(run.ID),
+		CorrelationID: fmt.Sprintf("strategy-plan-%d", planID),
+		Summary:       "策略执行已开始",
+		Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "actor": actor, "action_count": len(executable)},
+	})
 	_ = s.repo.UpdatePlanStatus(planID, "executing", "")
 	applied := make([]storage.RecommendationAction, 0, len(executable))
 	for _, action := range executable {
 		_ = s.repo.UpdateActionExecution(action.ID, "executing", actor, &run.ID, nil)
+		s.publish(ctx, eventbus.Event{
+			Type:          "strategy.action.started",
+			Source:        "strategy",
+			AggregateType: "strategy_action",
+			AggregateID:   fmt.Sprint(action.ID),
+			CorrelationID: fmt.Sprintf("strategy-run-%d", run.ID),
+			Summary:       "策略动作已开始",
+			Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "action_id": action.ID, "action_type": action.ActionType, "sequence": action.Sequence},
+		})
 		step, stepErr := s.executeAction(ctx, run.ID, action)
 		if stepErr != nil {
 			run.Status = "failed"
@@ -150,12 +189,43 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 			}
 			_ = s.repo.SaveRun(run)
 			s.syncPlanStatus(planID, run.Status, now)
+			s.publish(ctx, eventbus.Event{
+				Type:          "strategy.execution.failed",
+				Source:        "strategy",
+				AggregateType: "strategy_execution",
+				AggregateID:   fmt.Sprint(run.ID),
+				Severity:      eventbus.SeverityError,
+				Summary:       "策略执行失败",
+				Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "error": stepErr.Error(), "status": run.Status},
+			})
+			s.publish(ctx, eventbus.Event{
+				Type:          "strategy.action.failed",
+				Source:        "strategy",
+				AggregateType: "strategy_action",
+				AggregateID:   fmt.Sprint(action.ID),
+				Severity:      eventbus.SeverityError,
+				Summary:       "策略动作执行失败",
+				Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "action_id": action.ID, "error": stepErr.Error()},
+			})
 			detail, _ := s.Execution(run.ID)
 			return detail, fmt.Errorf("执行动作 %d 失败: %w", step.Sequence, stepErr)
 		}
 		executedAt := time.Now()
 		_ = s.repo.UpdateActionExecution(action.ID, "applied", actor, &run.ID, &executedAt)
 		applied = append(applied, action)
+		s.publish(ctx, eventbus.Event{
+			Type:          "strategy.action.succeeded",
+			Source:        "strategy",
+			AggregateType: "strategy_action",
+			AggregateID:   fmt.Sprint(action.ID),
+			CorrelationID: fmt.Sprintf("strategy-run-%d", run.ID),
+			Summary:       "策略动作执行成功",
+			Data: map[string]any{
+				"run_id": run.ID, "plan_id": planID, "action_id": action.ID,
+				"action_type": action.ActionType, "sequence": action.Sequence,
+				"before": decodeMap(action.BeforeJSON), "after": decodeMap(action.AfterJSON), "impact": decodeMap(action.ImpactJSON),
+			},
+		})
 		run.FinalStateHash = step.AfterHash
 	}
 	run.Status = "applied"
@@ -165,6 +235,15 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 		return nil, err
 	}
 	s.syncPlanStatus(planID, "partially_applied", now)
+	s.publish(ctx, eventbus.Event{
+		Type:          "strategy.execution.completed",
+		Source:        "strategy",
+		AggregateType: "strategy_execution",
+		AggregateID:   fmt.Sprint(run.ID),
+		CorrelationID: fmt.Sprintf("strategy-plan-%d", planID),
+		Summary:       "策略执行已完成",
+		Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "action_count": len(applied), "status": run.Status},
+	})
 	return s.Execution(run.ID)
 }
 

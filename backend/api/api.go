@@ -15,6 +15,8 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/externalapi"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
@@ -91,23 +93,26 @@ type strategyService interface {
 
 // Deps 把所有 handler 需要的依赖打包传入。
 type Deps struct {
-	DB            *gorm.DB
-	Cipher        *crypto.Cipher
-	Runtime       *runtimeconfig.Manager
-	Channels      *storage.Channels
-	Sessions      *storage.AuthSessions
-	Captchas      *storage.Captchas
-	Notifies      *storage.Notifications
-	Announcements *storage.UpstreamAnnouncements
-	Rates         *storage.Rates
-	MonLogs       *storage.MonitorLogs
-	ChannelSvc    channelService
-	DownstreamSvc downstreamService
-	MarginSvc     marginService
-	StrategySvc   strategyService
-	Monitor       monitorService
-	Dispatcher    *notify.Dispatcher
-	Log           *slog.Logger
+	DB              *gorm.DB
+	Cipher          *crypto.Cipher
+	Runtime         *runtimeconfig.Manager
+	Channels        *storage.Channels
+	Sessions        *storage.AuthSessions
+	Captchas        *storage.Captchas
+	Notifies        *storage.Notifications
+	Announcements   *storage.UpstreamAnnouncements
+	Rates           *storage.Rates
+	MonLogs         *storage.MonitorLogs
+	ChannelSvc      channelService
+	DownstreamSvc   downstreamService
+	MarginSvc       marginService
+	StrategySvc     strategyService
+	Monitor         monitorService
+	Dispatcher      *notify.Dispatcher
+	Events          *eventbus.Bus
+	ExternalClients *storage.ExternalAPIClients
+	ExternalAuth    *externalapi.Authenticator
+	Log             *slog.Logger
 
 	// Frontend 可选：传入嵌入的前端 dist 文件系统。nil 表示不挂载（本地开发用 vite dev server）。
 	Frontend fs.FS
@@ -132,6 +137,7 @@ func Register(r *gin.Engine, d *Deps) {
 	if d.Runtime != nil {
 		api.Use(d.Runtime.AuthMiddleware())
 	}
+	api.Use(eventContextMiddleware())
 	{
 		registerVersion(api, d)
 		registerAuth(api, d)
@@ -146,6 +152,8 @@ func Register(r *gin.Engine, d *Deps) {
 		registerMonitorLogs(api, d)
 		registerDashboard(api, d)
 		registerSettings(api, d)
+		registerEvents(api, d)
+		registerExternalClients(api, d)
 	}
 
 	if d.Frontend != nil {

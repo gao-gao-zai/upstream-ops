@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,8 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/externalapi"
 	"github.com/bejix/upstream-ops/backend/logger"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/monitor"
@@ -100,14 +103,21 @@ func main() {
 	authSessions := storage.NewAuthSessions(db)
 	captchas := storage.NewCaptchas(db)
 	notifies := storage.NewNotifications(db)
+	eventRecords := storage.NewEvents(db)
+	externalClients := storage.NewExternalAPIClients(db)
 	announcements := storage.NewUpstreamAnnouncements(db)
 	rates := storage.NewRates(db)
 	monLogs := storage.NewMonitorLogs(db)
 	margins := storage.NewMargins(db)
 	strategies := storage.NewStrategies(db)
+	events := eventbus.New(eventRecords, log)
+	externalCatalog := externalapi.DefaultCatalog()
+	externalAuth := externalapi.NewAuthenticator(externalClients, externalCatalog)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
+	channelSvc.SetEventPublisher(events)
 	downstreamSvc := downstream.NewService(downstreams, cipher)
+	downstreamSvc.SetEventPublisher(events)
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	dispatcher := notify.NewDispatcher(notifies, cipher, log, notify.Policy{
@@ -124,15 +134,21 @@ func main() {
 	})
 	dispatcher.UpdateProxyConfig(cfg.Proxy)
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
+	monitorSvc.SetEventPublisher(events)
 	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
+	marginSvc.SetEventPublisher(events)
 	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, downstreamSvc, log)
 	if err != nil {
 		log.Error("init strategy service failed", "err", err)
 		os.Exit(1)
 	}
+	strategySvc.SetEventPublisher(events)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
-		return scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, strategySvc, log)
+		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, strategySvc, log)
+		value.SetEventPublisher(events)
+		value.SetEventStore(eventRecords)
+		return value
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
@@ -171,24 +187,27 @@ func main() {
 	}
 
 	api.Register(router, &api.Deps{
-		DB:            db,
-		Cipher:        cipher,
-		Runtime:       runtimeMgr,
-		Channels:      channels,
-		Sessions:      authSessions,
-		Captchas:      captchas,
-		Notifies:      notifies,
-		Announcements: announcements,
-		Rates:         rates,
-		MonLogs:       monLogs,
-		ChannelSvc:    channelSvc,
-		DownstreamSvc: downstreamSvc,
-		MarginSvc:     marginSvc,
-		StrategySvc:   strategySvc,
-		Monitor:       monitorSvc,
-		Dispatcher:    dispatcher,
-		Log:           log,
-		Frontend:      frontendFS,
+		DB:              db,
+		Cipher:          cipher,
+		Runtime:         runtimeMgr,
+		Channels:        channels,
+		Sessions:        authSessions,
+		Captchas:        captchas,
+		Notifies:        notifies,
+		Announcements:   announcements,
+		Rates:           rates,
+		MonLogs:         monLogs,
+		ChannelSvc:      channelSvc,
+		DownstreamSvc:   downstreamSvc,
+		MarginSvc:       marginSvc,
+		StrategySvc:     strategySvc,
+		Monitor:         monitorSvc,
+		Dispatcher:      dispatcher,
+		Events:          events,
+		ExternalClients: externalClients,
+		ExternalAuth:    externalAuth,
+		Log:             log,
+		Frontend:        frontendFS,
 	})
 
 	srv := &http.Server{
@@ -205,6 +224,40 @@ func main() {
 	}()
 	log.Info("http server listening", "addr", srv.Addr)
 
+	var externalHTTPServer *http.Server
+	var externalEventServer *externalapi.Server
+	if cfg.ExternalAPI.Enabled {
+		externalEventServer = externalapi.NewServer(externalapi.ServerConfig{
+			SubscribeTimeout: time.Duration(cfg.ExternalAPI.SubscribeTimeoutSeconds) * time.Second,
+			Heartbeat:        time.Duration(cfg.ExternalAPI.HeartbeatSeconds) * time.Second,
+			WriteTimeout:     time.Duration(cfg.ExternalAPI.WriteTimeoutSeconds) * time.Second,
+			ClientQueueSize:  cfg.ExternalAPI.ClientQueueSize,
+			ReplayLimit:      cfg.ExternalAPI.ReplayLimit,
+			AllowedOrigins:   cfg.ExternalAPI.AllowedOrigins,
+		}, events, externalAuth, externalCatalog, log)
+		externalEventServer.SetReadDependencies(downstreamSvc, rates)
+		externalHTTPServer = &http.Server{
+			Addr:              net.JoinHostPort(cfg.ExternalAPI.Host, fmt.Sprint(cfg.ExternalAPI.Port)),
+			Handler:           externalEventServer.Handler(),
+			ReadHeaderTimeout: time.Duration(cfg.ExternalAPI.HandshakeTimeoutSeconds) * time.Second,
+		}
+		go func() {
+			if err := externalHTTPServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("external API server error", "err", err)
+				os.Exit(1)
+			}
+		}()
+		log.Info("external API server listening", "addr", externalHTTPServer.Addr, "websocket", "/v1/events/ws")
+	} else {
+		log.Info("external API server disabled")
+	}
+	_ = events.Publish(context.Background(), eventbus.Event{
+		Type:    "system.started",
+		Source:  "system",
+		Summary: "UpstreamOps 服务已启动",
+		Data:    map[string]any{"port": cfg.Server.Port, "mode": cfg.Server.Mode},
+	})
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
@@ -212,8 +265,21 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if externalEventServer != nil {
+		externalEventServer.Close()
+	}
+	if externalHTTPServer != nil {
+		if err := externalHTTPServer.Shutdown(ctx); err != nil {
+			log.Error("external API shutdown error", "err", err)
+		}
+	}
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("http shutdown error", "err", err)
 	}
+	_ = events.Publish(context.Background(), eventbus.Event{
+		Type:    "system.shutdown",
+		Source:  "system",
+		Summary: "UpstreamOps 服务已停止",
+	})
 	log.Info("bye")
 }

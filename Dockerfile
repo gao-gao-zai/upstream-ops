@@ -54,5 +54,5 @@ RUN apk add --no-cache ca-certificates tzdata wget && \
     mkdir -p /app/data
 WORKDIR /app
 COPY --from=go-builder /out/upstream-ops /usr/local/bin/upstream-ops
-EXPOSE 8418
+EXPOSE 8418 8420
 ENTRYPOINT ["upstream-ops"]

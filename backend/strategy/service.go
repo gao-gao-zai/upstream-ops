@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
@@ -34,6 +35,7 @@ type Service struct {
 	channels    *storage.Channels
 	control     controlClient
 	log         *slog.Logger
+	events      eventbus.Publisher
 	executeMu   sync.Mutex
 }
 
@@ -43,6 +45,21 @@ func NewService(repo *storage.Strategies, margins *storage.Margins, downstreams 
 		return nil, err
 	}
 	return service, nil
+}
+
+func (s *Service) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.events = eventbus.NopPublisher{}
+		return
+	}
+	s.events = p
+}
+
+func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+	if s.events == nil {
+		return
+	}
+	_ = s.events.Publish(ctx, event)
 }
 
 type PolicyUpdate struct {
@@ -97,6 +114,12 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	if err := s.repo.SavePolicy(policy); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:    "strategy.policy.updated",
+		Source:  "strategy",
+		Summary: "策略配置已更新",
+		Data:    map[string]any{"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode},
+	})
 	return policy, nil
 }
 
@@ -244,6 +267,20 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err := s.repo.CreatePlan(plan, actions, scenarios); err != nil {
 		return nil, err
 	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "strategy.plan.generated",
+		Source:        "strategy",
+		AggregateType: "strategy_plan",
+		AggregateID:   fmt.Sprint(plan.ID),
+		Summary:       "策略推荐计划已生成",
+		Data: map[string]any{
+			"plan_id":      plan.ID,
+			"trigger":      trigger,
+			"status":       plan.Status,
+			"action_count": len(actions),
+			"valid_until":  plan.ValidUntil,
+		},
+	})
 	detail, err := s.Plan(plan.ID)
 	if err != nil {
 		return nil, err

@@ -13,6 +13,9 @@ import type {
   DashboardSummary,
   Downstream,
   DownstreamSummary,
+  DomainEventPage,
+  ExternalAPIClient,
+  ExternalAPIScope,
   MarginBreakdown,
   MarginSummary,
   MarginTrendPoint,
@@ -271,6 +274,22 @@ export function useNotificationLogs(page = 1, pageSize = 20) {
   return useApi<NotificationLogPage>(
     `/notifications/logs?page=${page}&page_size=${pageSize}`,
   )
+}
+
+export function useEvents(path: string) {
+  return useApi<DomainEventPage>(path)
+}
+
+export function useExternalAPIClients() {
+  return useApi<ExternalAPIClient[]>("/external-clients")
+}
+
+export function useExternalAPIEventCatalog() {
+  return useApi<string[]>("/external-clients/catalog", false)
+}
+
+export function useExternalAPIScopes() {
+  return useApi<ExternalAPIScope[]>("/external-clients/scopes", false)
 }
 
 export function useAnnouncements(page = 1, pageSize = 20) {

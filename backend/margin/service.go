@@ -15,6 +15,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
@@ -50,11 +51,26 @@ type Service struct {
 	rates      *storage.Rates
 	upstream   upstreamUsageSource
 	log        *slog.Logger
+	events     eventbus.Publisher
 	mu         sync.Mutex
 }
 
 func NewService(repo *storage.Margins, downRepo *storage.Downstreams, downstreamSvc downstreamSource, channels *storage.Channels, rates *storage.Rates, upstream upstreamUsageSource, log *slog.Logger) *Service {
 	return &Service{repo: repo, downRepo: downRepo, downstream: downstreamSvc, channels: channels, rates: rates, upstream: upstream, log: log}
+}
+
+func (s *Service) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.events = eventbus.NopPublisher{}
+		return
+	}
+	s.events = p
+}
+
+func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+	if s.events != nil {
+		_ = s.events.Publish(ctx, event)
+	}
 }
 
 func (s *Service) Collect(ctx context.Context) error {
@@ -378,6 +394,10 @@ func (s *Service) runJob(ctx context.Context, name string, fn func() error) erro
 	now := time.Now()
 	state := &storage.MarginJobState{Name: name, Status: "running", StartedAt: &now, Progress: 0}
 	_ = s.repo.SaveJob(state)
+	s.publish(ctx, eventbus.Event{
+		Type: "margin.sync.started", Source: "margin", AggregateType: "margin_job", AggregateID: name,
+		Summary: "利润任务已开始", Data: map[string]any{"job": name},
+	})
 	err := fn()
 	finished := time.Now()
 	state.FinishedAt = &finished
@@ -385,9 +405,18 @@ func (s *Service) runJob(ctx context.Context, name string, fn func() error) erro
 	if err != nil {
 		state.Status = "failed"
 		state.LastError = err.Error()
+		s.publish(ctx, eventbus.Event{
+			Type: "margin.sync.failed", Source: "margin", AggregateType: "margin_job", AggregateID: name,
+			Severity: eventbus.SeverityError, Summary: "利润任务失败",
+			Data: map[string]any{"job": name, "error": err.Error(), "duration_ms": finished.Sub(now).Milliseconds()},
+		})
 	} else {
 		state.Status = "complete"
 		state.LastSuccessAt = &finished
+		s.publish(ctx, eventbus.Event{
+			Type: "margin.sync.completed", Source: "margin", AggregateType: "margin_job", AggregateID: name,
+			Summary: "利润任务完成", Data: map[string]any{"job": name, "duration_ms": finished.Sub(now).Milliseconds()},
+		})
 	}
 	_ = s.repo.SaveJob(state)
 	return err

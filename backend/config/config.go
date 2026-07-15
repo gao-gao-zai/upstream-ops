@@ -18,6 +18,7 @@ type Config struct {
 	Database      DatabaseConfig      `mapstructure:"database" yaml:"database" json:"database"`
 	Security      SecurityConfig      `mapstructure:"security" yaml:"security" json:"security"`
 	Auth          AuthConfig          `mapstructure:"auth" yaml:"auth" json:"auth"`
+	ExternalAPI   ExternalAPIConfig   `mapstructure:"externalAPI" yaml:"externalAPI" json:"externalAPI"`
 	Scheduler     SchedulerConfig     `mapstructure:"scheduler" yaml:"scheduler" json:"scheduler"`
 	Notifications NotificationsConfig `mapstructure:"notifications" yaml:"notifications" json:"notifications"`
 	Proxy         ProxyConfig         `mapstructure:"proxy" yaml:"proxy" json:"proxy"`
@@ -102,6 +103,19 @@ type AuthConfig struct {
 	SessionTTLHours int    `mapstructure:"sessionTTLHours" yaml:"sessionTTLHours" json:"sessionTTLHours"`
 }
 
+type ExternalAPIConfig struct {
+	Enabled                 bool     `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	Host                    string   `mapstructure:"host" yaml:"host" json:"host"`
+	Port                    int      `mapstructure:"port" yaml:"port" json:"port"`
+	HandshakeTimeoutSeconds int      `mapstructure:"handshakeTimeoutSeconds" yaml:"handshakeTimeoutSeconds" json:"handshakeTimeoutSeconds"`
+	SubscribeTimeoutSeconds int      `mapstructure:"subscribeTimeoutSeconds" yaml:"subscribeTimeoutSeconds" json:"subscribeTimeoutSeconds"`
+	HeartbeatSeconds        int      `mapstructure:"heartbeatSeconds" yaml:"heartbeatSeconds" json:"heartbeatSeconds"`
+	WriteTimeoutSeconds     int      `mapstructure:"writeTimeoutSeconds" yaml:"writeTimeoutSeconds" json:"writeTimeoutSeconds"`
+	ClientQueueSize         int      `mapstructure:"clientQueueSize" yaml:"clientQueueSize" json:"clientQueueSize"`
+	ReplayLimit             int      `mapstructure:"replayLimit" yaml:"replayLimit" json:"replayLimit"`
+	AllowedOrigins          []string `mapstructure:"allowedOrigins" yaml:"allowedOrigins" json:"allowedOrigins"`
+}
+
 type SchedulerConfig struct {
 	BalanceCron         string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
 	RateCron            string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
@@ -122,6 +136,7 @@ type RetentionConfig struct {
 	MonitorLogsDays      int    `mapstructure:"monitorLogsDays" yaml:"monitorLogsDays" json:"monitorLogsDays"`
 	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
 	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
+	EventLogsDays        int    `mapstructure:"eventLogsDays" yaml:"eventLogsDays" json:"eventLogsDays"`
 	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
 	MarginFactsDays      int    `mapstructure:"marginFactsDays" yaml:"marginFactsDays" json:"marginFactsDays"`
 }
@@ -245,6 +260,9 @@ func load(path string, withEnv bool) (*Config, string, error) {
 		_ = v.BindEnv("database.name", "DATABASE_NAME")
 		_ = v.BindEnv("server.port", "SERVER_PORT")
 		_ = v.BindEnv("server.mode", "SERVER_MODE")
+		_ = v.BindEnv("externalAPI.enabled", "EXTERNAL_API_ENABLED")
+		_ = v.BindEnv("externalAPI.host", "EXTERNAL_API_HOST")
+		_ = v.BindEnv("externalAPI.port", "EXTERNAL_API_PORT")
 		_ = v.BindEnv("log.level", "LOG_LEVEL")
 	}
 
@@ -345,12 +363,24 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.monitorLogsDays", 30)
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
 	v.SetDefault("scheduler.retention.notificationLogsDays", 90)
+	v.SetDefault("scheduler.retention.eventLogsDays", 180)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
 	v.SetDefault("scheduler.retention.marginFactsDays", 365)
 
 	v.SetDefault("auth.enabled", false)
 	v.SetDefault("auth.username", "admin")
 	v.SetDefault("auth.sessionTTLHours", 168) // 7 天
+
+	v.SetDefault("externalAPI.enabled", false)
+	v.SetDefault("externalAPI.host", "0.0.0.0")
+	v.SetDefault("externalAPI.port", 8420)
+	v.SetDefault("externalAPI.handshakeTimeoutSeconds", 10)
+	v.SetDefault("externalAPI.subscribeTimeoutSeconds", 10)
+	v.SetDefault("externalAPI.heartbeatSeconds", 30)
+	v.SetDefault("externalAPI.writeTimeoutSeconds", 10)
+	v.SetDefault("externalAPI.clientQueueSize", 512)
+	v.SetDefault("externalAPI.replayLimit", 1000)
+	v.SetDefault("externalAPI.allowedOrigins", []string{})
 
 	// 通知去抖：默认开合并、不过滤涨跌幅、balance_low 1h 内不重复、失败重试 3 次。
 	// 即"默认行为是合并刷屏 + 不重复 balance_low + 抗短时网络抖动"，不丢任何 rate_changed 事件。

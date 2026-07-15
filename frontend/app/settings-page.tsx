@@ -31,6 +31,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { CaptchaFormDialog } from "@/components/monitor/captcha-form-dialog";
 import { NotificationFormDialog } from "@/components/monitor/notification-form-dialog";
+import { ExternalAPIClientsPanel } from "@/components/settings/external-api-clients-panel";
 import { apiFetch } from "@/lib/api";
 import { useTriggerRefresh } from "@/lib/refresh-context";
 import type {
@@ -256,6 +257,7 @@ export default function SettingsPage() {
   }
 
   async function handleSave() {
+    if (!form) return;
     setSaving(true);
     try {
       await apiFetch("/settings/config", {
@@ -397,6 +399,9 @@ export default function SettingsPage() {
           </TabsTrigger>
           <TabsTrigger value="captcha" className="px-4 py-2">
             验证码服务
+          </TabsTrigger>
+          <TabsTrigger value="external-api" className="px-4 py-2">
+            外部 API
           </TabsTrigger>
         </TabsList>
 
@@ -841,6 +846,31 @@ export default function SettingsPage() {
                                 retention: {
                                   ...prev.scheduler.retention,
                                   notificationLogsDays: num(e.target.value),
+                                },
+                              },
+                            }
+                          : prev,
+                      )
+                    }
+                  />
+                </Field>
+                <Field
+                  label="事件记录保留天数"
+                  description="事件中心、运行事件和审计事件的历史留存时长。"
+                >
+                  <Input
+                    type="number"
+                    value={String(form.scheduler.retention.eventLogsDays)}
+                    onChange={(e) =>
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              scheduler: {
+                                ...prev.scheduler,
+                                retention: {
+                                  ...prev.scheduler.retention,
+                                  eventLogsDays: num(e.target.value),
                                 },
                               },
                             }
@@ -1571,6 +1601,10 @@ export default function SettingsPage() {
               </div>
             )}
           </SectionCard>
+        </TabsContent>
+
+        <TabsContent value="external-api">
+          <ExternalAPIClientsPanel />
         </TabsContent>
       </Tabs>
 

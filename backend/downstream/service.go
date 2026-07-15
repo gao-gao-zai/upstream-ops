@@ -16,6 +16,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
@@ -24,6 +25,21 @@ type Service struct {
 	items  *storage.Downstreams
 	cipher *crypto.Cipher
 	http   *http.Client
+	events eventbus.Publisher
+}
+
+func (s *Service) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.events = eventbus.NopPublisher{}
+		return
+	}
+	s.events = p
+}
+
+func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+	if s.events != nil {
+		_ = s.events.Publish(ctx, event)
+	}
 }
 
 type SaveInput struct {
@@ -272,6 +288,10 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 		if err := s.items.Create(item); err != nil {
 			return nil, err
 		}
+		s.publish(context.Background(), eventbus.Event{
+			Type: "downstream.config.updated", Source: "downstream", AggregateType: "downstream", AggregateID: fmt.Sprint(item.ID),
+			Summary: "下游配置已创建", Data: map[string]any{"downstream_id": item.ID, "name": item.Name, "site_url": item.SiteURL, "enabled": item.Enabled},
+		})
 		return item, nil
 	}
 	if err != nil {
@@ -300,6 +320,10 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	if err := s.items.Update(item); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type: "downstream.config.updated", Source: "downstream", AggregateType: "downstream", AggregateID: fmt.Sprint(item.ID),
+		Summary: "下游配置已更新", Data: map[string]any{"downstream_id": item.ID, "name": item.Name, "site_url": item.SiteURL, "enabled": item.Enabled},
+	})
 	return item, nil
 }
 
@@ -327,6 +351,17 @@ func (s *Service) Test(ctx context.Context) (*ProbeResult, error) {
 	if err := s.items.Update(item); err != nil {
 		return nil, err
 	}
+	event := eventbus.Event{
+		Type: "downstream.connection.succeeded", Source: "downstream", AggregateType: "downstream", AggregateID: fmt.Sprint(item.ID),
+		Summary: "下游连接测试成功", Data: map[string]any{"downstream_id": item.ID, "version": item.RemoteVersion, "role": item.RemoteRole},
+	}
+	if probeErr != nil {
+		event.Type = "downstream.connection.failed"
+		event.Severity = eventbus.SeverityError
+		event.Summary = "下游连接测试失败"
+		event.Data = map[string]any{"downstream_id": item.ID, "error": probeErr.Error()}
+	}
+	s.publish(ctx, event)
 	return result, probeErr
 }
 
@@ -513,6 +548,10 @@ func (s *Service) UpdateChannelControl(ctx context.Context, change ChannelContro
 	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
 		return fmt.Errorf("更新下游渠道路由失败: %w", err)
 	}
+	s.publish(ctx, eventbus.Event{
+		Type: "downstream.control.updated", Source: "downstream", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(change.ID),
+		Summary: "下游渠道控制已更新", Data: map[string]any{"downstream_channel_id": change.ID, "priority": change.Priority, "weight": change.Weight},
+	})
 	return nil
 }
 
@@ -528,6 +567,7 @@ func (s *Service) UpdateGroupRatio(ctx context.Context, group string, ratio floa
 	if expectedHash != "" && state.Hash != expectedHash {
 		return errors.New("下游配置已被修改，请重新生成建议")
 	}
+	previousRatio := state.GroupRatios[group]
 	state.GroupRatios[group] = ratio
 	value, err := json.Marshal(state.GroupRatios)
 	if err != nil {
@@ -544,6 +584,10 @@ func (s *Service) UpdateGroupRatio(ctx context.Context, group string, ratio floa
 	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/option/", item.UserID, token, payload); err != nil {
 		return fmt.Errorf("更新下游分组倍率失败: %w", err)
 	}
+	s.publish(ctx, eventbus.Event{
+		Type: "downstream.group_ratio.updated", Source: "downstream", AggregateType: "downstream_group", AggregateID: group,
+		Summary: "下游分组倍率已更新", Data: map[string]any{"group": group, "ratio": ratio, "previous_ratio": previousRatio},
+	})
 	return nil
 }
 
@@ -653,6 +697,13 @@ func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, do
 	if err := s.items.UpsertKeyBinding(binding); err != nil {
 		return nil, fmt.Errorf("保存绑定关系失败（下游 Key 已更新）: %w", err)
 	}
+	s.publish(ctx, eventbus.Event{
+		Type: "downstream.channel.bound", Source: "downstream", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(downstreamChannelID),
+		Summary: "上下游渠道已绑定", Data: map[string]any{
+			"downstream_channel_id": downstreamChannelID, "downstream_channel_name": downstreamChannelName,
+			"upstream_channel_id": upstream.ID, "upstream_channel_name": upstream.Name, "upstream_key_id": key.ID,
+		},
+	})
 	return binding, nil
 }
 
@@ -709,6 +760,10 @@ func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) 
 	if err := s.items.DeleteKeyBinding(item.ID, downstreamChannelID); err != nil {
 		return fmt.Errorf("删除绑定关系失败（下游 Key 已清空）: %w", err)
 	}
+	s.publish(ctx, eventbus.Event{
+		Type: "downstream.channel.unbound", Source: "downstream", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(downstreamChannelID),
+		Summary: "上下游渠道绑定已解除", Data: map[string]any{"downstream_id": item.ID, "downstream_channel_id": downstreamChannelID},
+	})
 	return nil
 }
 

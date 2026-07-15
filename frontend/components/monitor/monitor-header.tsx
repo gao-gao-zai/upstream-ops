@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
-import { Activity, Github, Home, LogOut, Network, RefreshCw, Route, Sun, Moon, Settings } from "lucide-react"
+import { Activity, Github, Home, LogOut, Network, RefreshCw, Route, Sun, Moon, Settings, Radio } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Tooltip,
@@ -218,6 +218,23 @@ export function MonitorHeader() {
             </TooltipTrigger>
             <TooltipContent side="bottom" className="text-xs">
               {"下游 NewAPI"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip delayDuration={200}>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => navigate("/events")}
+                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                aria-label="事件中心"
+              >
+                <Radio className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="text-xs">
+              {"事件中心"}
             </TooltipContent>
           </Tooltip>
 

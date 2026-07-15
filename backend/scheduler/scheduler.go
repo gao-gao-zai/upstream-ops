@@ -9,6 +9,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/captcha"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/robfig/cron/v3"
@@ -28,6 +29,27 @@ type Scheduler struct {
 	proxy         config.ProxyConfig
 	margin        marginService
 	strategy      strategyService
+	events        eventbus.Publisher
+	eventRecords  *storage.Events
+}
+
+func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.events = eventbus.NopPublisher{}
+		return
+	}
+	s.events = p
+}
+
+func (s *Scheduler) SetEventStore(store *storage.Events) {
+	s.eventRecords = store
+}
+
+func (s *Scheduler) publish(ctx context.Context, event eventbus.Event) {
+	if s.events == nil {
+		return
+	}
+	_ = s.events.Publish(ctx, event)
 }
 
 type marginService interface {
@@ -132,18 +154,22 @@ func (s *Scheduler) Stop() {
 func (s *Scheduler) runBalance() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	started := time.Now()
 	s.monitor.ScanAllBalances(ctx)
 	if s.captchas != nil && s.cipher != nil {
 		if _, err := captcha.RefreshAllBalancesWithProxy(ctx, s.captchas, s.cipher, s.log, s.proxy); err != nil {
 			s.log.Warn("refresh captcha balances failed", "err", err)
 		}
 	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "余额监控任务完成", Data: map[string]any{"job": "balance", "duration_ms": time.Since(started).Milliseconds()}})
 }
 
 func (s *Scheduler) runRates() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	started := time.Now()
 	s.monitor.ScanAllRates(ctx)
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "倍率监控任务完成", Data: map[string]any{"job": "rates", "duration_ms": time.Since(started).Milliseconds()}})
 }
 
 func (s *Scheduler) runMarginCollect() {
@@ -151,7 +177,10 @@ func (s *Scheduler) runMarginCollect() {
 	defer cancel()
 	if err := s.margin.Collect(ctx); err != nil {
 		s.log.Warn("margin collect failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润采集任务失败", Data: map[string]any{"job": "margin_collect", "error": err.Error()}})
+		return
 	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润采集任务完成", Data: map[string]any{"job": "margin_collect"}})
 }
 
 func (s *Scheduler) runMarginSettle() {
@@ -160,7 +189,10 @@ func (s *Scheduler) runMarginSettle() {
 	end := time.Now().Truncate(time.Hour)
 	if err := s.margin.Settle(ctx, end.Add(-time.Hour), end, false); err != nil {
 		s.log.Warn("margin settle failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润结算任务失败", Data: map[string]any{"job": "margin_settle", "error": err.Error()}})
+		return
 	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润结算任务完成", Data: map[string]any{"job": "margin_settle"}})
 }
 
 func (s *Scheduler) runStrategy() {
@@ -168,7 +200,10 @@ func (s *Scheduler) runStrategy() {
 	defer cancel()
 	if err := s.strategy.EvaluateScheduled(ctx); err != nil {
 		s.log.Warn("strategy evaluation failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "策略评估任务失败", Data: map[string]any{"job": "strategy", "error": err.Error()}})
+		return
 	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "策略评估任务完成", Data: map[string]any{"job": "strategy"}})
 }
 
 func (s *Scheduler) runMarginReconcile() {
@@ -176,7 +211,10 @@ func (s *Scheduler) runMarginReconcile() {
 	defer cancel()
 	if err := s.margin.Reconcile(ctx); err != nil {
 		s.log.Warn("margin reconcile failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润对账任务失败", Data: map[string]any{"job": "margin_reconcile", "error": err.Error()}})
+		return
 	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润对账任务完成", Data: map[string]any{"job": "margin_reconcile"}})
 }
 
 func (s *Scheduler) hasRetention() bool {
@@ -184,6 +222,7 @@ func (s *Scheduler) hasRetention() bool {
 	return r.MonitorLogsDays > 0 ||
 		r.BalanceSnapshotsDays > 0 ||
 		r.NotificationLogsDays > 0 ||
+		r.EventLogsDays > 0 ||
 		r.AnnouncementsDays > 0 ||
 		r.MarginFactsDays > 0
 }
@@ -227,6 +266,17 @@ func (s *Scheduler) runRetention() {
 			s.log.Warn("retention notification_logs failed", "err", err)
 		} else if n > 0 {
 			s.log.Info("retention notification_logs deleted", "rows", n, "before", cutoff)
+		}
+	}
+	if r.EventLogsDays > 0 {
+		cutoff := now.AddDate(0, 0, -r.EventLogsDays)
+		if s.eventRecords != nil {
+			n, err := s.eventRecords.DeleteBefore(cutoff)
+			if err != nil {
+				s.log.Warn("retention event_logs failed", "err", err)
+			} else if n > 0 {
+				s.log.Info("retention event_logs deleted", "rows", n, "before", cutoff)
+			}
 		}
 	}
 

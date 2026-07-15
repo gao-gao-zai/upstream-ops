@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -145,10 +146,67 @@ func AutoMigrate(db *gorm.DB) error {
 		&NotificationLog{},
 		&NotificationCooldown{},
 		&MonitorLog{},
+		&ExternalAPIClient{},
+		&EventSequenceCounter{},
+		&EventRecord{},
 	); err != nil {
 		return err
 	}
+	if err := migrateEventSequences(db); err != nil {
+		return err
+	}
 	return backfillInitialRatios(db)
+}
+
+func migrateEventSequences(db *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var high uint64
+		if err := tx.Model(&EventRecord{}).
+			Select("COALESCE(MAX(sequence), 0)").
+			Scan(&high).Error; err != nil {
+			return fmt.Errorf("read event sequence watermark: %w", err)
+		}
+
+		var missing []EventRecord
+		if err := tx.Where("sequence = 0").
+			Order("occurred_at ASC, created_at ASC, id ASC").
+			Find(&missing).Error; err != nil {
+			return fmt.Errorf("find events without sequence: %w", err)
+		}
+		for i := range missing {
+			high++
+			if err := tx.Model(&EventRecord{}).
+				Where("id = ?", missing[i].ID).
+				Update("sequence", high).Error; err != nil {
+				return fmt.Errorf("backfill event sequence: %w", err)
+			}
+		}
+
+		var counter EventSequenceCounter
+		err := tx.First(&counter, "name = ?", "events").Error
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			counter = EventSequenceCounter{Name: "events", Value: high}
+			if err := tx.Create(&counter).Error; err != nil {
+				return fmt.Errorf("create event sequence counter: %w", err)
+			}
+		case err != nil:
+			return fmt.Errorf("read event sequence counter: %w", err)
+		case counter.Value < high:
+			if err := tx.Model(&counter).Update("value", high).Error; err != nil {
+				return fmt.Errorf("advance event sequence counter: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !db.Migrator().HasIndex(&EventRecord{}, "idx_event_logs_sequence_unique") {
+		if err := db.Exec("CREATE UNIQUE INDEX idx_event_logs_sequence_unique ON event_logs(sequence)").Error; err != nil {
+			return fmt.Errorf("create event sequence unique index: %w", err)
+		}
+	}
+	return nil
 }
 
 func backfillInitialRatios(db *gorm.DB) error {

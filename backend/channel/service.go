@@ -15,6 +15,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/progress"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -34,6 +35,7 @@ type Service struct {
 	Rates        *storage.Rates
 	MonitorLogs  *storage.MonitorLogs
 	Cipher       *crypto.Cipher
+	Events       eventbus.Publisher
 
 	mu          sync.RWMutex
 	proxyConfig config.ProxyConfig
@@ -56,6 +58,21 @@ func NewService(
 		MonitorLogs:  monitorLogs,
 		Cipher:       cipher,
 	}
+}
+
+func (s *Service) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.Events = eventbus.NopPublisher{}
+		return
+	}
+	s.Events = p
+}
+
+func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+	if s.Events == nil {
+		return
+	}
+	_ = s.Events.Publish(ctx, event)
 }
 
 func (s *Service) UpdateProxyConfig(cfg config.ProxyConfig) {
@@ -208,6 +225,19 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 	if err := s.Channels.Create(c); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "channel.created",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "创建上游渠道",
+		Data: map[string]any{
+			"channel_id": c.ID,
+			"name":       c.Name,
+			"type":       c.Type,
+			"site_url":   c.SiteURL,
+		},
+	})
 	return c, nil
 }
 
@@ -344,6 +374,18 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if err := s.Channels.Update(c); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "channel.updated",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "更新上游渠道",
+		Data: map[string]any{
+			"channel_id": c.ID,
+			"name":       c.Name,
+			"type":       c.Type,
+		},
+	})
 	return c, nil
 }
 
@@ -450,7 +492,18 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 
 func (s *Service) Delete(id uint) error {
 	_ = s.AuthSessions.Delete(id)
-	return s.Channels.Delete(id)
+	if err := s.Channels.Delete(id); err != nil {
+		return err
+	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "channel.deleted",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(id),
+		Summary:       "删除上游渠道",
+		Data:          map[string]any{"channel_id": id},
+	})
+	return nil
 }
 
 // ClearLoginInfo 清空渠道当前保存的登录信息。
@@ -471,12 +524,28 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 		if err := s.Channels.Update(c); err != nil {
 			return nil, err
 		}
+		s.publish(context.Background(), eventbus.Event{
+			Type:          "channel.login_info.cleared",
+			Source:        "channel",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       "清空渠道登录信息",
+			Data:          map[string]any{"channel_id": c.ID, "credential_mode": c.CredentialMode},
+		})
 		return c, nil
 	}
 	c.LastError = ""
 	if err := s.Channels.SetLastError(c.ID, ""); err != nil {
 		return nil, err
 	}
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "channel.login_info.cleared",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "清空渠道登录信息",
+		Data:          map[string]any{"channel_id": c.ID, "credential_mode": c.CredentialMode},
+	})
 	return c, nil
 }
 
@@ -707,6 +776,14 @@ func (s *Service) refreshStoredSession(
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	progress.OK(ctx, progress.StageSession, "会话刷新成功")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.session.refreshed",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "渠道会话刷新成功",
+		Data:          map[string]any{"channel_id": c.ID, "user_id": refreshed.UserID},
+	})
 	return refreshed, true, nil
 }
 
@@ -808,6 +885,15 @@ func (s *Service) login(
 	if err != nil {
 		progress.Fail(ctx, progress.StageLogin, err.Error())
 		_ = s.Channels.SetLastError(c.ID, err.Error())
+		s.publish(ctx, eventbus.Event{
+			Type:          "channel.login.failed",
+			Source:        "channel",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Severity:      eventbus.SeverityWarning,
+			Summary:       "渠道登录失败",
+			Data:          map[string]any{"channel_id": c.ID, "error": err.Error()},
+		})
 		return nil, err
 	}
 	if err := s.persistSession(c.ID, session); err != nil {
@@ -816,6 +902,14 @@ func (s *Service) login(
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	progress.OK(ctx, progress.StageLogin, "登录成功")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.login.succeeded",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "渠道登录成功",
+		Data:          map[string]any{"channel_id": c.ID, "user_id": session.UserID},
+	})
 	return session, nil
 }
 
@@ -937,6 +1031,19 @@ func (s *Service) RedeemCode(ctx context.Context, channelID uint, code string) (
 		return nil, err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	redeemData := map[string]any{"channel_id": c.ID}
+	if result != nil {
+		redeemData["type"] = result.Type
+		redeemData["value"] = result.Value
+	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.redeem.succeeded",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "渠道兑换码使用成功",
+		Data:          redeemData,
+	})
 
 	if result != nil && result.NewBalance != nil {
 		sampledAt := time.Now()
@@ -1024,6 +1131,23 @@ func (s *Service) CreateRecharge(ctx context.Context, channelID uint, req connec
 		return nil, err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	rechargeData := map[string]any{
+		"channel_id":     c.ID,
+		"amount":         req.Amount,
+		"payment_method": req.PaymentMethod,
+	}
+	if launch != nil {
+		rechargeData["mode"] = launch.Mode
+		rechargeData["expires_at"] = launch.ExpiresAt
+	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.recharge.requested",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "渠道充值已发起",
+		Data:          rechargeData,
+	})
 	return launch, nil
 }
 
@@ -1064,6 +1188,23 @@ func (s *Service) CreateSubscription(ctx context.Context, channelID uint, req co
 		return nil, err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	subscriptionData := map[string]any{
+		"channel_id":     c.ID,
+		"plan_id":        req.PlanID,
+		"payment_method": req.PaymentMethod,
+	}
+	if launch != nil {
+		subscriptionData["mode"] = launch.Mode
+		subscriptionData["expires_at"] = launch.ExpiresAt
+	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.subscription.requested",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       "渠道订阅购买已发起",
+		Data:          subscriptionData,
+	})
 	return launch, nil
 }
 
@@ -1141,6 +1282,15 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 		return nil, err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.api_key.created",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Visibility:    eventbus.VisibilityAdmin,
+		Summary:       "渠道 API Key 已创建",
+		Data:          apiKeyEventData(c.ID, key),
+	})
 	return key, nil
 }
 
@@ -1154,6 +1304,15 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 		return nil, err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.api_key.updated",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Visibility:    eventbus.VisibilityAdmin,
+		Summary:       "渠道 API Key 已更新",
+		Data:          apiKeyEventData(c.ID, key),
+	})
 	return key, nil
 }
 
@@ -1166,6 +1325,15 @@ func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64)
 		return err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.api_key.deleted",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Visibility:    eventbus.VisibilityAdmin,
+		Summary:       "渠道 API Key 已删除",
+		Data:          map[string]any{"channel_id": c.ID, "key_id": keyID},
+	})
 	return nil
 }
 
@@ -1179,7 +1347,33 @@ func (s *Service) RevealAPIKey(ctx context.Context, channelID uint, keyID int64)
 		return "", err
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
+	s.publish(ctx, eventbus.Event{
+		Type:          "channel.api_key.revealed",
+		Source:        "channel",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Severity:      eventbus.SeverityWarning,
+		Visibility:    eventbus.VisibilityAdmin,
+		Summary:       "渠道 API Key 明文已查看",
+		Data:          map[string]any{"channel_id": c.ID, "key_id": keyID},
+	})
 	return key, nil
+}
+
+func apiKeyEventData(channelID uint, key *connector.APIKey) map[string]any {
+	data := map[string]any{"channel_id": channelID}
+	if key == nil {
+		return data
+	}
+	data["key_id"] = key.ID
+	data["name"] = key.Name
+	data["status"] = key.Status
+	data["group_id"] = key.GroupID
+	data["group_name"] = key.GroupName
+	if data["group_name"] == "" {
+		data["group_name"] = key.Group
+	}
+	return data
 }
 
 func (s *Service) GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {

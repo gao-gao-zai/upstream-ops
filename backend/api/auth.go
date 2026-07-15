@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/gin-gonic/gin"
 )
 
@@ -39,9 +40,24 @@ func login(c *gin.Context, d *Deps) {
 	}
 	token, exp, err := authSvc.Login(in.Username, in.Password)
 	if err != nil {
+		publishAPIEvent(c, d, eventbus.Event{
+			Type:       "security.login.failed",
+			Source:     "security",
+			Severity:   eventbus.SeverityWarning,
+			Visibility: eventbus.VisibilityAdmin,
+			Summary:    "管理端登录失败",
+			Data:       map[string]any{"username": in.Username},
+		})
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	publishAPIEvent(c, d, eventbus.Event{
+		Type:       "security.login.succeeded",
+		Source:     "security",
+		Visibility: eventbus.VisibilityAdmin,
+		Summary:    "管理端登录成功",
+		Data:       map[string]any{"username": authSvc.Username()},
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"token":      token,

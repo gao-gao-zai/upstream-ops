@@ -209,6 +209,79 @@ export interface MonitorLog {
   finished_at: string
 }
 
+export type EventSeverity = "info" | "warning" | "error" | "critical"
+export type EventVisibility = "internal" | "admin" | "public"
+
+export interface DomainEventActor {
+  type?: string
+  id?: string
+  ip?: string
+}
+
+export interface DomainEvent {
+  sequence: number
+  id: string
+  type: string
+  version: number
+  source: string
+  aggregate_type?: string
+  aggregate_id?: string
+  occurred_at: string
+  severity: EventSeverity
+  visibility: EventVisibility
+  actor?: DomainEventActor
+  trace_id?: string
+  correlation_id?: string
+  causation_id?: string
+  summary?: string
+  data?: Record<string, unknown>
+}
+
+export interface DomainEventPage {
+  items: DomainEvent[]
+  total: number
+  page: number
+  page_size: number
+  pages: number
+}
+
+export interface ExternalAPIClient {
+  id: number
+  name: string
+  key_id: string
+  enabled: boolean
+  scopes: string[]
+  max_connections: number
+  expires_at?: string | null
+  last_used_at?: string | null
+  revoked_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ExternalAPIScope {
+  scope: string
+  name: string
+  description: string
+}
+
+export interface ExternalAPIClientInput {
+  name: string
+  enabled: boolean
+  scopes: string[]
+  max_connections: number
+  expires_at?: string | null
+}
+
+export interface ExternalAPIClientCreateResult {
+  client: ExternalAPIClient
+  api_key: string
+}
+
+export interface ExternalAPIKeyResult {
+  api_key: string
+}
+
 export interface DashboardLowest {
   channel_id: number
   name: string
@@ -266,6 +339,7 @@ export interface SystemSchedulerRetentionConfig {
   monitorLogsDays: number
   balanceSnapshotsDays: number
   notificationLogsDays: number
+  eventLogsDays: number
   announcementsDays: number
   marginFactsDays: number
 }

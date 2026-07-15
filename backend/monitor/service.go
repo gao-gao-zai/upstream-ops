@@ -10,6 +10,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/progress"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -23,6 +24,7 @@ type Service struct {
 	monitorLogs   *storage.MonitorLogs
 	channelSvc    *channel.Service
 	dispatcher    *notify.Dispatcher
+	events        eventbus.Publisher
 	log           *slog.Logger
 }
 
@@ -46,16 +48,41 @@ func NewService(
 	}
 }
 
+func (s *Service) SetEventPublisher(p eventbus.Publisher) {
+	if p == nil {
+		s.events = eventbus.NopPublisher{}
+		return
+	}
+	s.events = p
+}
+
+func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+	if s.events == nil {
+		return
+	}
+	_ = s.events.Publish(ctx, event)
+}
+
 // ScanAllBalances 扫描所有启用监控的渠道余额。单个失败不影响其他。
 func (s *Service) ScanAllBalances(ctx context.Context) {
+	started := time.Now()
 	list, err := s.channels.ListMonitorEnabled()
 	if err != nil {
 		s.log.Error("list channels", "err", err)
+		s.publish(ctx, eventbus.Event{
+			Type:     "monitor.scan.failed",
+			Source:   "monitor",
+			Severity: eventbus.SeverityError,
+			Summary:  "余额扫描失败",
+			Data:     map[string]any{"job": "balance", "error": err.Error()},
+		})
 		return
 	}
+	failed := 0
 	for i := range list {
 		c := list[i]
 		if err := s.RefreshBalance(ctx, &c); err != nil {
+			failed++
 			s.log.Warn("refresh balance failed", "channel", c.Name, "err", err)
 			continue
 		}
@@ -63,21 +90,55 @@ func (s *Service) ScanAllBalances(ctx context.Context) {
 			s.log.Warn("check subscription usage failed", "channel", c.Name, "err", err)
 		}
 	}
+	s.publish(ctx, eventbus.Event{
+		Type:   "monitor.scan.completed",
+		Source: "monitor",
+		Severity: func() eventbus.Severity {
+			if failed > 0 {
+				return eventbus.SeverityWarning
+			}
+			return eventbus.SeverityInfo
+		}(),
+		Summary: "余额扫描完成",
+		Data:    map[string]any{"job": "balance", "channels": len(list), "failed": failed, "duration_ms": time.Since(started).Milliseconds()},
+	})
 }
 
 // ScanAllRates 扫描所有启用监控的渠道倍率。
 func (s *Service) ScanAllRates(ctx context.Context) {
+	started := time.Now()
 	list, err := s.channels.ListMonitorEnabled()
 	if err != nil {
 		s.log.Error("list channels", "err", err)
+		s.publish(ctx, eventbus.Event{
+			Type:     "monitor.scan.failed",
+			Source:   "monitor",
+			Severity: eventbus.SeverityError,
+			Summary:  "倍率扫描失败",
+			Data:     map[string]any{"job": "rates", "error": err.Error()},
+		})
 		return
 	}
+	failed := 0
 	for i := range list {
 		c := list[i]
 		if err := s.RefreshRates(ctx, &c); err != nil {
+			failed++
 			s.log.Warn("refresh rates failed", "channel", c.Name, "err", err)
 		}
 	}
+	s.publish(ctx, eventbus.Event{
+		Type:   "monitor.scan.completed",
+		Source: "monitor",
+		Severity: func() eventbus.Severity {
+			if failed > 0 {
+				return eventbus.SeverityWarning
+			}
+			return eventbus.SeverityInfo
+		}(),
+		Summary: "倍率扫描完成",
+		Data:    map[string]any{"job": "rates", "channels": len(list), "failed": failed, "duration_ms": time.Since(started).Milliseconds()},
+	})
 }
 
 // RefreshBalance 单个渠道余额刷新，可被 API 手动触发。
@@ -113,11 +174,75 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	if err := s.channels.UpdateBalance(c.ID, res.Balance, &sampledAt, ""); err != nil {
 		return err
 	}
+	previousBalance := c.LastBalance
 	_ = s.rates.AppendBalance(&storage.BalanceSnapshot{
 		ChannelID: c.ID,
 		Balance:   res.Balance,
 		SampledAt: sampledAt,
 	})
+	balanceData := map[string]any{
+		"channel_id":   c.ID,
+		"channel_name": c.Name,
+		"balance":      res.Balance,
+		"sampled_at":   sampledAt,
+	}
+	if previousBalance != nil {
+		balanceData["previous_balance"] = *previousBalance
+		if *previousBalance != res.Balance {
+			s.publish(ctx, eventbus.Event{
+				Type:          "monitor.balance.changed",
+				Source:        "monitor",
+				AggregateType: "channel",
+				AggregateID:   fmt.Sprint(c.ID),
+				Summary:       fmt.Sprintf("%s 余额发生变化", c.Name),
+				Data:          balanceData,
+			})
+		}
+	} else {
+		s.publish(ctx, eventbus.Event{
+			Type:          "monitor.balance.sampled",
+			Source:        "monitor",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       fmt.Sprintf("%s 首次采集余额", c.Name),
+			Data:          balanceData,
+		})
+	}
+	if c.BalanceThreshold > 0 {
+		wasLow := previousBalance != nil && *previousBalance < c.BalanceThreshold
+		isLow := res.Balance < c.BalanceThreshold
+		switch {
+		case !wasLow && isLow:
+			s.publish(ctx, eventbus.Event{
+				Type:          "monitor.balance.threshold_crossed",
+				Source:        "monitor",
+				AggregateType: "channel",
+				AggregateID:   fmt.Sprint(c.ID),
+				Severity:      eventbus.SeverityWarning,
+				Summary:       fmt.Sprintf("%s 余额跌破阈值", c.Name),
+				Data: map[string]any{
+					"channel_id":       c.ID,
+					"balance":          res.Balance,
+					"threshold":        c.BalanceThreshold,
+					"previous_balance": previousBalance,
+				},
+			})
+		case wasLow && !isLow:
+			s.publish(ctx, eventbus.Event{
+				Type:          "monitor.balance.recovered",
+				Source:        "monitor",
+				AggregateType: "channel",
+				AggregateID:   fmt.Sprint(c.ID),
+				Summary:       fmt.Sprintf("%s 余额恢复正常", c.Name),
+				Data: map[string]any{
+					"channel_id":       c.ID,
+					"balance":          res.Balance,
+					"threshold":        c.BalanceThreshold,
+					"previous_balance": previousBalance,
+				},
+			})
+		}
+	}
 	progress.OK(ctx, progress.StageBalance, fmt.Sprintf("当前余额 %.4f", res.Balance),
 		map[string]any{"balance": res.Balance})
 
@@ -278,11 +403,31 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	// 一次扫描的所有变化打包推送：去抖策略（合并 / 涨跌幅过滤）由 Dispatcher.Policy 决定。
 	if len(changes) > 0 {
 		_ = s.dispatcher.DispatchRateBatch(ctx, c, changes)
+		s.publish(ctx, eventbus.Event{
+			Type:          "monitor.rate.changed",
+			Source:        "monitor",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       fmt.Sprintf("%s 倍率发生变化", c.Name),
+			Data:          map[string]any{"channel_id": c.ID, "changes": changes},
+		})
 	}
 	if len(added)+len(removed) > 0 {
 		_ = s.dispatcher.DispatchRateStructureBatch(ctx, c, notify.RateStructureChange{
 			Added:   added,
 			Removed: removed,
+		})
+		s.publish(ctx, eventbus.Event{
+			Type:          "monitor.rate.structure_changed",
+			Source:        "monitor",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       fmt.Sprintf("%s 倍率结构发生变化", c.Name),
+			Data: map[string]any{
+				"channel_id": c.ID,
+				"added":      added,
+				"removed":    removed,
+			},
 		})
 	}
 	if err := s.syncAnnouncements(ctx, c, resolved, conn, session); err != nil {
@@ -464,6 +609,22 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 		Subject:   fmt.Sprintf("%s %s", c.Name, subject),
 		Body:      err.Error(),
 	})
+	if c == nil || err == nil {
+		return
+	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "monitor.channel.failed",
+		Source:        "monitor",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Severity:      eventbus.SeverityError,
+		Summary:       fmt.Sprintf("%s %s", c.Name, subject),
+		Data: map[string]any{
+			"channel_id":         c.ID,
+			"notification_event": event,
+			"error":              err.Error(),
+		},
+	})
 }
 
 func (s *Service) syncAnnouncements(ctx context.Context, c *storage.Channel, resolved *connector.Channel, conn connector.Connector, session *connector.AuthSession) error {
@@ -506,6 +667,21 @@ func (s *Service) syncAnnouncements(ctx context.Context, c *storage.Channel, res
 	}
 	for i := range newRecords {
 		rec := newRecords[i]
+		s.publish(ctx, eventbus.Event{
+			Type:          "monitor.announcement.detected",
+			Source:        "monitor",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       announcementSubject(c, rec),
+			Data: map[string]any{
+				"channel_id":      c.ID,
+				"announcement_id": rec.ID,
+				"source_key":      rec.SourceKey,
+				"title":           rec.Title,
+				"type":            rec.Type,
+				"link":            rec.Link,
+			},
+		})
 		_ = s.dispatcher.Dispatch(ctx, notify.Message{
 			Event:     storage.EventAnnouncement,
 			ChannelID: c.ID,
