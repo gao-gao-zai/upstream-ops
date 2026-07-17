@@ -239,6 +239,24 @@ Start:
 docker compose up -d
 ```
 
+After local source changes, use the cached PowerShell build and deploy script:
+
+```powershell
+.\scripts\docker-deploy.ps1
+```
+
+If the build network is unavailable, route it through an HTTP proxy on host port `1080`:
+
+```powershell
+.\scripts\docker-deploy.ps1 -ProxyPort 1080
+```
+
+To recreate the container without rebuilding the image:
+
+```powershell
+.\scripts\docker-deploy.ps1 -NoBuild
+```
+
 Default URL:
 
 ```text

@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
-import { Activity, Github, Home, LogOut, Network, RefreshCw, Route, Sun, Moon, Settings, Radio } from "lucide-react"
+import { Activity, Github, HeartPulse, Home, LogOut, Menu, Network, RefreshCw, Route, Sun, Moon, Settings, Radio } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import {
   Tooltip,
   TooltipContent,
@@ -170,13 +176,60 @@ export function MonitorHeader() {
             </TooltipContent>
           </Tooltip>
 
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-8 border-border bg-background text-foreground hover:bg-muted sm:hidden"
+                aria-label="页面导航"
+              >
+                <Menu className="size-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => navigate("/")}>
+                <Home className="size-4" />主页
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => navigate("/health")}>
+                <HeartPulse className="size-4" />渠道健康
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => navigate("/downstream")}>
+                <Network className="size-4" />下游 NewAPI
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => navigate("/strategy")}>
+                <Route className="size-4" />策略控制台
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => navigate("/events")}>
+                <Radio className="size-4" />事件中心
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <Tooltip delayDuration={200}>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => navigate("/health")}
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
+                aria-label="渠道健康"
+              >
+                <HeartPulse className="size-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="text-xs">
+              {"渠道健康"}
+            </TooltipContent>
+          </Tooltip>
+
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
                 variant="outline"
                 size="icon"
                 onClick={() => navigate("/strategy")}
-                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
                 aria-label="策略控制台"
               >
                 <Route className="size-3.5" />
@@ -193,7 +246,7 @@ export function MonitorHeader() {
                 variant="outline"
                 size="icon"
                 onClick={() => navigate("/")}
-                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
                 aria-label="主页"
               >
                 <Home className="size-3.5" />
@@ -210,7 +263,7 @@ export function MonitorHeader() {
                 variant="outline"
                 size="icon"
                 onClick={() => navigate("/downstream")}
-                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
                 aria-label="下游 NewAPI"
               >
                 <Network className="size-3.5" />
@@ -227,7 +280,7 @@ export function MonitorHeader() {
                 variant="outline"
                 size="icon"
                 onClick={() => navigate("/events")}
-                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
                 aria-label="事件中心"
               >
                 <Radio className="size-3.5" />
@@ -262,7 +315,7 @@ export function MonitorHeader() {
                 asChild
                 variant="outline"
                 size="icon"
-                className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                className="hidden size-8 border-border bg-background text-foreground hover:bg-muted sm:inline-flex"
                 aria-label="GitHub 仓库"
               >
                 <a

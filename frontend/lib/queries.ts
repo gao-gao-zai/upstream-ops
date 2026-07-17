@@ -16,6 +16,10 @@ import type {
   DomainEventPage,
   ExternalAPIClient,
   ExternalAPIScope,
+  HealthObservationPage,
+  HealthOverview,
+  HealthStateTransition,
+  HealthTrendPoint,
   MarginBreakdown,
   MarginSummary,
   MarginTrendPoint,
@@ -158,6 +162,30 @@ export function useDownstream() {
 
 export function useDownstreamSummary(enabled: boolean, days = 1) {
   return useApi<DownstreamSummary>(enabled ? `/downstream/summary?days=${days}` : null)
+}
+
+export function useHealthOverview(window: string) {
+  return useApi<HealthOverview>(`/health/overview?window=${encodeURIComponent(window)}`)
+}
+
+export function useHealthTrend(targetID: number | null, window: string) {
+  return useApi<HealthTrendPoint[]>(
+    targetID == null ? null : `/health/channels/${targetID}/trend?window=${encodeURIComponent(window)}`,
+  )
+}
+
+export function useHealthObservations(targetID: number | null, window: string, page = 1, pageSize = 50) {
+  return useApi<HealthObservationPage>(
+    targetID == null
+      ? null
+      : `/health/channels/${targetID}/observations?window=${encodeURIComponent(window)}&page=${page}&page_size=${pageSize}`,
+  )
+}
+
+export function useHealthTransitions(targetID: number | null, limit = 100) {
+  return useApi<HealthStateTransition[]>(
+    targetID == null ? null : `/health/channels/${targetID}/transitions?limit=${limit}`,
+  )
 }
 
 export function useMarginSummary(enabled: boolean, start: number, end: number) {

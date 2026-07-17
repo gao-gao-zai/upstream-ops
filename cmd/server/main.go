@@ -21,6 +21,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/externalapi"
+	healthservice "github.com/bejix/upstream-ops/backend/health"
 	"github.com/bejix/upstream-ops/backend/logger"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/monitor"
@@ -109,6 +110,7 @@ func main() {
 	rates := storage.NewRates(db)
 	monLogs := storage.NewMonitorLogs(db)
 	margins := storage.NewMargins(db)
+	healthRepo := storage.NewHealth(db)
 	strategies := storage.NewStrategies(db)
 	events := eventbus.New(eventRecords, log)
 	externalCatalog := externalapi.DefaultCatalog()
@@ -137,6 +139,8 @@ func main() {
 	monitorSvc.SetEventPublisher(events)
 	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
 	marginSvc.SetEventPublisher(events)
+	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)
+	healthSvc.SetEventPublisher(events)
 	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, downstreamSvc, log)
 	if err != nil {
 		log.Error("init strategy service failed", "err", err)
@@ -145,7 +149,7 @@ func main() {
 	strategySvc.SetEventPublisher(events)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
-		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, strategySvc, log)
+		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, healthSvc, strategySvc, log)
 		value.SetEventPublisher(events)
 		value.SetEventStore(eventRecords)
 		return value
@@ -201,6 +205,7 @@ func main() {
 		DownstreamSvc:   downstreamSvc,
 		MarginSvc:       marginSvc,
 		StrategySvc:     strategySvc,
+		HealthSvc:       healthSvc,
 		Monitor:         monitorSvc,
 		Dispatcher:      dispatcher,
 		Events:          events,

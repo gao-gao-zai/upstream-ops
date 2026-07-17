@@ -17,6 +17,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/externalapi"
+	healthservice "github.com/bejix/upstream-ops/backend/health"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
@@ -91,6 +92,17 @@ type strategyService interface {
 	Execution(id uint) (*strategyservice.ExecutionDetail, error)
 }
 
+type healthService interface {
+	SyncTargets(ctx context.Context) error
+	Collect(ctx context.Context) error
+	Overview(start, end time.Time) (*healthservice.Overview, error)
+	Targets(includeRetired bool) ([]storage.HealthTarget, error)
+	UpdateTargets(updates []storage.HealthTargetUpdate) error
+	TargetTrend(targetID uint, start, end time.Time) ([]healthservice.TrendPoint, error)
+	Observations(targetID uint, start, end time.Time, page, pageSize int) ([]storage.HealthObservation, int64, error)
+	Transitions(targetID uint, limit int) ([]storage.HealthStateTransition, error)
+}
+
 // Deps 把所有 handler 需要的依赖打包传入。
 type Deps struct {
 	DB              *gorm.DB
@@ -107,6 +119,7 @@ type Deps struct {
 	DownstreamSvc   downstreamService
 	MarginSvc       marginService
 	StrategySvc     strategyService
+	HealthSvc       healthService
 	Monitor         monitorService
 	Dispatcher      *notify.Dispatcher
 	Events          *eventbus.Bus
@@ -145,6 +158,7 @@ func Register(r *gin.Engine, d *Deps) {
 		registerDownstream(api, d)
 		registerMargins(api, d)
 		registerStrategy(api, d)
+		registerHealth(api, d)
 		registerCaptchas(api, d)
 		registerNotifications(api, d)
 		registerAnnouncements(api, d)

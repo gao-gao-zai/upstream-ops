@@ -1,0 +1,191 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+type healthTargetUpdateInput struct {
+	ID                   uint    `json:"id" binding:"required"`
+	Enabled              bool    `json:"enabled"`
+	BackfillDelaySeconds int     `json:"backfill_delay_seconds"`
+	StaleAfterSeconds    int     `json:"stale_after_seconds"`
+	AvailabilityDegraded float64 `json:"availability_degraded"`
+	AvailabilityOpen     float64 `json:"availability_open"`
+	TTFTDegradedMS       int64   `json:"ttft_degraded_ms"`
+}
+
+func registerHealth(g *gin.RouterGroup, d *Deps) {
+	h := g.Group("/health")
+	h.GET("/overview", func(c *gin.Context) {
+		start, end, err := healthRange(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		result, err := d.HealthSvc.Overview(start, end)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.GET("/targets", func(c *gin.Context) {
+		if c.DefaultQuery("sync", "false") == "true" {
+			if err := d.HealthSvc.SyncTargets(c.Request.Context()); err != nil {
+				fail(c, http.StatusBadGateway, err)
+				return
+			}
+		}
+		list, err := d.HealthSvc.Targets(c.DefaultQuery("include_retired", "true") == "true")
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": list})
+	})
+	h.PUT("/targets", func(c *gin.Context) {
+		var input struct {
+			Items []healthTargetUpdateInput `json:"items" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		updates := make([]storage.HealthTargetUpdate, 0, len(input.Items))
+		for _, item := range input.Items {
+			if item.AvailabilityOpen < 0 || item.AvailabilityOpen > 1 ||
+				item.AvailabilityDegraded < 0 || item.AvailabilityDegraded > 1 ||
+				(item.AvailabilityOpen > 0 && item.AvailabilityDegraded > 0 && item.AvailabilityOpen >= item.AvailabilityDegraded) {
+				fail(c, http.StatusBadRequest, errors.New("可用率阈值无效"))
+				return
+			}
+			updates = append(updates, storage.HealthTargetUpdate{
+				ID: item.ID, Enabled: item.Enabled, BackfillDelaySeconds: item.BackfillDelaySeconds,
+				StaleAfterSeconds: item.StaleAfterSeconds, AvailabilityDegraded: item.AvailabilityDegraded,
+				AvailabilityOpen: item.AvailabilityOpen, TTFTDegradedMS: item.TTFTDegradedMS,
+			})
+		}
+		if err := d.HealthSvc.UpdateTargets(updates); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"updated": len(updates)}})
+	})
+	h.POST("/collect", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
+		defer cancel()
+		if err := d.HealthSvc.Collect(ctx); err != nil {
+			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"collected": true}})
+	})
+	h.GET("/channels/:id/trend", func(c *gin.Context) {
+		targetID, err := parseHealthTargetID(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		start, end, err := healthRange(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		result, err := d.HealthSvc.TargetTrend(targetID, start, end)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.GET("/channels/:id/observations", func(c *gin.Context) {
+		targetID, err := parseHealthTargetID(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		start, end, err := healthRange(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+		pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+		items, total, err := d.HealthSvc.Observations(targetID, start, end, page, pageSize)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		pages := 1
+		if pageSize > 0 && total > 0 {
+			pages = int((total + int64(pageSize) - 1) / int64(pageSize))
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{
+			"items": items, "total": total, "page": page, "page_size": pageSize, "pages": pages,
+		}})
+	})
+	h.GET("/channels/:id/transitions", func(c *gin.Context) {
+		targetID, err := parseHealthTargetID(c)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
+		items, err := d.HealthSvc.Transitions(targetID, limit)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": items})
+	})
+}
+
+func healthRange(c *gin.Context) (time.Time, time.Time, error) {
+	now := time.Now()
+	if rawStart, rawEnd := c.Query("start"), c.Query("end"); rawStart != "" || rawEnd != "" {
+		startUnix, startErr := strconv.ParseInt(rawStart, 10, 64)
+		endUnix, endErr := strconv.ParseInt(rawEnd, 10, 64)
+		if startErr != nil || endErr != nil || endUnix <= startUnix {
+			return time.Time{}, time.Time{}, errors.New("start 和 end 必须是有效的 Unix 时间")
+		}
+		start, end := time.Unix(startUnix, 0), time.Unix(endUnix, 0)
+		if end.Sub(start) > 31*24*time.Hour {
+			return time.Time{}, time.Time{}, errors.New("查询范围不能超过 31 天")
+		}
+		return start, end, nil
+	}
+	window := c.DefaultQuery("window", "1h")
+	durations := map[string]time.Duration{
+		"15m": 15 * time.Minute,
+		"1h":  time.Hour,
+		"6h":  6 * time.Hour,
+		"24h": 24 * time.Hour,
+		"7d":  7 * 24 * time.Hour,
+		"30d": 30 * 24 * time.Hour,
+	}
+	duration, ok := durations[window]
+	if !ok {
+		return time.Time{}, time.Time{}, errors.New("window 必须是 15m、1h、6h、24h、7d 或 30d")
+	}
+	return now.Add(-duration), now, nil
+}
+
+func parseHealthTargetID(c *gin.Context) (uint, error) {
+	value, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || value == 0 {
+		return 0, errors.New("健康监控目标 ID 无效")
+	}
+	return uint(value), nil
+}

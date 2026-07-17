@@ -342,11 +342,13 @@ export interface SystemSchedulerRetentionConfig {
   eventLogsDays: number
   announcementsDays: number
   marginFactsDays: number
+  healthObservationsDays: number
 }
 
 export interface SystemSchedulerConfig {
   balanceCron: string
   rateCron: string
+  healthCollectCron: string
   marginCollectCron: string
   marginSettleCron: string
   marginReconcileCron: string
@@ -501,6 +503,139 @@ export interface DownstreamSummary {
   period_start: string
   period_end: string
   refreshed_at: string
+}
+
+export type HealthState =
+  | "healthy"
+  | "degraded"
+  | "open"
+  | "half_open"
+  | "unknown"
+  | "manual_off"
+
+export interface HealthTarget {
+  id: number
+  downstream_id: number
+  downstream_channel_id: number
+  name: string
+  remote_status: number
+  enabled: boolean
+  backfill_delay_seconds: number
+  stale_after_seconds: number
+  availability_degraded: number
+  availability_open: number
+  ttft_degraded_ms: number
+  upstream_channel_id: number
+  upstream_channel_name?: string
+  upstream_key_id: number
+  upstream_key_name?: string
+  upstream_group?: string
+  last_seen_at: string
+  retired_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface HealthMetrics {
+  request_count: number
+  success_count: number
+  failure_count: number
+  availability?: number | null
+  conservative_availability?: number | null
+  ttft_p50_ms?: number | null
+  ttft_p95_ms?: number | null
+  latency_p50_ms?: number | null
+  latency_p95_ms?: number | null
+  output_tps_p50?: number | null
+  output_tps_p95?: number | null
+  prompt_tokens: number
+  completion_tokens: number
+  cache_tokens: number
+  downstream_count: number
+  upstream_count: number
+}
+
+export interface HealthChannelOverview {
+  target: HealthTarget
+  state: HealthState
+  reason?: string
+  observed_at?: string | null
+  metrics: HealthMetrics
+  downstream_failure_matched: number
+}
+
+export interface HealthTrendPoint {
+  time: string
+  availability?: number | null
+  ttft_p95_ms?: number | null
+  output_tps_p50?: number | null
+  request_count: number
+}
+
+export interface HealthOverview {
+  start: string
+  end: string
+  summary: {
+    healthy: number
+    degraded: number
+    open: number
+    half_open: number
+    unknown: number
+    manual_off: number
+    request_count: number
+    availability?: number | null
+  }
+  channels: HealthChannelOverview[]
+  trend: HealthTrendPoint[]
+}
+
+export interface HealthObservation {
+  id: number
+  target_id: number
+  source: "downstream" | "upstream"
+  source_record_id: string
+  request_id?: string
+  downstream_channel_id: number
+  upstream_channel_id: number
+  upstream_key_id: number
+  upstream_record_id?: number
+  channel_name: string
+  model_name?: string
+  success: boolean
+  status_code?: number
+  error_class?: string
+  error_message?: string
+  started_at: string
+  first_token_ms?: number | null
+  total_latency_ms?: number | null
+  output_duration_ms?: number | null
+  prompt_tokens?: number | null
+  completion_tokens?: number | null
+  cache_tokens?: number | null
+  output_tps?: number | null
+  output_tps_estimated: boolean
+  reconcile_status: string
+  reconcile_attempts: number
+  match_confidence?: string
+  reconciled_at?: string | null
+  collected_at: string
+}
+
+export interface HealthObservationPage {
+  items: HealthObservation[]
+  total: number
+  page: number
+  page_size: number
+  pages: number
+}
+
+export interface HealthStateTransition {
+  id: number
+  target_id: number
+  from_state: HealthState
+  to_state: HealthState
+  reason?: string
+  changed_at: string
 }
 
 export type MarginQuality = "exact" | "estimated" | "backfilled_estimate" | "incomplete" | "unavailable"

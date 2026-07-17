@@ -252,6 +252,24 @@ Docker 默认拉取 `ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}`，不会�
 docker compose up -d
 ```
 
+本地修改源码后，可使用带 BuildKit 缓存的快速构建部署脚本：
+
+```powershell
+.\scripts\docker-deploy.ps1
+```
+
+网络异常时通过宿主机 `1080` HTTP 代理构建：
+
+```powershell
+.\scripts\docker-deploy.ps1 -ProxyPort 1080
+```
+
+仅重新创建容器、不重新构建镜像：
+
+```powershell
+.\scripts\docker-deploy.ps1 -NoBuild
+```
+
 默认访问地址：
 
 ```text

@@ -715,6 +715,9 @@ export default function SettingsPage() {
                     }
                   />
                 </Field>
+                <Field label="健康采集 Cron" description="采集下游请求状态，并按延迟规则从上游补全。">
+                  <Input value={form.scheduler.healthCollectCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, healthCollectCron: e.target.value } } : prev)} />
+                </Field>
                 <Field label="毛利采集 Cron" description="采集上下游价格和 Key 累计用量。">
                   <Input value={form.scheduler.marginCollectCron} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, marginCollectCron: e.target.value } } : prev)} />
                 </Field>
@@ -881,6 +884,9 @@ export default function SettingsPage() {
                 </Field>
                 <Field label="毛利小时事实保留天数" description="日级历史和价格快照不会随此项清理。">
                   <Input type="number" value={String(form.scheduler.retention.marginFactsDays)} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, retention: { ...prev.scheduler.retention, marginFactsDays: num(e.target.value) } } } : prev)} />
+                </Field>
+                <Field label="健康请求记录保留天数" description="渠道健康明细和延迟样本的历史留存时长。">
+                  <Input type="number" value={String(form.scheduler.retention.healthObservationsDays)} onChange={(e) => setForm((prev) => prev ? { ...prev, scheduler: { ...prev.scheduler, retention: { ...prev.scheduler.retention, healthObservationsDays: num(e.target.value) } } } : prev)} />
                 </Field>
               </div>
             </SectionCard>

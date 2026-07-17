@@ -28,6 +28,7 @@ type Scheduler struct {
 	cipher        *crypto.Cipher
 	proxy         config.ProxyConfig
 	margin        marginService
+	health        healthService
 	strategy      strategyService
 	events        eventbus.Publisher
 	eventRecords  *storage.Events
@@ -64,6 +65,11 @@ type strategyService interface {
 	EvaluateScheduled(ctx context.Context) error
 }
 
+type healthService interface {
+	Collect(ctx context.Context) error
+	DeleteObservationsBefore(cutoff time.Time) (int64, error)
+}
+
 func New(
 	cfg config.SchedulerConfig,
 	m *monitor.Service,
@@ -75,6 +81,7 @@ func New(
 	cipher *crypto.Cipher,
 	proxy config.ProxyConfig,
 	margin marginService,
+	health healthService,
 	strategy strategyService,
 	log *slog.Logger,
 ) *Scheduler {
@@ -91,6 +98,7 @@ func New(
 		cipher:        cipher,
 		proxy:         proxy,
 		margin:        margin,
+		health:        health,
 		strategy:      strategy,
 	}
 }
@@ -103,6 +111,11 @@ func (s *Scheduler) Start() error {
 	}
 	if s.cfg.RateCron != "" {
 		if _, err := s.cron.AddFunc(s.cfg.RateCron, s.runRates); err != nil {
+			return err
+		}
+	}
+	if s.health != nil && s.cfg.HealthCollectCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.HealthCollectCron, s.runHealthCollect); err != nil {
 			return err
 		}
 	}
@@ -136,6 +149,7 @@ func (s *Scheduler) Start() error {
 		"scheduler started",
 		"balanceCron", s.cfg.BalanceCron,
 		"rateCron", s.cfg.RateCron,
+		"healthCollectCron", s.cfg.HealthCollectCron,
 		"marginCollectCron", s.cfg.MarginCollectCron,
 		"marginSettleCron", s.cfg.MarginSettleCron,
 		"strategyCron", s.cfg.StrategyCron,
@@ -170,6 +184,17 @@ func (s *Scheduler) runRates() {
 	started := time.Now()
 	s.monitor.ScanAllRates(ctx)
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "倍率监控任务完成", Data: map[string]any{"job": "rates", "duration_ms": time.Since(started).Milliseconds()}})
+}
+
+func (s *Scheduler) runHealthCollect() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := s.health.Collect(ctx); err != nil {
+		s.log.Warn("health collect failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "渠道健康采集任务失败", Data: map[string]any{"job": "health_collect", "error": err.Error()}})
+		return
+	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "渠道健康采集任务完成", Data: map[string]any{"job": "health_collect"}})
 }
 
 func (s *Scheduler) runMarginCollect() {
@@ -224,7 +249,8 @@ func (s *Scheduler) hasRetention() bool {
 		r.NotificationLogsDays > 0 ||
 		r.EventLogsDays > 0 ||
 		r.AnnouncementsDays > 0 ||
-		r.MarginFactsDays > 0
+		r.MarginFactsDays > 0 ||
+		r.HealthObservationsDays > 0
 }
 
 // runRetention 按配置删除过期历史。任一表失败不影响其它，全部错误写日志。
@@ -293,6 +319,12 @@ func (s *Scheduler) runRetention() {
 		cutoff := now.AddDate(0, 0, -r.MarginFactsDays)
 		if _, err := s.margin.DeleteFactsBefore(cutoff); err != nil {
 			s.log.Warn("retention margin_facts failed", "err", err)
+		}
+	}
+	if r.HealthObservationsDays > 0 && s.health != nil {
+		cutoff := now.AddDate(0, 0, -r.HealthObservationsDays)
+		if _, err := s.health.DeleteObservationsBefore(cutoff); err != nil {
+			s.log.Warn("retention health observations failed", "err", err)
 		}
 	}
 }

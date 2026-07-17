@@ -119,6 +119,7 @@ type ExternalAPIConfig struct {
 type SchedulerConfig struct {
 	BalanceCron         string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
 	RateCron            string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
+	HealthCollectCron   string          `mapstructure:"healthCollectCron" yaml:"healthCollectCron" json:"healthCollectCron"`
 	MarginCollectCron   string          `mapstructure:"marginCollectCron" yaml:"marginCollectCron" json:"marginCollectCron"`
 	MarginSettleCron    string          `mapstructure:"marginSettleCron" yaml:"marginSettleCron" json:"marginSettleCron"`
 	MarginReconcileCron string          `mapstructure:"marginReconcileCron" yaml:"marginReconcileCron" json:"marginReconcileCron"`
@@ -132,13 +133,14 @@ type SchedulerConfig struct {
 // 字段为 0 表示该表不清理，永久保留（默认 rate_change_logs 永远保留，是核心业务数据）。
 // Cron 为空时不启动清理任务。
 type RetentionConfig struct {
-	Cron                 string `mapstructure:"cron" yaml:"cron" json:"cron"`
-	MonitorLogsDays      int    `mapstructure:"monitorLogsDays" yaml:"monitorLogsDays" json:"monitorLogsDays"`
-	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
-	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
-	EventLogsDays        int    `mapstructure:"eventLogsDays" yaml:"eventLogsDays" json:"eventLogsDays"`
-	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
-	MarginFactsDays      int    `mapstructure:"marginFactsDays" yaml:"marginFactsDays" json:"marginFactsDays"`
+	Cron                   string `mapstructure:"cron" yaml:"cron" json:"cron"`
+	MonitorLogsDays        int    `mapstructure:"monitorLogsDays" yaml:"monitorLogsDays" json:"monitorLogsDays"`
+	BalanceSnapshotsDays   int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
+	NotificationLogsDays   int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
+	EventLogsDays          int    `mapstructure:"eventLogsDays" yaml:"eventLogsDays" json:"eventLogsDays"`
+	AnnouncementsDays      int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	MarginFactsDays        int    `mapstructure:"marginFactsDays" yaml:"marginFactsDays" json:"marginFactsDays"`
+	HealthObservationsDays int    `mapstructure:"healthObservationsDays" yaml:"healthObservationsDays" json:"healthObservationsDays"`
 }
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
@@ -351,6 +353,7 @@ func setDefaults(v *viper.Viper) {
 	// CLAUDE.md 默认建议：余额 15 分钟，倍率 30 分钟。
 	v.SetDefault("scheduler.balanceCron", "37 */15 * * * *")
 	v.SetDefault("scheduler.rateCron", "13 */30 * * * *")
+	v.SetDefault("scheduler.healthCollectCron", "7/30 * * * * *")
 	v.SetDefault("scheduler.marginCollectCron", "47 */15 * * * *")
 	v.SetDefault("scheduler.marginSettleCron", "0 15 * * * *")
 	v.SetDefault("scheduler.marginReconcileCron", "0 30 0 * * *")
@@ -366,6 +369,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.eventLogsDays", 180)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
 	v.SetDefault("scheduler.retention.marginFactsDays", 365)
+	v.SetDefault("scheduler.retention.healthObservationsDays", 30)
 
 	v.SetDefault("auth.enabled", false)
 	v.SetDefault("auth.username", "admin")

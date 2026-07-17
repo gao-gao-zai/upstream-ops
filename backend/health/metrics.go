@@ -1,0 +1,289 @@
+package health
+
+import (
+	"math"
+	"sort"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/storage"
+)
+
+type Metrics struct {
+	RequestCount             int      `json:"request_count"`
+	SuccessCount             int      `json:"success_count"`
+	FailureCount             int      `json:"failure_count"`
+	Availability             *float64 `json:"availability,omitempty"`
+	ConservativeAvailability *float64 `json:"conservative_availability,omitempty"`
+	TTFTP50MS                *int64   `json:"ttft_p50_ms,omitempty"`
+	TTFTP95MS                *int64   `json:"ttft_p95_ms,omitempty"`
+	LatencyP50MS             *int64   `json:"latency_p50_ms,omitempty"`
+	LatencyP95MS             *int64   `json:"latency_p95_ms,omitempty"`
+	OutputTPSP50             *float64 `json:"output_tps_p50,omitempty"`
+	OutputTPSP95             *float64 `json:"output_tps_p95,omitempty"`
+	PromptTokens             int64    `json:"prompt_tokens"`
+	CompletionTokens         int64    `json:"completion_tokens"`
+	CacheTokens              int64    `json:"cache_tokens"`
+	DownstreamCount          int      `json:"downstream_count"`
+	UpstreamCount            int      `json:"upstream_count"`
+}
+
+func summarize(observations []storage.HealthObservation) Metrics {
+	metrics := Metrics{RequestCount: len(observations)}
+	ttft := make([]int64, 0, len(observations))
+	latency := make([]int64, 0, len(observations))
+	outputTPS := make([]float64, 0, len(observations))
+	for _, observation := range observations {
+		if observation.Success {
+			metrics.SuccessCount++
+		} else {
+			metrics.FailureCount++
+		}
+		if observation.Source == "downstream" {
+			metrics.DownstreamCount++
+		} else if observation.Source == "upstream" {
+			metrics.UpstreamCount++
+		}
+		if observation.FirstTokenMS != nil {
+			ttft = append(ttft, *observation.FirstTokenMS)
+		}
+		if observation.TotalLatencyMS != nil {
+			latency = append(latency, *observation.TotalLatencyMS)
+		}
+		if observation.OutputTPS != nil {
+			outputTPS = append(outputTPS, *observation.OutputTPS)
+		}
+		if observation.PromptTokens != nil {
+			metrics.PromptTokens += *observation.PromptTokens
+		}
+		if observation.CompletionTokens != nil {
+			metrics.CompletionTokens += *observation.CompletionTokens
+		}
+		if observation.CacheTokens != nil {
+			metrics.CacheTokens += *observation.CacheTokens
+		}
+	}
+	if metrics.RequestCount > 0 {
+		value := float64(metrics.SuccessCount) / float64(metrics.RequestCount)
+		metrics.Availability = &value
+		metrics.ConservativeAvailability = wilsonLower(metrics.SuccessCount, metrics.RequestCount)
+	}
+	metrics.TTFTP50MS = percentileInt64(ttft, 0.50)
+	metrics.TTFTP95MS = percentileInt64(ttft, 0.95)
+	metrics.LatencyP50MS = percentileInt64(latency, 0.50)
+	metrics.LatencyP95MS = percentileInt64(latency, 0.95)
+	metrics.OutputTPSP50 = percentileFloat64(outputTPS, 0.50)
+	metrics.OutputTPSP95 = percentileFloat64(outputTPS, 0.95)
+	return metrics
+}
+
+func applyMetrics(snapshot *storage.HealthSnapshot, metrics Metrics) {
+	snapshot.Availability = metrics.Availability
+	snapshot.ConservativeAvailability = metrics.ConservativeAvailability
+	snapshot.RequestCount = metrics.RequestCount
+	snapshot.SuccessCount = metrics.SuccessCount
+	snapshot.FailureCount = metrics.FailureCount
+	snapshot.TTFTP50MS = metrics.TTFTP50MS
+	snapshot.TTFTP95MS = metrics.TTFTP95MS
+	snapshot.LatencyP50MS = metrics.LatencyP50MS
+	snapshot.LatencyP95MS = metrics.LatencyP95MS
+	snapshot.OutputTPSP50 = metrics.OutputTPSP50
+	snapshot.OutputTPSP95 = metrics.OutputTPSP95
+	snapshot.DownstreamCount = metrics.DownstreamCount
+	snapshot.UpstreamCount = metrics.UpstreamCount
+}
+
+func percentileInt64(values []int64, percentile float64) *int64 {
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	index := int(math.Ceil(percentile*float64(len(values)))) - 1
+	if index < 0 {
+		index = 0
+	}
+	value := values[index]
+	return &value
+}
+
+func percentileFloat64(values []float64, percentile float64) *float64 {
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Float64s(values)
+	index := int(math.Ceil(percentile*float64(len(values)))) - 1
+	if index < 0 {
+		index = 0
+	}
+	value := values[index]
+	return &value
+}
+
+type TrendPoint struct {
+	Time         time.Time `json:"time"`
+	Availability *float64  `json:"availability,omitempty"`
+	TTFTP95MS    *int64    `json:"ttft_p95_ms,omitempty"`
+	OutputTPSP50 *float64  `json:"output_tps_p50,omitempty"`
+	RequestCount int       `json:"request_count"`
+}
+
+type ChannelOverview struct {
+	Target                   storage.HealthTarget `json:"target"`
+	State                    storage.HealthState  `json:"state"`
+	Reason                   string               `json:"reason,omitempty"`
+	ObservedAt               *time.Time           `json:"observed_at,omitempty"`
+	Metrics                  Metrics              `json:"metrics"`
+	DownstreamFailureMatched int                  `json:"downstream_failure_matched"`
+}
+
+type OverviewSummary struct {
+	Healthy      int      `json:"healthy"`
+	Degraded     int      `json:"degraded"`
+	Open         int      `json:"open"`
+	HalfOpen     int      `json:"half_open"`
+	Unknown      int      `json:"unknown"`
+	ManualOff    int      `json:"manual_off"`
+	RequestCount int      `json:"request_count"`
+	Availability *float64 `json:"availability,omitempty"`
+}
+
+type Overview struct {
+	Start    time.Time         `json:"start"`
+	End      time.Time         `json:"end"`
+	Summary  OverviewSummary   `json:"summary"`
+	Channels []ChannelOverview `json:"channels"`
+	Trend    []TrendPoint      `json:"trend"`
+}
+
+func (s *Service) Overview(start, end time.Time) (*Overview, error) {
+	targets, err := s.repo.ListTargets(true)
+	if err != nil {
+		return nil, err
+	}
+	ids := storage.SortedTargetIDs(targets)
+	observations, err := s.repo.Observations(ids, start, end)
+	if err != nil {
+		return nil, err
+	}
+	snapshots, err := s.repo.ListSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	snapshotByTarget := make(map[uint]storage.HealthSnapshot, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotByTarget[snapshot.TargetID] = snapshot
+	}
+	byTarget := make(map[uint][]storage.HealthObservation)
+	for _, observation := range observations {
+		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
+	}
+	result := &Overview{Start: start, End: end}
+	overall := make([]storage.HealthObservation, 0, len(observations))
+	for _, target := range targets {
+		rows := preferredObservations(byTarget[target.ID])
+		metrics := summarize(rows)
+		channel := ChannelOverview{Target: target, Metrics: metrics, State: storage.HealthStateUnknown}
+		if snapshot, ok := snapshotByTarget[target.ID]; ok {
+			channel.State = snapshot.State
+			channel.Reason = snapshot.Reason
+			channel.ObservedAt = snapshot.ObservedAt
+		}
+		for _, row := range byTarget[target.ID] {
+			if row.Source == "downstream" && !row.Success && row.UpstreamRecordID > 0 {
+				channel.DownstreamFailureMatched++
+			}
+		}
+		result.Channels = append(result.Channels, channel)
+		if target.RetiredAt == nil && target.Enabled {
+			overall = append(overall, rows...)
+			switch channel.State {
+			case storage.HealthStateHealthy:
+				result.Summary.Healthy++
+			case storage.HealthStateDegraded:
+				result.Summary.Degraded++
+			case storage.HealthStateOpen:
+				result.Summary.Open++
+			case storage.HealthStateHalfOpen:
+				result.Summary.HalfOpen++
+			case storage.HealthStateManualOff:
+				result.Summary.ManualOff++
+			default:
+				result.Summary.Unknown++
+			}
+		}
+	}
+	overallMetrics := summarize(overall)
+	result.Summary.RequestCount = overallMetrics.RequestCount
+	result.Summary.Availability = overallMetrics.Availability
+	result.Trend = buildTrend(overall, start, end)
+	return result, nil
+}
+
+func preferredObservations(rows []storage.HealthObservation) []storage.HealthObservation {
+	downstreamRows := filterSource(rows, "downstream")
+	if len(downstreamRows) > 0 {
+		return downstreamRows
+	}
+	return filterSource(rows, "upstream")
+}
+
+func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendPoint {
+	interval := 5 * time.Minute
+	duration := end.Sub(start)
+	switch {
+	case duration > 7*24*time.Hour:
+		interval = 6 * time.Hour
+	case duration > 24*time.Hour:
+		interval = time.Hour
+	case duration > 6*time.Hour:
+		interval = 30 * time.Minute
+	case duration > time.Hour:
+		interval = 15 * time.Minute
+	}
+	buckets := make(map[time.Time][]storage.HealthObservation)
+	for _, row := range rows {
+		bucket := row.StartedAt.Truncate(interval)
+		buckets[bucket] = append(buckets[bucket], row)
+	}
+	keys := make([]time.Time, 0, len(buckets))
+	for key := range buckets {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].Before(keys[j]) })
+	out := make([]TrendPoint, 0, len(keys))
+	for _, key := range keys {
+		metrics := summarize(buckets[key])
+		out = append(out, TrendPoint{
+			Time: key, Availability: metrics.Availability, TTFTP95MS: metrics.TTFTP95MS,
+			OutputTPSP50: metrics.OutputTPSP50, RequestCount: metrics.RequestCount,
+		})
+	}
+	return out
+}
+
+func (s *Service) TargetTrend(targetID uint, start, end time.Time) ([]TrendPoint, error) {
+	rows, err := s.repo.Observations([]uint{targetID}, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return buildTrend(preferredObservations(rows), start, end), nil
+}
+
+func (s *Service) Targets(includeRetired bool) ([]storage.HealthTarget, error) {
+	return s.repo.ListTargets(includeRetired)
+}
+
+func (s *Service) UpdateTargets(updates []storage.HealthTargetUpdate) error {
+	return s.repo.UpdateTargets(updates)
+}
+
+func (s *Service) Observations(targetID uint, start, end time.Time, page, pageSize int) ([]storage.HealthObservation, int64, error) {
+	return s.repo.ObservationsPage(targetID, start, end, page, pageSize)
+}
+
+func (s *Service) Transitions(targetID uint, limit int) ([]storage.HealthStateTransition, error) {
+	return s.repo.Transitions(targetID, limit)
+}
+
+func (s *Service) DeleteObservationsBefore(cutoff time.Time) (int64, error) {
+	return s.repo.DeleteObservationsBefore(cutoff)
+}

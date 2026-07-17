@@ -66,6 +66,7 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 		config.ProxyConfig{},
 		nil,
 		nil,
+		nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
 

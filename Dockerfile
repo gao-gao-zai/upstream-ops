@@ -21,7 +21,9 @@ RUN corepack enable && corepack prepare pnpm@10.4.0 --activate
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 # 不用 --frozen-lockfile：lockfile 不严格匹配时只警告不报错；
 # 在 CI 里如果发现 lockfile 已经稳定可信，可以改回 --frozen-lockfile 锁定可复现性。
-RUN pnpm install --no-frozen-lockfile
+RUN --mount=type=cache,id=upstream-ops-pnpm-store,target=/pnpm/store \
+    pnpm config set store-dir /pnpm/store && \
+    pnpm install --no-frozen-lockfile
 
 # 再拷源码，build 产物在 /web/dist
 COPY frontend/ ./
@@ -33,7 +35,8 @@ WORKDIR /src
 
 # 先 go.mod / go.sum 走缓存
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,id=upstream-ops-go-mod,target=/go/pkg/mod \
+    go mod download
 
 # 然后整份源码
 COPY . ./
@@ -42,7 +45,9 @@ COPY . ./
 RUN rm -rf ./web/dist
 COPY --from=frontend-builder /web/dist ./web/dist
 
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,id=upstream-ops-go-build,target=/root/.cache/go-build \
+    --mount=type=cache,id=upstream-ops-go-mod,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath \
         -ldflags="-s -w" \
         -o /out/upstream-ops \
