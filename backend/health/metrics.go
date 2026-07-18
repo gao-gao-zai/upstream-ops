@@ -153,6 +153,7 @@ type GroupOverview struct {
 	PollIntervalMinSeconds int                 `json:"poll_interval_min_seconds"`
 	PollIntervalMaxSeconds int                 `json:"poll_interval_max_seconds"`
 	Metrics                Metrics             `json:"metrics"`
+	Trend                  []TrendPoint        `json:"trend"`
 }
 
 type SettingsView struct {
@@ -290,6 +291,7 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	}
 	for key, group := range groupRows {
 		group.Metrics = summarize(groupObservations[key])
+		group.Trend = buildTrend(groupObservations[key], start, end)
 		group.State, group.Reason = aggregateGroupState(group)
 		result.Groups = append(result.Groups, *group)
 	}

@@ -611,6 +611,7 @@ export interface HealthGroupOverview {
   poll_interval_min_seconds: number
   poll_interval_max_seconds: number
   metrics: HealthMetrics
+  trend: HealthTrendPoint[]
 }
 
 export interface HealthTrendPoint {

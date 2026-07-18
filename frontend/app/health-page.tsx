@@ -135,6 +135,26 @@ function Metric({
   )
 }
 
+function GroupMetric({
+  label,
+  value,
+  detail,
+  tone,
+}: {
+  label: string
+  value: string
+  detail: string
+  tone?: string
+}) {
+  return (
+    <div className="min-w-0 bg-card px-3 py-3">
+      <p className="text-[11px] text-muted-foreground">{label}</p>
+      <p className={cn("mt-1 truncate text-base font-semibold tabular-nums", tone)} title={value}>{value}</p>
+      <p className="mt-1 truncate text-[10px] text-muted-foreground" title={detail}>{detail}</p>
+    </div>
+  )
+}
+
 function TrendChart({
   data,
   window,
@@ -244,73 +264,206 @@ function TrendChart({
   )
 }
 
-function GroupHealthTable({
+function GroupAvailabilityChart({
+  data,
+  window,
+}: {
+  data: HealthTrendPoint[]
+  window: HealthWindow
+}) {
+  if (data.length === 0) {
+    return <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">当前时间范围暂无样本</div>
+  }
+  return (
+    <div className="h-40 w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border)" opacity={0.55} />
+          <XAxis
+            dataKey="time"
+            tickFormatter={(value) => chartTime(String(value), window)}
+            axisLine={false}
+            tickLine={false}
+            minTickGap={24}
+            tick={{ fill: "var(--muted-foreground)", fontSize: 10 }}
+          />
+          <YAxis
+            domain={[0, 1]}
+            tickFormatter={(value) => `${Math.round(Number(value) * 100)}%`}
+            axisLine={false}
+            tickLine={false}
+            width={38}
+            tick={{ fill: "var(--muted-foreground)", fontSize: 10 }}
+          />
+          <RechartsTooltip
+            labelFormatter={(value) => dateTime(String(value))}
+            formatter={(value, name) => [percent(Number(value)), name]}
+            contentStyle={{
+              borderColor: "var(--border)",
+              background: "var(--background)",
+              borderRadius: 6,
+              fontSize: 12,
+            }}
+          />
+          <Line
+            type="monotone"
+            dataKey="availability"
+            name="可用率"
+            stroke="var(--success)"
+            strokeWidth={2}
+            dot={false}
+            connectNulls
+          />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+function GroupHealthCard({
+  group,
+  channels,
+  window,
+  onChannelSelect,
+}: {
+  group: HealthGroupOverview
+  channels: HealthChannelOverview[]
+  window: HealthWindow
+  onChannelSelect: (channel: HealthChannelOverview) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const groupChannels = channels.filter((channel) =>
+    !channel.target.retired_at &&
+    channel.downstream_groups.some((name) => healthGroupKey(name) === group.key),
+  )
+  const poll = group.poll_interval_min_seconds === group.poll_interval_max_seconds
+    ? pollInterval(group.poll_interval_min_seconds)
+    : `${pollInterval(group.poll_interval_min_seconds)} - ${pollInterval(group.poll_interval_max_seconds)}`
+
+  return (
+    <Collapsible open={expanded} onOpenChange={setExpanded} className="overflow-hidden rounded-md border border-border bg-card">
+      <div className="px-4 py-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="truncate text-base font-semibold">{group.name}</h3>
+              <StateBadge state={group.state} />
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">{group.reason || "—"}</p>
+          </div>
+          <CollapsibleTrigger asChild>
+            <Button variant="outline" size="sm" className="shrink-0">
+              {expanded ? "收起渠道" : `展开渠道 (${group.channel_count})`}
+              <ChevronDown className={cn("size-4 transition-transform", expanded && "rotate-180")} />
+            </Button>
+          </CollapsibleTrigger>
+        </div>
+
+        <div className="mt-4 grid gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(420px,1fr)]">
+          <div className="min-w-0 lg:border-r lg:border-border lg:pr-4">
+            <div className="mb-1 flex items-center justify-between gap-3">
+              <p className="text-xs font-medium">可用率曲线</p>
+              <span className="text-[10px] text-muted-foreground">{group.trend.reduce((sum, point) => sum + point.request_count, 0)} 个样本</span>
+            </div>
+            <GroupAvailabilityChart data={group.trend} window={window} />
+          </div>
+
+          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border sm:grid-cols-3">
+            <GroupMetric label="可用率" value={percent(group.metrics.availability)} detail={`${group.metrics.success_count} 成功`} />
+            <GroupMetric label="TTFT P95" value={duration(group.metrics.ttft_p95_ms)} detail={`P50 ${duration(group.metrics.ttft_p50_ms)}`} />
+            <GroupMetric label="输出 TPS" value={tps(group.metrics.output_tps_p50)} detail={`P95 ${tps(group.metrics.output_tps_p95)}`} />
+            <GroupMetric label="请求 / 失败" value={`${group.metrics.request_count} / ${group.metrics.failure_count}`} detail={`${window} 统计窗口`} tone={group.metrics.failure_count > 0 ? "text-danger" : undefined} />
+            <GroupMetric label="启用渠道" value={`${group.enabled_channel_count} / ${group.channel_count}`} detail={`健康 ${group.healthy} · 降级 ${group.degraded} · 故障 ${group.open}`} />
+            <GroupMetric label="采集间隔" value={poll} detail={`最近样本 ${relativeTime(group.observed_at)}`} />
+          </div>
+        </div>
+      </div>
+
+      <CollapsibleContent>
+        <div className="border-t border-border">
+          <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <div>
+              <p className="text-sm font-medium">分组渠道</p>
+              <p className="text-[11px] text-muted-foreground">点击渠道查看请求、趋势和状态变化</p>
+            </div>
+            <span className="text-xs text-muted-foreground">{groupChannels.length} 个渠道</span>
+          </div>
+          <div className="overflow-x-auto border-t border-border">
+            <Table className="min-w-[980px] text-xs">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>渠道 / 绑定</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead className="text-right">可用率</TableHead>
+                  <TableHead className="text-right">TTFT P95</TableHead>
+                  <TableHead className="text-right">TPS P50</TableHead>
+                  <TableHead className="text-right">请求 / 失败</TableHead>
+                  <TableHead>最近样本</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {groupChannels.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="h-24 text-center text-muted-foreground">该分组暂无当前渠道</TableCell>
+                  </TableRow>
+                ) : groupChannels.map((channel) => (
+                  <TableRow key={channel.target.id} className="cursor-pointer" onClick={() => onChannelSelect(channel)}>
+                    <TableCell className="max-w-80">
+                      <p className="truncate font-medium">{channel.target.name}</p>
+                      <p className="truncate text-[10px] text-muted-foreground">
+                        #{channel.target.downstream_channel_id} · {channel.target.upstream_channel_name || "未绑定上游"} · {channel.target.upstream_key_name || "无 Key"}
+                      </p>
+                    </TableCell>
+                    <TableCell>
+                      <StateBadge state={channel.state} />
+                      <p className="mt-1 max-w-52 truncate text-[10px] text-muted-foreground" title={channel.reason}>{channel.reason || "—"}</p>
+                    </TableCell>
+                    <TableCell className="text-right font-medium tabular-nums">{percent(channel.metrics.availability)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{duration(channel.metrics.ttft_p95_ms)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{tps(channel.metrics.output_tps_p50)}</TableCell>
+                    <TableCell className="text-right tabular-nums">
+                      {channel.metrics.request_count.toLocaleString("en-US")} / <span className={channel.metrics.failure_count > 0 ? "text-danger" : ""}>{channel.metrics.failure_count}</span>
+                    </TableCell>
+                    <TableCell className="whitespace-nowrap" title={dateTime(channel.observed_at)}>
+                      {relativeTime(channel.observed_at)}
+                      <p className="text-[10px] text-muted-foreground">{dateTime(channel.observed_at)}</p>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function GroupHealthCards({
   groups,
-  onSelect,
+  channels,
+  window,
+  onChannelSelect,
 }: {
   groups: HealthGroupOverview[]
-  onSelect: (key: string) => void
+  channels: HealthChannelOverview[]
+  window: HealthWindow
+  onChannelSelect: (channel: HealthChannelOverview) => void
 }) {
   if (groups.length === 0) {
     return <div className="flex h-24 items-center justify-center text-sm text-muted-foreground">暂无当前渠道分组</div>
   }
   return (
-    <div className="overflow-x-auto rounded-md border border-border bg-card">
-      <Table className="min-w-[1080px] text-xs">
-        <TableHeader>
-          <TableRow>
-            <TableHead>下游分组</TableHead>
-            <TableHead>状态</TableHead>
-            <TableHead>渠道</TableHead>
-            <TableHead className="text-right">可用率</TableHead>
-            <TableHead className="text-right">TTFT P95</TableHead>
-            <TableHead className="text-right">TPS P50</TableHead>
-            <TableHead className="text-right">请求 / 失败</TableHead>
-            <TableHead>采集间隔</TableHead>
-            <TableHead>最近样本</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {groups.map((group) => (
-            <TableRow
-              key={group.key}
-              className="cursor-pointer"
-              onClick={() => onSelect(group.key)}
-              title="点击查看该分组渠道"
-            >
-              <TableCell className="max-w-64">
-                <p className="truncate font-medium">{group.name}</p>
-                <p className="truncate text-[10px] text-muted-foreground">下游路由分组</p>
-              </TableCell>
-              <TableCell>
-                <StateBadge state={group.state} />
-                <p className="mt-1 max-w-44 truncate text-[10px] text-muted-foreground" title={group.reason}>{group.reason || "—"}</p>
-              </TableCell>
-              <TableCell className="tabular-nums">
-                {group.enabled_channel_count} / {group.channel_count}
-                <p className="text-[10px] text-muted-foreground">
-                  健康 {group.healthy} · 降级 {group.degraded} · 故障 {group.open}
-                </p>
-              </TableCell>
-              <TableCell className="text-right font-medium tabular-nums">{percent(group.metrics.availability)}</TableCell>
-              <TableCell className="text-right tabular-nums">{duration(group.metrics.ttft_p95_ms)}</TableCell>
-              <TableCell className="text-right tabular-nums">{tps(group.metrics.output_tps_p50)}</TableCell>
-              <TableCell className="text-right tabular-nums">
-                {group.metrics.request_count.toLocaleString("en-US")} / <span className={group.metrics.failure_count > 0 ? "text-danger" : ""}>{group.metrics.failure_count}</span>
-              </TableCell>
-              <TableCell className="whitespace-nowrap tabular-nums">
-                {group.poll_interval_min_seconds === group.poll_interval_max_seconds
-                  ? pollInterval(group.poll_interval_min_seconds)
-                  : `${pollInterval(group.poll_interval_min_seconds)} - ${pollInterval(group.poll_interval_max_seconds)}`}
-              </TableCell>
-              <TableCell className="whitespace-nowrap" title={dateTime(group.observed_at)}>
-                {relativeTime(group.observed_at)}
-                <p className="text-[10px] text-muted-foreground">{dateTime(group.observed_at)}</p>
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
+    <div className="space-y-3">
+      {groups.map((group) => (
+        <GroupHealthCard
+          key={group.key}
+          group={group}
+          channels={channels}
+          window={window}
+          onChannelSelect={onChannelSelect}
+        />
+      ))}
     </div>
   )
 }
@@ -857,13 +1010,15 @@ export default function HealthPage() {
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-medium"><Layers3 className="size-4 text-brand" />分组健康</h2>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">按下游路由分组聚合，点击行可筛选下方渠道</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">每个下游分组独立展示趋势，可展开查看组内渠道</p>
           </div>
           <span className="text-[11px] text-muted-foreground">{overview.data?.groups.length ?? 0} 个分组</span>
         </div>
-        <GroupHealthTable
+        <GroupHealthCards
           groups={overview.data?.groups ?? []}
-          onSelect={(key) => setGroupFilter((current) => current === key ? "all" : key)}
+          channels={overview.data?.channels ?? []}
+          window={window}
+          onChannelSelect={setSelected}
         />
       </section>
 
