@@ -102,3 +102,63 @@ func TestHealthSyncKeepsDisabledTargetDisabled(t *testing.T) {
 		t.Fatalf("enabled targets = %#v", enabled)
 	}
 }
+
+func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "overridable", RemoteStatus: 1, Enabled: true,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrideDelay := 15
+	overrideTTFT := int64(12000)
+	if err := repo.UpdateSettings(HealthSettings{
+		BackfillDelaySeconds: 90, StaleAfterSeconds: 600,
+		AvailabilityDegraded: 0.90, AvailabilityOpen: 0.70, TTFTDegradedMS: 8000,
+	}, []HealthTargetSettingsUpdate{{
+		ID:      targets[0].ID,
+		Enabled: true,
+		Overrides: HealthTargetOverrides{
+			BackfillDelaySeconds: &overrideDelay,
+			TTFTDegradedMS:       &overrideTTFT,
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BackfillDelaySeconds != overrideDelay || got.StaleAfterSeconds != 600 ||
+		got.AvailabilityDegraded != 0.90 || got.AvailabilityOpen != 0.70 ||
+		got.TTFTDegradedMS != overrideTTFT {
+		t.Fatalf("effective target = %#v", got)
+	}
+	if got.BackfillDelaySecondsOverride == nil || *got.BackfillDelaySecondsOverride != overrideDelay ||
+		got.TTFTDegradedMSOverride == nil || *got.TTFTDegradedMSOverride != overrideTTFT {
+		t.Fatalf("target overrides = %#v", got)
+	}
+
+	if err := repo.UpdateSettings(HealthSettings{
+		BackfillDelaySeconds: 30, StaleAfterSeconds: 120,
+		AvailabilityDegraded: 0.95, AvailabilityOpen: 0.80, TTFTDegradedMS: 9000,
+	}, []HealthTargetSettingsUpdate{{
+		ID: targets[0].ID, Enabled: true, Overrides: HealthTargetOverrides{},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BackfillDelaySeconds != 30 || got.StaleAfterSeconds != 120 ||
+		got.TTFTDegradedMS != 9000 || got.BackfillDelaySecondsOverride != nil {
+		t.Fatalf("reset target = %#v", got)
+	}
+}

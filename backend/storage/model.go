@@ -332,29 +332,53 @@ const (
 	HealthStateManualOff HealthState = "manual_off"
 )
 
+type HealthSettings struct {
+	ID                   uint    `gorm:"primaryKey" json:"id"`
+	BackfillDelaySeconds int     `gorm:"not null;default:90" json:"backfill_delay_seconds"`
+	StaleAfterSeconds    int     `gorm:"not null;default:300" json:"stale_after_seconds"`
+	AvailabilityDegraded float64 `gorm:"not null;default:0.95" json:"availability_degraded"`
+	AvailabilityOpen     float64 `gorm:"not null;default:0.80" json:"availability_open"`
+	TTFTDegradedMS       int64   `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+}
+
+func (HealthSettings) TableName() string { return "health_settings" }
+
+type HealthTargetOverrides struct {
+	BackfillDelaySeconds *int     `json:"backfill_delay_seconds,omitempty"`
+	StaleAfterSeconds    *int     `json:"stale_after_seconds,omitempty"`
+	AvailabilityDegraded *float64 `json:"availability_degraded,omitempty"`
+	AvailabilityOpen     *float64 `json:"availability_open,omitempty"`
+	TTFTDegradedMS       *int64   `json:"ttft_degraded_ms,omitempty"`
+}
+
 // HealthTarget is the durable monitoring identity for a downstream channel.
 // Snapshot fields preserve history after a binding or remote channel is removed.
 type HealthTarget struct {
-	ID                   uint       `gorm:"primaryKey" json:"id"`
-	DownstreamID         uint       `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
-	DownstreamChannelID  int64      `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
-	Name                 string     `gorm:"size:256;not null" json:"name"`
-	RemoteStatus         int        `gorm:"not null;default:0" json:"remote_status"`
-	Enabled              bool       `gorm:"not null;default:false;index" json:"enabled"`
-	BackfillDelaySeconds int        `gorm:"not null;default:90" json:"backfill_delay_seconds"`
-	StaleAfterSeconds    int        `gorm:"not null;default:300" json:"stale_after_seconds"`
-	AvailabilityDegraded float64    `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen     float64    `gorm:"not null;default:0.80" json:"availability_open"`
-	TTFTDegradedMS       int64      `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
-	UpstreamChannelID    uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
-	UpstreamChannelName  string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
-	UpstreamKeyID        int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
-	UpstreamKeyName      string     `gorm:"size:256" json:"upstream_key_name,omitempty"`
-	UpstreamGroup        string     `gorm:"size:256" json:"upstream_group,omitempty"`
-	LastSeenAt           time.Time  `gorm:"not null;index" json:"last_seen_at"`
-	RetiredAt            *time.Time `gorm:"index" json:"retired_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	ID                           uint       `gorm:"primaryKey" json:"id"`
+	DownstreamID                 uint       `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
+	DownstreamChannelID          int64      `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
+	Name                         string     `gorm:"size:256;not null" json:"name"`
+	RemoteStatus                 int        `gorm:"not null;default:0" json:"remote_status"`
+	Enabled                      bool       `gorm:"not null;default:false;index" json:"enabled"`
+	BackfillDelaySeconds         int        `gorm:"not null;default:90" json:"backfill_delay_seconds"`
+	StaleAfterSeconds            int        `gorm:"not null;default:300" json:"stale_after_seconds"`
+	AvailabilityDegraded         float64    `gorm:"not null;default:0.95" json:"availability_degraded"`
+	AvailabilityOpen             float64    `gorm:"not null;default:0.80" json:"availability_open"`
+	TTFTDegradedMS               int64      `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	BackfillDelaySecondsOverride *int       `gorm:"default:null" json:"backfill_delay_seconds_override,omitempty"`
+	StaleAfterSecondsOverride    *int       `gorm:"default:null" json:"stale_after_seconds_override,omitempty"`
+	AvailabilityDegradedOverride *float64   `gorm:"default:null" json:"availability_degraded_override,omitempty"`
+	AvailabilityOpenOverride     *float64   `gorm:"default:null" json:"availability_open_override,omitempty"`
+	TTFTDegradedMSOverride       *int64     `gorm:"default:null" json:"ttft_degraded_ms_override,omitempty"`
+	UpstreamChannelID            uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
+	UpstreamChannelName          string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
+	UpstreamKeyID                int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
+	UpstreamKeyName              string     `gorm:"size:256" json:"upstream_key_name,omitempty"`
+	UpstreamGroup                string     `gorm:"size:256" json:"upstream_group,omitempty"`
+	LastSeenAt                   time.Time  `gorm:"not null;index" json:"last_seen_at"`
+	RetiredAt                    *time.Time `gorm:"index" json:"retired_at,omitempty"`
+	CreatedAt                    time.Time  `json:"created_at"`
+	UpdatedAt                    time.Time  `json:"updated_at"`
 }
 
 func (HealthTarget) TableName() string { return "health_targets" }

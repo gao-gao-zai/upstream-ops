@@ -97,6 +97,8 @@ type healthService interface {
 	Collect(ctx context.Context) error
 	Overview(start, end time.Time) (*healthservice.Overview, error)
 	Targets(includeRetired bool) ([]storage.HealthTarget, error)
+	Settings(includeRetired bool) (*healthservice.SettingsView, error)
+	UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error
 	UpdateTargets(updates []storage.HealthTargetUpdate) error
 	TargetTrend(targetID uint, start, end time.Time) ([]healthservice.TrendPoint, error)
 	Observations(targetID uint, start, end time.Time, page, pageSize int) ([]storage.HealthObservation, int64, error)

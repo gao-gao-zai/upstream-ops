@@ -135,6 +135,11 @@ type ChannelOverview struct {
 	DownstreamFailureMatched int                  `json:"downstream_failure_matched"`
 }
 
+type SettingsView struct {
+	Defaults storage.HealthSettings `json:"defaults"`
+	Targets  []storage.HealthTarget `json:"targets"`
+}
+
 type OverviewSummary struct {
 	Healthy      int      `json:"healthy"`
 	Degraded     int      `json:"degraded"`
@@ -270,6 +275,22 @@ func (s *Service) TargetTrend(targetID uint, start, end time.Time) ([]TrendPoint
 
 func (s *Service) Targets(includeRetired bool) ([]storage.HealthTarget, error) {
 	return s.repo.ListTargets(includeRetired)
+}
+
+func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
+	defaults, err := s.repo.Settings()
+	if err != nil {
+		return nil, err
+	}
+	targets, err := s.repo.ListTargets(includeRetired)
+	if err != nil {
+		return nil, err
+	}
+	return &SettingsView{Defaults: *defaults, Targets: targets}, nil
+}
+
+func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
+	return s.repo.UpdateSettings(settings, updates)
 }
 
 func (s *Service) UpdateTargets(updates []storage.HealthTargetUpdate) error {

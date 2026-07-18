@@ -13,7 +13,99 @@ type Health struct{ db *gorm.DB }
 
 func NewHealth(db *gorm.DB) *Health { return &Health{db: db} }
 
+func defaultHealthSettings() HealthSettings {
+	return HealthSettings{
+		ID:                   1,
+		BackfillDelaySeconds: 90,
+		StaleAfterSeconds:    300,
+		AvailabilityDegraded: 0.95,
+		AvailabilityOpen:     0.80,
+		TTFTDegradedMS:       8000,
+	}
+}
+
+func normalizeHealthSettings(settings *HealthSettings) {
+	defaults := defaultHealthSettings()
+	if settings.ID == 0 {
+		settings.ID = defaults.ID
+	}
+	if settings.BackfillDelaySeconds <= 0 {
+		settings.BackfillDelaySeconds = defaults.BackfillDelaySeconds
+	}
+	if settings.StaleAfterSeconds <= 0 {
+		settings.StaleAfterSeconds = defaults.StaleAfterSeconds
+	}
+	if settings.AvailabilityDegraded <= 0 || settings.AvailabilityDegraded > 1 {
+		settings.AvailabilityDegraded = defaults.AvailabilityDegraded
+	}
+	if settings.AvailabilityOpen <= 0 || settings.AvailabilityOpen >= settings.AvailabilityDegraded {
+		settings.AvailabilityOpen = defaults.AvailabilityOpen
+	}
+	if settings.TTFTDegradedMS <= 0 {
+		settings.TTFTDegradedMS = defaults.TTFTDegradedMS
+	}
+}
+
+func (r *Health) Settings() (*HealthSettings, error) {
+	var settings HealthSettings
+	err := r.db.First(&settings, 1).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		settings = defaultHealthSettings()
+		err := r.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&settings).Error; err != nil {
+				return err
+			}
+			var targets []HealthTarget
+			if err := tx.Find(&targets).Error; err != nil {
+				return err
+			}
+			for _, target := range targets {
+				overrides := map[string]any{}
+				if target.BackfillDelaySeconds != settings.BackfillDelaySeconds {
+					value := target.BackfillDelaySeconds
+					overrides["backfill_delay_seconds_override"] = &value
+				}
+				if target.StaleAfterSeconds != settings.StaleAfterSeconds {
+					value := target.StaleAfterSeconds
+					overrides["stale_after_seconds_override"] = &value
+				}
+				if target.AvailabilityDegraded != settings.AvailabilityDegraded {
+					value := target.AvailabilityDegraded
+					overrides["availability_degraded_override"] = &value
+				}
+				if target.AvailabilityOpen != settings.AvailabilityOpen {
+					value := target.AvailabilityOpen
+					overrides["availability_open_override"] = &value
+				}
+				if target.TTFTDegradedMS != settings.TTFTDegradedMS {
+					value := target.TTFTDegradedMS
+					overrides["ttft_degraded_ms_override"] = &value
+				}
+				if len(overrides) > 0 {
+					if err := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(overrides).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &settings, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	normalizeHealthSettings(&settings)
+	return &settings, nil
+}
+
 func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time.Time) error {
+	settings, err := r.Settings()
+	if err != nil {
+		return err
+	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var existing []HealthTarget
 		if err := tx.Where("downstream_id = ?", downstreamID).Find(&existing).Error; err != nil {
@@ -38,9 +130,14 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.AvailabilityDegraded = current.AvailabilityDegraded
 				target.AvailabilityOpen = current.AvailabilityOpen
 				target.TTFTDegradedMS = current.TTFTDegradedMS
+				target.BackfillDelaySecondsOverride = current.BackfillDelaySecondsOverride
+				target.StaleAfterSecondsOverride = current.StaleAfterSecondsOverride
+				target.AvailabilityDegradedOverride = current.AvailabilityDegradedOverride
+				target.AvailabilityOpenOverride = current.AvailabilityOpenOverride
+				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
 				target.CreatedAt = current.CreatedAt
 			} else {
-				applyHealthTargetDefaults(&target)
+				applyHealthTargetDefaults(&target, *settings)
 			}
 			if err := tx.Save(&target).Error; err != nil {
 				return err
@@ -58,21 +155,21 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 	})
 }
 
-func applyHealthTargetDefaults(target *HealthTarget) {
+func applyHealthTargetDefaults(target *HealthTarget, settings HealthSettings) {
 	if target.BackfillDelaySeconds <= 0 {
-		target.BackfillDelaySeconds = 90
+		target.BackfillDelaySeconds = settings.BackfillDelaySeconds
 	}
 	if target.StaleAfterSeconds <= 0 {
-		target.StaleAfterSeconds = 300
+		target.StaleAfterSeconds = settings.StaleAfterSeconds
 	}
 	if target.AvailabilityDegraded <= 0 || target.AvailabilityDegraded > 1 {
-		target.AvailabilityDegraded = 0.95
+		target.AvailabilityDegraded = settings.AvailabilityDegraded
 	}
 	if target.AvailabilityOpen <= 0 || target.AvailabilityOpen >= target.AvailabilityDegraded {
-		target.AvailabilityOpen = 0.80
+		target.AvailabilityOpen = settings.AvailabilityOpen
 	}
 	if target.TTFTDegradedMS <= 0 {
-		target.TTFTDegradedMS = 8000
+		target.TTFTDegradedMS = settings.TTFTDegradedMS
 	}
 }
 
@@ -113,6 +210,87 @@ type HealthTargetUpdate struct {
 	TTFTDegradedMS       int64
 }
 
+type HealthTargetSettingsUpdate struct {
+	ID        uint
+	Enabled   bool
+	Overrides HealthTargetOverrides
+}
+
+func intOverride(defaultValue int, override *int) int {
+	if override != nil {
+		return *override
+	}
+	return defaultValue
+}
+
+func int64Override(defaultValue int64, override *int64) int64 {
+	if override != nil {
+		return *override
+	}
+	return defaultValue
+}
+
+func floatOverride(defaultValue float64, override *float64) float64 {
+	if override != nil {
+		return *override
+	}
+	return defaultValue
+}
+
+func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetSettingsUpdate) error {
+	normalizeHealthSettings(&settings)
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		settings.ID = 1
+		if err := tx.Save(&settings).Error; err != nil {
+			return err
+		}
+
+		byID := make(map[uint]HealthTargetSettingsUpdate, len(updates))
+		for _, update := range updates {
+			if update.ID != 0 {
+				byID[update.ID] = update
+			}
+		}
+		var targets []HealthTarget
+		if err := tx.Find(&targets).Error; err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if update, ok := byID[target.ID]; ok {
+				target.Enabled = update.Enabled
+				target.BackfillDelaySecondsOverride = update.Overrides.BackfillDelaySeconds
+				target.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
+				target.AvailabilityDegradedOverride = update.Overrides.AvailabilityDegraded
+				target.AvailabilityOpenOverride = update.Overrides.AvailabilityOpen
+				target.TTFTDegradedMSOverride = update.Overrides.TTFTDegradedMS
+			}
+			target.BackfillDelaySeconds = intOverride(settings.BackfillDelaySeconds, target.BackfillDelaySecondsOverride)
+			target.StaleAfterSeconds = intOverride(settings.StaleAfterSeconds, target.StaleAfterSecondsOverride)
+			target.AvailabilityDegraded = floatOverride(settings.AvailabilityDegraded, target.AvailabilityDegradedOverride)
+			target.AvailabilityOpen = floatOverride(settings.AvailabilityOpen, target.AvailabilityOpenOverride)
+			target.TTFTDegradedMS = int64Override(settings.TTFTDegradedMS, target.TTFTDegradedMSOverride)
+
+			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
+				"enabled":                         target.Enabled,
+				"backfill_delay_seconds":          target.BackfillDelaySeconds,
+				"stale_after_seconds":             target.StaleAfterSeconds,
+				"availability_degraded":           target.AvailabilityDegraded,
+				"availability_open":               target.AvailabilityOpen,
+				"ttft_degraded_ms":                target.TTFTDegradedMS,
+				"backfill_delay_seconds_override": target.BackfillDelaySecondsOverride,
+				"stale_after_seconds_override":    target.StaleAfterSecondsOverride,
+				"availability_degraded_override":  target.AvailabilityDegradedOverride,
+				"availability_open_override":      target.AvailabilityOpenOverride,
+				"ttft_degraded_ms_override":       target.TTFTDegradedMSOverride,
+			})
+			if result.Error != nil {
+				return result.Error
+			}
+		}
+		return nil
+	})
+}
+
 func (r *Health) UpdateTargets(updates []HealthTargetUpdate) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		for _, update := range updates {
@@ -126,14 +304,23 @@ func (r *Health) UpdateTargets(updates []HealthTargetUpdate) error {
 				AvailabilityOpen:     update.AvailabilityOpen,
 				TTFTDegradedMS:       update.TTFTDegradedMS,
 			}
-			applyHealthTargetDefaults(&target)
+			settings, err := r.Settings()
+			if err != nil {
+				return err
+			}
+			applyHealthTargetDefaults(&target, *settings)
 			result := tx.Model(&HealthTarget{}).Where("id = ?", update.ID).Updates(map[string]any{
-				"enabled":                update.Enabled,
-				"backfill_delay_seconds": target.BackfillDelaySeconds,
-				"stale_after_seconds":    target.StaleAfterSeconds,
-				"availability_degraded":  target.AvailabilityDegraded,
-				"availability_open":      target.AvailabilityOpen,
-				"ttft_degraded_ms":       target.TTFTDegradedMS,
+				"enabled":                         update.Enabled,
+				"backfill_delay_seconds":          target.BackfillDelaySeconds,
+				"stale_after_seconds":             target.StaleAfterSeconds,
+				"availability_degraded":           target.AvailabilityDegraded,
+				"availability_open":               target.AvailabilityOpen,
+				"ttft_degraded_ms":                target.TTFTDegradedMS,
+				"backfill_delay_seconds_override": target.BackfillDelaySeconds,
+				"stale_after_seconds_override":    target.StaleAfterSeconds,
+				"availability_degraded_override":  target.AvailabilityDegraded,
+				"availability_open_override":      target.AvailabilityOpen,
+				"ttft_degraded_ms_override":       target.TTFTDegradedMS,
 			})
 			if result.Error != nil {
 				return result.Error

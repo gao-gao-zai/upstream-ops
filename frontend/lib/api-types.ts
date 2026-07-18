@@ -513,6 +513,14 @@ export type HealthState =
   | "unknown"
   | "manual_off"
 
+export interface HealthTargetOverrides {
+  backfill_delay_seconds?: number | null
+  stale_after_seconds?: number | null
+  availability_degraded?: number | null
+  availability_open?: number | null
+  ttft_degraded_ms?: number | null
+}
+
 export interface HealthTarget {
   id: number
   downstream_id: number
@@ -525,6 +533,11 @@ export interface HealthTarget {
   availability_degraded: number
   availability_open: number
   ttft_degraded_ms: number
+  backfill_delay_seconds_override?: number | null
+  stale_after_seconds_override?: number | null
+  availability_degraded_override?: number | null
+  availability_open_override?: number | null
+  ttft_degraded_ms_override?: number | null
   upstream_channel_id: number
   upstream_channel_name?: string
   upstream_key_id: number
@@ -534,6 +547,18 @@ export interface HealthTarget {
   retired_at?: string | null
   created_at: string
   updated_at: string
+}
+
+export interface HealthSettings {
+  defaults: {
+    id: number
+    backfill_delay_seconds: number
+    stale_after_seconds: number
+    availability_degraded: number
+    availability_open: number
+    ttft_degraded_ms: number
+  }
+  targets: HealthTarget[]
 }
 
 export interface HealthMetrics {

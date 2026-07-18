@@ -136,6 +136,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&MarginKeyUsageSnapshot{},
 		&MarginFact{},
 		&MarginJobState{},
+		&HealthSettings{},
 		&HealthTarget{},
 		&HealthObservation{},
 		&HealthSnapshot{},

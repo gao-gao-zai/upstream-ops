@@ -22,6 +22,39 @@ type healthTargetUpdateInput struct {
 	TTFTDegradedMS       int64   `json:"ttft_degraded_ms"`
 }
 
+type healthSettingsChannelInput struct {
+	ID        uint                          `json:"id" binding:"required"`
+	Enabled   bool                          `json:"enabled"`
+	Overrides storage.HealthTargetOverrides `json:"overrides"`
+}
+
+func validateHealthSettings(settings storage.HealthSettings, overrides storage.HealthTargetOverrides) error {
+	if settings.BackfillDelaySeconds <= 0 || settings.StaleAfterSeconds <= 0 || settings.TTFTDegradedMS <= 0 {
+		return errors.New("时间和 TTFT 阈值必须大于 0")
+	}
+	if settings.AvailabilityDegraded <= 0 || settings.AvailabilityDegraded > 1 ||
+		settings.AvailabilityOpen <= 0 || settings.AvailabilityOpen >= settings.AvailabilityDegraded {
+		return errors.New("可用率阈值无效")
+	}
+	if overrides.BackfillDelaySeconds != nil && *overrides.BackfillDelaySeconds <= 0 ||
+		overrides.StaleAfterSeconds != nil && *overrides.StaleAfterSeconds <= 0 ||
+		overrides.TTFTDegradedMS != nil && *overrides.TTFTDegradedMS <= 0 {
+		return errors.New("渠道覆写的时间和 TTFT 阈值必须大于 0")
+	}
+	degraded := settings.AvailabilityDegraded
+	if overrides.AvailabilityDegraded != nil {
+		degraded = *overrides.AvailabilityDegraded
+	}
+	open := settings.AvailabilityOpen
+	if overrides.AvailabilityOpen != nil {
+		open = *overrides.AvailabilityOpen
+	}
+	if degraded <= 0 || degraded > 1 || open <= 0 || open >= degraded {
+		return errors.New("渠道覆写的可用率阈值无效")
+	}
+	return nil
+}
+
 func registerHealth(g *gin.RouterGroup, d *Deps) {
 	h := g.Group("/health")
 	h.GET("/overview", func(c *gin.Context) {
@@ -36,6 +69,53 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.GET("/settings", func(c *gin.Context) {
+		if c.DefaultQuery("sync", "false") == "true" {
+			if err := d.HealthSvc.SyncTargets(c.Request.Context()); err != nil {
+				fail(c, http.StatusBadGateway, err)
+				return
+			}
+		}
+		result, err := d.HealthSvc.Settings(c.DefaultQuery("include_retired", "true") == "true")
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.PUT("/settings", func(c *gin.Context) {
+		var input struct {
+			Defaults storage.HealthSettings       `json:"defaults" binding:"required"`
+			Channels []healthSettingsChannelInput `json:"channels"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		if err := validateHealthSettings(input.Defaults, storage.HealthTargetOverrides{}); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		updates := make([]storage.HealthTargetSettingsUpdate, 0, len(input.Channels))
+		for _, channel := range input.Channels {
+			if err := validateHealthSettings(input.Defaults, channel.Overrides); err != nil {
+				fail(c, http.StatusBadRequest, err)
+				return
+			}
+			updates = append(updates, storage.HealthTargetSettingsUpdate{
+				ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
+			})
+		}
+		if err := d.HealthSvc.UpdateSettings(input.Defaults, updates); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"updated": len(updates)}})
 	})
 	h.GET("/targets", func(c *gin.Context) {
 		if c.DefaultQuery("sync", "false") == "true" {

@@ -5,10 +5,12 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   CircleHelp,
   Gauge,
   HeartPulse,
   Loader2,
+  RotateCcw,
   RefreshCw,
   Settings2,
   ShieldAlert,
@@ -31,14 +33,17 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
 import type {
   HealthChannelOverview,
   HealthObservation,
+  HealthSettings,
   HealthState,
   HealthTarget,
+  HealthTargetOverrides,
   HealthTrendPoint,
 } from "@/lib/api-types"
 import {
@@ -252,40 +257,112 @@ function NumberField({
   )
 }
 
+function targetHasOverride(target: HealthTarget) {
+  return target.backfill_delay_seconds_override != null ||
+    target.stale_after_seconds_override != null ||
+    target.availability_degraded_override != null ||
+    target.availability_open_override != null ||
+    target.ttft_degraded_ms_override != null
+}
+
 function TargetSettingsSheet({
   open,
   onOpenChange,
-  targets,
+  settings,
   onSaved,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  targets: HealthTarget[]
+  settings: HealthSettings | null
   onSaved: () => void
 }) {
-  const [draft, setDraft] = useState<HealthTarget[]>(targets)
+  const [draft, setDraft] = useState<HealthTarget[]>([])
+  const [defaults, setDefaults] = useState<HealthSettings["defaults"] | null>(null)
   const [saving, setSaving] = useState(false)
+  const [expandedId, setExpandedId] = useState<number | null>(null)
+  const [search, setSearch] = useState("")
 
-  useEffect(() => setDraft(targets.map((target) => ({ ...target }))), [targets, open])
+  useEffect(() => {
+    if (!settings || !open) return
+    setDraft(settings.targets.map((target) => ({ ...target })))
+    setDefaults({ ...settings.defaults })
+    setExpandedId(null)
+    setSearch("")
+  }, [settings, open])
 
   function update(id: number, patch: Partial<HealthTarget>) {
     setDraft((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item))
   }
 
+  function updateDefault(key: keyof HealthSettings["defaults"], value: number) {
+    setDefaults((current) => current ? { ...current, [key]: value } : current)
+  }
+
+  function setOverride(id: number, enabled: boolean) {
+    setDraft((items) => items.map((target) => {
+      if (target.id !== id) return target
+      if (!enabled) {
+        return {
+          ...target,
+          backfill_delay_seconds_override: null,
+          stale_after_seconds_override: null,
+          availability_degraded_override: null,
+          availability_open_override: null,
+          ttft_degraded_ms_override: null,
+        }
+      }
+      return {
+        ...target,
+        backfill_delay_seconds: defaults?.backfill_delay_seconds ?? target.backfill_delay_seconds,
+        stale_after_seconds: defaults?.stale_after_seconds ?? target.stale_after_seconds,
+        availability_degraded: defaults?.availability_degraded ?? target.availability_degraded,
+        availability_open: defaults?.availability_open ?? target.availability_open,
+        ttft_degraded_ms: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
+        backfill_delay_seconds_override: defaults?.backfill_delay_seconds ?? target.backfill_delay_seconds,
+        stale_after_seconds_override: defaults?.stale_after_seconds ?? target.stale_after_seconds,
+        availability_degraded_override: defaults?.availability_degraded ?? target.availability_degraded,
+        availability_open_override: defaults?.availability_open ?? target.availability_open,
+        ttft_degraded_ms_override: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
+      }
+    }))
+  }
+
+  function updateOverride(id: number, field: keyof HealthTargetOverrides, value: number) {
+    setDraft((items) => items.map((target) => {
+      if (target.id !== id) return target
+      switch (field) {
+        case "backfill_delay_seconds":
+          return { ...target, backfill_delay_seconds: value, backfill_delay_seconds_override: value }
+        case "stale_after_seconds":
+          return { ...target, stale_after_seconds: value, stale_after_seconds_override: value }
+        case "availability_degraded":
+          return { ...target, availability_degraded: value, availability_degraded_override: value }
+        case "availability_open":
+          return { ...target, availability_open: value, availability_open_override: value }
+        case "ttft_degraded_ms":
+          return { ...target, ttft_degraded_ms: value, ttft_degraded_ms_override: value }
+      }
+    }))
+  }
+
   async function save() {
+    if (!defaults) return
     setSaving(true)
     try {
-      await apiFetch("/health/targets", {
+      await apiFetch("/health/settings", {
         method: "PUT",
         body: JSON.stringify({
-          items: draft.filter((target) => !target.retired_at).map((target) => ({
+          defaults,
+          channels: draft.filter((target) => !target.retired_at).map((target) => ({
             id: target.id,
             enabled: target.enabled,
-            backfill_delay_seconds: target.backfill_delay_seconds,
-            stale_after_seconds: target.stale_after_seconds,
-            availability_degraded: target.availability_degraded,
-            availability_open: target.availability_open,
-            ttft_degraded_ms: target.ttft_degraded_ms,
+            overrides: {
+              backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
+              stale_after_seconds: target.stale_after_seconds_override ?? null,
+              availability_degraded: target.availability_degraded_override ?? null,
+              availability_open: target.availability_open_override ?? null,
+              ttft_degraded_ms: target.ttft_degraded_ms_override ?? null,
+            },
           })),
         }),
       })
@@ -301,51 +378,112 @@ function TargetSettingsSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-5xl">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-4xl">
         <SheetHeader>
-          <SheetTitle>监控渠道配置</SheetTitle>
-          <SheetDescription>阈值按渠道独立生效，退出配置的历史渠道仅保留查看。</SheetDescription>
+          <SheetTitle>健康监控配置</SheetTitle>
+          <SheetDescription>全局默认值统一生效，单渠道开启覆写后使用自定义值。</SheetDescription>
         </SheetHeader>
-        <div className="mt-5 space-y-3">
-          {draft.length === 0 ? (
-            <div className="rounded-md border border-dashed border-border py-16 text-center text-sm text-muted-foreground">
-              暂无下游渠道
-            </div>
-          ) : draft.map((target) => (
-            <div key={target.id} className={cn("border-b border-border pb-4", target.retired_at && "opacity-60")}>
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{target.name}</p>
-                  <p className="truncate text-[11px] text-muted-foreground">
-                    #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"}
-                  </p>
+        <div className="mt-5 space-y-6">
+          {defaults ? (
+            <section className="border-b border-border pb-5">
+              <div className="mb-3 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-medium">全局默认值</h3>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">{draft.filter((target) => !target.retired_at && !targetHasOverride(target)).length} 个渠道跟随默认值</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  {target.retired_at ? <Badge variant="outline">历史渠道</Badge> : null}
-                  <Switch
-                    checked={target.enabled}
-                    disabled={Boolean(target.retired_at)}
-                    onCheckedChange={(enabled) => update(target.id, { enabled })}
-                    aria-label={`${target.name} 监控开关`}
-                  />
-                </div>
+                <Badge variant="outline">默认</Badge>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-                <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => update(target.id, { backfill_delay_seconds: value })} />
-                <NumberField label="样本过期（秒）" value={target.stale_after_seconds} onChange={(value) => update(target.id, { stale_after_seconds: value })} />
-                <NumberField label="降级可用率" value={target.availability_degraded} step="0.01" onChange={(value) => update(target.id, { availability_degraded: value })} />
-                <NumberField label="故障可用率" value={target.availability_open} step="0.01" onChange={(value) => update(target.id, { availability_open: value })} />
-                <NumberField label="TTFT 阈值（ms）" value={target.ttft_degraded_ms} onChange={(value) => update(target.id, { ttft_degraded_ms: value })} />
-                <div className="space-y-1">
-                  <Label className="text-[11px] text-muted-foreground">远端状态</Label>
-                  <div className="flex h-8 items-center text-xs">{target.remote_status === 1 ? "启用" : "停用"}</div>
-                </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                <NumberField label="上游补全延迟（秒）" value={defaults.backfill_delay_seconds} onChange={(value) => updateDefault("backfill_delay_seconds", value)} />
+                <NumberField label="样本过期（秒）" value={defaults.stale_after_seconds} onChange={(value) => updateDefault("stale_after_seconds", value)} />
+                <NumberField label="降级可用率" value={defaults.availability_degraded} step="0.01" onChange={(value) => updateDefault("availability_degraded", value)} />
+                <NumberField label="故障可用率" value={defaults.availability_open} step="0.01" onChange={(value) => updateDefault("availability_open", value)} />
+                <NumberField label="TTFT 阈值（ms）" value={defaults.ttft_degraded_ms} onChange={(value) => updateDefault("ttft_degraded_ms", value)} />
               </div>
+            </section>
+          ) : null}
+          <section>
+            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-sm font-medium">渠道覆写</h3>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{draft.filter((target) => target.retired_at == null).length} 个当前渠道</p>
+              </div>
+              <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索渠道" className="h-8 w-full text-xs sm:w-48" />
             </div>
-          ))}
+            <div className="divide-y divide-border border-y border-border">
+              {draft.filter((target) => {
+                if (!search.trim()) return true
+                const query = search.trim().toLowerCase()
+                return target.name.toLowerCase().includes(query) ||
+                  target.upstream_channel_name?.toLowerCase().includes(query) ||
+                  target.upstream_key_name?.toLowerCase().includes(query)
+              }).map((target) => {
+                const overridden = targetHasOverride(target)
+                const expanded = expandedId === target.id
+                return (
+                  <Collapsible key={target.id} open={expanded} onOpenChange={(value) => setExpandedId(value ? target.id : null)}>
+                    <div className={cn("py-3", target.retired_at && "opacity-60")}>
+                      <div className="flex items-center gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <p className="truncate text-sm font-medium">{target.name}</p>
+                            {target.retired_at ? <Badge variant="outline" className="shrink-0 text-[10px]">历史</Badge> : null}
+                            <Badge variant="outline" className={cn("shrink-0 text-[10px]", overridden && "border-warning/30 bg-warning/10 text-warning")}>
+                              {overridden ? "已覆写" : "跟随全局"}
+                            </Badge>
+                          </div>
+                          <p className="truncate text-[11px] text-muted-foreground">
+                            #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"}
+                          </p>
+                        </div>
+                        <Switch
+                          checked={target.enabled}
+                          disabled={Boolean(target.retired_at)}
+                          onCheckedChange={(enabled) => update(target.id, { enabled })}
+                          aria-label={`${target.name} 监控开关`}
+                        />
+                        <CollapsibleTrigger asChild>
+                          <Button variant="ghost" size="icon" className="size-8" aria-label={`${target.name} 配置`}>
+                            <ChevronDown className={cn("size-4 transition-transform", expanded && "rotate-180")} />
+                          </Button>
+                        </CollapsibleTrigger>
+                      </div>
+                      <CollapsibleContent>
+                        <div className="mt-3 border-l-2 border-border pl-4">
+                          <div className="mb-3 flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2 text-xs">
+                              <Switch checked={overridden} disabled={Boolean(target.retired_at)} onCheckedChange={(value) => setOverride(target.id, value)} aria-label={`${target.name} 覆写开关`} />
+                              <span>覆写此渠道</span>
+                            </div>
+                            {overridden ? (
+                              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setOverride(target.id, false)}>
+                                <RotateCcw className="size-3.5" />
+                                恢复全局
+                              </Button>
+                            ) : null}
+                          </div>
+                          {overridden ? (
+                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                              <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => updateOverride(target.id, "backfill_delay_seconds", value)} />
+                              <NumberField label="样本过期（秒）" value={target.stale_after_seconds} onChange={(value) => updateOverride(target.id, "stale_after_seconds", value)} />
+                              <NumberField label="降级可用率" value={target.availability_degraded} step="0.01" onChange={(value) => updateOverride(target.id, "availability_degraded", value)} />
+                              <NumberField label="故障可用率" value={target.availability_open} step="0.01" onChange={(value) => updateOverride(target.id, "availability_open", value)} />
+                              <NumberField label="TTFT 阈值（ms）" value={target.ttft_degraded_ms} onChange={(value) => updateOverride(target.id, "ttft_degraded_ms", value)} />
+                            </div>
+                          ) : (
+                            <p className="text-xs text-muted-foreground">当前使用全局默认值</p>
+                          )}
+                        </div>
+                      </CollapsibleContent>
+                    </div>
+                  </Collapsible>
+                )
+              })}
+            </div>
+          </section>
         </div>
         <SheetFooter className="mt-5 border-t border-border pt-4">
-          <Button onClick={() => void save()} disabled={saving || draft.length === 0}>
+          <Button onClick={() => void save()} disabled={saving || !defaults || draft.length === 0}>
             {saving ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
             保存配置
           </Button>
@@ -504,6 +642,7 @@ export default function HealthPage() {
   const [stateFilter, setStateFilter] = useState<HealthState | "all">("all")
   const [collecting, setCollecting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null)
   const [selected, setSelected] = useState<HealthChannelOverview | null>(null)
   const overview = useHealthOverview(window)
 
@@ -537,8 +676,8 @@ export default function HealthPage() {
 
   async function syncTargets() {
     try {
-      await apiFetch<HealthTarget[]>("/health/targets?sync=true")
-      overview.refetch()
+      const settings = await apiFetch<HealthSettings>("/health/settings?sync=true")
+      setHealthSettings(settings)
       setSettingsOpen(true)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "同步渠道失败")
@@ -709,7 +848,7 @@ export default function HealthPage() {
       <TargetSettingsSheet
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
-        targets={(overview.data?.channels ?? []).map((channel) => channel.target)}
+        settings={healthSettings}
         onSaved={overview.refetch}
       />
       <ChannelDetailSheet
