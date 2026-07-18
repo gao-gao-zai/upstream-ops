@@ -375,6 +375,9 @@ type HealthTarget struct {
 	AvailabilityOpenOverride     *float64   `gorm:"default:null" json:"availability_open_override,omitempty"`
 	TTFTDegradedMSOverride       *int64     `gorm:"default:null" json:"ttft_degraded_ms_override,omitempty"`
 	PollIntervalSecondsOverride  *int       `gorm:"default:null" json:"poll_interval_seconds_override,omitempty"`
+	AutoBackfillEnabled          bool       `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
+	BackfillModel                string     `gorm:"size:256;not null;default:''" json:"backfill_model"`
+	BackfillAPIFormat            string     `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
 	UpstreamChannelID            uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
 	UpstreamChannelName          string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
 	UpstreamKeyID                int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`

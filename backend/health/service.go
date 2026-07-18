@@ -35,6 +35,7 @@ type downstreamSource interface {
 
 type upstreamUsageSource interface {
 	GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error)
+	ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error)
 }
 
 type Service struct {
@@ -281,7 +282,11 @@ func calculateOutputSpeed(observation *storage.HealthObservation) {
 		return
 	}
 	duration := *observation.TotalLatencyMS
-	observation.OutputDurationMS = &duration
+	if observation.OutputDurationMS != nil && *observation.OutputDurationMS > 0 {
+		duration = *observation.OutputDurationMS
+	} else {
+		observation.OutputDurationMS = &duration
+	}
 	value := float64(*observation.CompletionTokens) / (float64(duration) / 1000)
 	observation.OutputTPS = &value
 	observation.OutputTPSEstimated = true
@@ -303,7 +308,8 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 	grouped := make(map[uint][]storage.HealthObservation)
 	for _, observation := range pending {
 		target, ok := targetByID[observation.TargetID]
-		if !ok || observation.StartedAt.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
+		if !ok || !target.AutoBackfillEnabled ||
+			observation.StartedAt.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
 			continue
 		}
 		grouped[target.ID] = append(grouped[target.ID], observation)
@@ -428,13 +434,11 @@ func mergeUpstreamRecord(observation *storage.HealthObservation, record connecto
 }
 
 func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.HealthTarget, now time.Time) error {
-	shared, err := s.sharedKeyCounts(targets)
-	if err != nil {
-		return err
-	}
+	var firstErr error
 	for _, target := range targets {
-		if target.UpstreamChannelID == 0 || target.UpstreamKeyID == 0 ||
-			shared[[2]int64{int64(target.UpstreamChannelID), target.UpstreamKeyID}] > 1 {
+		if !target.AutoBackfillEnabled || target.UpstreamChannelID == 0 || target.UpstreamKeyID == 0 ||
+			strings.TrimSpace(target.BackfillModel) == "" ||
+			!connector.ValidHealthProbeAPIFormat(target.BackfillAPIFormat) {
 			continue
 		}
 		latestDownstream, latestErr := s.repo.LatestObservation(target.ID, "downstream")
@@ -444,33 +448,56 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		if latestErr != nil && !errors.Is(latestErr, gorm.ErrRecordNotFound) {
 			return latestErr
 		}
-		start := now.Add(-10 * time.Minute)
-		if latestAny, latestAnyErr := s.repo.LatestObservation(target.ID, ""); latestAnyErr == nil && latestAny.StartedAt.After(start) {
-			start = latestAny.StartedAt.Add(-time.Minute)
+		interval := target.PollIntervalSeconds
+		if interval <= 0 {
+			interval = 30
 		}
-		usage, usageErr := s.upstream.GetMarginUsage(ctx, target.UpstreamChannelID, connector.MarginUsageQuery{
-			Start: start, End: now, KeyID: target.UpstreamKeyID,
-		})
-		if usageErr != nil || usage == nil || len(usage.Records) == 0 {
+		latestUpstream, latestUpstreamErr := s.repo.LatestObservation(target.ID, "upstream")
+		if latestUpstreamErr == nil && latestUpstream.StartedAt.After(now.Add(-time.Duration(interval)*time.Second)) {
 			continue
 		}
-		observations := make([]storage.HealthObservation, 0, len(usage.Records))
-		for _, record := range usage.Records {
-			prompt, completion, cache := record.PromptTokens, record.CompletionTokens, record.CacheTokens
-			observations = append(observations, storage.HealthObservation{
-				TargetID: target.ID, Source: "upstream", SourceRecordID: strconv.FormatInt(record.RemoteID, 10),
-				DownstreamChannelID: target.DownstreamChannelID, UpstreamChannelID: target.UpstreamChannelID,
-				UpstreamKeyID: target.UpstreamKeyID, UpstreamRecordID: record.RemoteID, ChannelName: target.Name,
-				ModelName: record.ModelName, Success: true, StartedAt: record.CreatedAt,
-				PromptTokens: &prompt, CompletionTokens: &completion, CacheTokens: &cache,
-				ReconcileStatus: "complete", MatchConfidence: "upstream_only", CollectedAt: now,
-			})
+		if latestUpstreamErr != nil && !errors.Is(latestUpstreamErr, gorm.ErrRecordNotFound) {
+			return latestUpstreamErr
 		}
-		if _, err := s.repo.UpsertObservations(observations); err != nil {
+		probe, probeErr := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, connector.HealthProbeRequest{
+			Model: target.BackfillModel, APIFormat: target.BackfillAPIFormat,
+		})
+		if probeErr != nil {
+			if firstErr == nil {
+				firstErr = probeErr
+			}
+			if s.log != nil {
+				s.log.Warn("health active backfill probe failed", "target_id", target.ID, "err", probeErr)
+			}
+			continue
+		}
+		if probe == nil {
+			continue
+		}
+		startedAt := probe.StartedAt
+		if startedAt.IsZero() {
+			startedAt = now
+		}
+		observation := storage.HealthObservation{
+			TargetID: target.ID, Source: "upstream",
+			SourceRecordID:      fmt.Sprintf("probe:%d", startedAt.UnixNano()),
+			DownstreamChannelID: target.DownstreamChannelID, UpstreamChannelID: target.UpstreamChannelID,
+			UpstreamKeyID: target.UpstreamKeyID, ChannelName: target.Name, ModelName: target.BackfillModel,
+			Success: probe.Success, StatusCode: probe.StatusCode, ErrorMessage: strings.TrimSpace(probe.ErrorMessage),
+			StartedAt: startedAt, FirstTokenMS: probe.FirstTokenMS, TotalLatencyMS: probe.TotalLatencyMS,
+			OutputDurationMS: probe.OutputDurationMS, PromptTokens: probe.PromptTokens,
+			CompletionTokens: probe.CompletionTokens, ReconcileStatus: "complete",
+			MatchConfidence: "active_probe", CollectedAt: now,
+		}
+		if !observation.Success {
+			observation.ErrorClass = classifyError(observation.StatusCode, observation.ErrorMessage)
+		}
+		calculateOutputSpeed(&observation)
+		if _, err := s.repo.UpsertObservations([]storage.HealthObservation{observation}); err != nil {
 			return err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Service) sharedKeyCounts(targets []storage.HealthTarget) (map[[2]int64]int, error) {

@@ -522,6 +522,11 @@ export interface HealthTargetOverrides {
   poll_interval_seconds?: number | null
 }
 
+export type HealthBackfillAPIFormat =
+  | "openai_chat"
+  | "openai_responses"
+  | "anthropic_messages"
+
 export interface HealthTarget {
   id: number
   downstream_id: number
@@ -541,6 +546,9 @@ export interface HealthTarget {
   availability_open_override?: number | null
   ttft_degraded_ms_override?: number | null
   poll_interval_seconds_override?: number | null
+  auto_backfill_enabled: boolean
+  backfill_model: string
+  backfill_api_format: HealthBackfillAPIFormat | ""
   upstream_channel_id: number
   upstream_channel_name?: string
   upstream_key_id: number

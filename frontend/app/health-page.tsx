@@ -40,6 +40,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
 import type {
   HealthChannelOverview,
+  HealthBackfillAPIFormat,
   HealthGroupOverview,
   HealthObservation,
   HealthSettings,
@@ -601,6 +602,9 @@ function TargetSettingsSheet({
           channels: draft.filter((target) => !target.retired_at).map((target) => ({
             id: target.id,
             enabled: target.enabled,
+            auto_backfill_enabled: target.auto_backfill_enabled,
+            backfill_model: target.backfill_model,
+            backfill_api_format: target.backfill_api_format,
             overrides: {
               backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
               stale_after_seconds: target.stale_after_seconds_override ?? null,
@@ -678,6 +682,9 @@ function TargetSettingsSheet({
                             <Badge variant="outline" className={cn("shrink-0 text-[10px]", overridden && "border-warning/30 bg-warning/10 text-warning")}>
                               {overridden ? "已覆写" : "跟随全局"}
                             </Badge>
+                            {target.auto_backfill_enabled ? (
+                              <Badge variant="outline" className="shrink-0 border-primary/30 bg-primary/10 text-[10px] text-primary">自动补全</Badge>
+                            ) : null}
                           </div>
                           <p className="truncate text-[11px] text-muted-foreground">
                             #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"} · {pollInterval(target.poll_interval_seconds)}
@@ -696,7 +703,7 @@ function TargetSettingsSheet({
                         </CollapsibleTrigger>
                       </div>
                       <CollapsibleContent>
-                        <div className="mt-3 border-l-2 border-border pl-4">
+                        <div className="mt-3 space-y-4 border-l-2 border-border pl-4">
                           <div className="mb-3 flex items-center justify-between gap-3">
                             <div className="flex items-center gap-2 text-xs">
                               <Switch checked={overridden} disabled={Boolean(target.retired_at)} onCheckedChange={(value) => setOverride(target.id, value)} aria-label={`${target.name} 覆写开关`} />
@@ -721,6 +728,56 @@ function TargetSettingsSheet({
                           ) : (
                             <p className="text-xs text-muted-foreground">当前使用全局默认值</p>
                           )}
+                          <div className="border-t border-border pt-4">
+                            <div className="flex items-center justify-between gap-3">
+                              <div>
+                                <Label className="text-xs font-medium">缺失数据自动补全</Label>
+                                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                                  {target.upstream_channel_id && target.upstream_key_id
+                                    ? "下游超过补全延迟无数据时，使用绑定 Key 发起流式探测"
+                                    : "需先绑定上游渠道和 API Key"}
+                                </p>
+                              </div>
+                              <Switch
+                                checked={target.auto_backfill_enabled}
+                                disabled={Boolean(target.retired_at) || !target.upstream_channel_id || !target.upstream_key_id}
+                                onCheckedChange={(enabled) => update(target.id, {
+                                  auto_backfill_enabled: enabled,
+                                  backfill_api_format: enabled && !target.backfill_api_format ? "openai_chat" : target.backfill_api_format,
+                                })}
+                                aria-label={`${target.name} 自动补全开关`}
+                              />
+                            </div>
+                            {target.auto_backfill_enabled ? (
+                              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                                <div className="space-y-1">
+                                  <Label className="text-[11px] text-muted-foreground">探测模型</Label>
+                                  <Input
+                                    value={target.backfill_model}
+                                    onChange={(event) => update(target.id, { backfill_model: event.target.value })}
+                                    placeholder="例如 gpt-4.1-mini"
+                                    className="h-8 text-xs"
+                                  />
+                                </div>
+                                <div className="space-y-1">
+                                  <Label className="text-[11px] text-muted-foreground">API 格式</Label>
+                                  <Select
+                                    value={target.backfill_api_format || "openai_chat"}
+                                    onValueChange={(value) => update(target.id, { backfill_api_format: value as HealthBackfillAPIFormat })}
+                                  >
+                                    <SelectTrigger className="h-8 text-xs">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
+                                      <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
+                                      <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
                       </CollapsibleContent>
                     </div>

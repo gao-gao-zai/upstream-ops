@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -23,9 +25,12 @@ type healthTargetUpdateInput struct {
 }
 
 type healthSettingsChannelInput struct {
-	ID        uint                          `json:"id" binding:"required"`
-	Enabled   bool                          `json:"enabled"`
-	Overrides storage.HealthTargetOverrides `json:"overrides"`
+	ID                  uint                          `json:"id" binding:"required"`
+	Enabled             bool                          `json:"enabled"`
+	Overrides           storage.HealthTargetOverrides `json:"overrides"`
+	AutoBackfillEnabled bool                          `json:"auto_backfill_enabled"`
+	BackfillModel       string                        `json:"backfill_model"`
+	BackfillAPIFormat   string                        `json:"backfill_api_format"`
 }
 
 func validateHealthSettings(settings storage.HealthSettings, overrides storage.HealthTargetOverrides) error {
@@ -58,6 +63,22 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 	}
 	if degraded <= 0 || degraded > 1 || open <= 0 || open >= degraded {
 		return errors.New("渠道覆写的可用率阈值无效")
+	}
+	return nil
+}
+
+func validateHealthBackfill(target storage.HealthTarget, input healthSettingsChannelInput) error {
+	if !input.AutoBackfillEnabled {
+		return nil
+	}
+	if target.UpstreamChannelID == 0 || target.UpstreamKeyID == 0 {
+		return errors.New("启用自动补全前必须先绑定上游渠道和 API Key")
+	}
+	if strings.TrimSpace(input.BackfillModel) == "" {
+		return errors.New("启用自动补全时必须填写探测模型")
+	}
+	if !connector.ValidHealthProbeAPIFormat(input.BackfillAPIFormat) {
+		return errors.New("自动补全 API 格式无效")
 	}
 	return nil
 }
@@ -105,13 +126,34 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		updates := make([]storage.HealthTargetSettingsUpdate, 0, len(input.Channels))
+		targets, err := d.HealthSvc.Targets(true)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		targetByID := make(map[uint]storage.HealthTarget, len(targets))
+		for _, target := range targets {
+			targetByID[target.ID] = target
+		}
 		for _, channel := range input.Channels {
 			if err := validateHealthSettings(input.Defaults, channel.Overrides); err != nil {
 				fail(c, http.StatusBadRequest, err)
 				return
 			}
+			target, ok := targetByID[channel.ID]
+			if !ok {
+				fail(c, http.StatusNotFound, gorm.ErrRecordNotFound)
+				return
+			}
+			if err := validateHealthBackfill(target, channel); err != nil {
+				fail(c, http.StatusBadRequest, err)
+				return
+			}
 			updates = append(updates, storage.HealthTargetSettingsUpdate{
 				ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
+				AutoBackfillEnabled: channel.AutoBackfillEnabled,
+				BackfillModel:       strings.TrimSpace(channel.BackfillModel),
+				BackfillAPIFormat:   strings.TrimSpace(channel.BackfillAPIFormat),
 			})
 		}
 		if err := d.HealthSvc.UpdateSettings(input.Defaults, updates); err != nil {

@@ -390,6 +390,38 @@ type MarginUsageProvider interface {
 	GetMarginUsage(ctx context.Context, channel *Channel, session *AuthSession, query MarginUsageQuery) (*MarginUsageResult, error)
 }
 
+const (
+	HealthProbeAPIFormatOpenAIChat        = "openai_chat"
+	HealthProbeAPIFormatOpenAIResponses   = "openai_responses"
+	HealthProbeAPIFormatAnthropicMessages = "anthropic_messages"
+)
+
+func ValidHealthProbeAPIFormat(value string) bool {
+	switch strings.TrimSpace(value) {
+	case HealthProbeAPIFormatOpenAIChat, HealthProbeAPIFormatOpenAIResponses, HealthProbeAPIFormatAnthropicMessages:
+		return true
+	default:
+		return false
+	}
+}
+
+type HealthProbeRequest struct {
+	Model     string
+	APIFormat string
+}
+
+type HealthProbeResult struct {
+	StartedAt        time.Time
+	StatusCode       int
+	Success          bool
+	FirstTokenMS     *int64
+	TotalLatencyMS   *int64
+	OutputDurationMS *int64
+	PromptTokens     *int64
+	CompletionTokens *int64
+	ErrorMessage     string
+}
+
 type HTTPConfig struct {
 	Timeout   time.Duration
 	UserAgent string

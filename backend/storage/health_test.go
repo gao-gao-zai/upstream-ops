@@ -183,6 +183,43 @@ func TestHealthSyncKeepsDisabledTargetDisabled(t *testing.T) {
 	}
 }
 
+func TestHealthAutoBackfillDefaultsDisabledAndSurvivesSync(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "backfill", RemoteStatus: 1,
+		UpstreamChannelID: 2, UpstreamKeyID: 20,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets[0].AutoBackfillEnabled {
+		t.Fatal("new target auto backfill should default to disabled")
+	}
+	if err := repo.UpdateSettings(HealthSettings{}, []HealthTargetSettingsUpdate{{
+		ID: targets[0].ID, Enabled: true, AutoBackfillEnabled: true,
+		BackfillModel: " probe-model ", BackfillAPIFormat: "openai_chat",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "backfill renamed", RemoteStatus: 1,
+		UpstreamChannelID: 2, UpstreamKeyID: 20,
+	}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.AutoBackfillEnabled || got.BackfillModel != "probe-model" || got.BackfillAPIFormat != "openai_chat" {
+		t.Fatalf("auto backfill config = %#v", got)
+	}
+}
+
 func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 	repo := openHealthTestDB(t)
 	now := time.Now()

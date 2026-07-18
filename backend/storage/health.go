@@ -182,6 +182,9 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.AvailabilityOpenOverride = current.AvailabilityOpenOverride
 				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
 				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
+				target.AutoBackfillEnabled = current.AutoBackfillEnabled
+				target.BackfillModel = current.BackfillModel
+				target.BackfillAPIFormat = current.BackfillAPIFormat
 				target.LastCollectedAt = current.LastCollectedAt
 				target.CreatedAt = current.CreatedAt
 			} else {
@@ -262,9 +265,12 @@ type HealthTargetUpdate struct {
 }
 
 type HealthTargetSettingsUpdate struct {
-	ID        uint
-	Enabled   bool
-	Overrides HealthTargetOverrides
+	ID                  uint
+	Enabled             bool
+	Overrides           HealthTargetOverrides
+	AutoBackfillEnabled bool
+	BackfillModel       string
+	BackfillAPIFormat   string
 }
 
 func intOverride(defaultValue int, override *int) int {
@@ -316,6 +322,9 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 		for _, target := range targets {
 			if update, ok := byID[target.ID]; ok {
 				target.Enabled = update.Enabled
+				target.AutoBackfillEnabled = update.AutoBackfillEnabled
+				target.BackfillModel = strings.TrimSpace(update.BackfillModel)
+				target.BackfillAPIFormat = strings.TrimSpace(update.BackfillAPIFormat)
 				target.BackfillDelaySecondsOverride = update.Overrides.BackfillDelaySeconds
 				target.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
 				target.AvailabilityDegradedOverride = update.Overrides.AvailabilityDegraded
@@ -332,6 +341,9 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 
 			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
 				"enabled":                         target.Enabled,
+				"auto_backfill_enabled":           target.AutoBackfillEnabled,
+				"backfill_model":                  target.BackfillModel,
+				"backfill_api_format":             target.BackfillAPIFormat,
 				"backfill_delay_seconds":          target.BackfillDelaySeconds,
 				"stale_after_seconds":             target.StaleAfterSeconds,
 				"availability_degraded":           target.AvailabilityDegraded,

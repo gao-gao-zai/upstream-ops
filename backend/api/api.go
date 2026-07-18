@@ -53,6 +53,7 @@ type channelService interface {
 	DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error
 	RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error)
 	GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error)
+	ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error)
 }
 
 type marginService interface {
