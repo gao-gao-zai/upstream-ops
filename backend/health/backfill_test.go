@@ -159,6 +159,25 @@ func TestProbeWithRetryIgnoresOneTransientFailure(t *testing.T) {
 	}
 }
 
+func TestProbeWithRetryStopsAfterThreeTransientFailures(t *testing.T) {
+	upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
+		{StatusCode: 503, Success: false},
+		{StatusCode: 502, Success: false},
+		{StatusCode: 504, Success: false},
+	}}
+	service := &Service{upstream: upstream}
+
+	result, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
+		UpstreamChannelID: 1, UpstreamKeyID: 2,
+	}, connector.HealthProbeRequest{Model: "probe", APIFormat: connector.HealthProbeAPIFormatOpenAIChat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || result.StatusCode != 504 || upstream.probeCalls != 3 {
+		t.Fatalf("result = %#v, probe calls = %d", result, upstream.probeCalls)
+	}
+}
+
 func TestSettingsIncludesDownstreamGroups(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now()

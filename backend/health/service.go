@@ -25,6 +25,7 @@ const (
 	initialLookback          = time.Hour
 	matchWindow              = 2 * time.Minute
 	minimumStatisticalSample = 20
+	probeMaxAttempts         = 3
 )
 
 type downstreamSource interface {
@@ -546,18 +547,26 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 }
 
 func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
-	result, err := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
-	if err != nil || result == nil || result.Success || !retryableProbeFailure(result) {
-		return result, err
+	var result *connector.HealthProbeResult
+	var err error
+	for attempt := 0; attempt < probeMaxAttempts; attempt++ {
+		result, err = s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+		if err != nil || result == nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
+			return result, err
+		}
+		delay := 300 * time.Millisecond
+		if attempt > 0 {
+			delay = time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return result, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	timer := time.NewTimer(300 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return result, ctx.Err()
-	case <-timer.C:
-	}
-	return s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+	return result, err
 }
 
 func retryableProbeFailure(result *connector.HealthProbeResult) bool {
