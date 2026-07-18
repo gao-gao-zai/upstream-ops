@@ -353,7 +353,8 @@ func setDefaults(v *viper.Viper) {
 	// CLAUDE.md 默认建议：余额 15 分钟，倍率 30 分钟。
 	v.SetDefault("scheduler.balanceCron", "37 */15 * * * *")
 	v.SetDefault("scheduler.rateCron", "13 */30 * * * *")
-	v.SetDefault("scheduler.healthCollectCron", "7/30 * * * * *")
+	// 健康采集作为目标级轮询的最小 tick，具体渠道间隔由 health_settings 控制。
+	v.SetDefault("scheduler.healthCollectCron", "7/10 * * * * *")
 	v.SetDefault("scheduler.marginCollectCron", "47 */15 * * * *")
 	v.SetDefault("scheduler.marginSettleCron", "0 15 * * * *")
 	v.SetDefault("scheduler.marginReconcileCron", "0 30 0 * * *")

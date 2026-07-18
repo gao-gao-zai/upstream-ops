@@ -339,6 +339,7 @@ type HealthSettings struct {
 	AvailabilityDegraded float64 `gorm:"not null;default:0.95" json:"availability_degraded"`
 	AvailabilityOpen     float64 `gorm:"not null;default:0.80" json:"availability_open"`
 	TTFTDegradedMS       int64   `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	PollIntervalSeconds  int     `gorm:"not null;default:30" json:"poll_interval_seconds"`
 }
 
 func (HealthSettings) TableName() string { return "health_settings" }
@@ -349,6 +350,7 @@ type HealthTargetOverrides struct {
 	AvailabilityDegraded *float64 `json:"availability_degraded,omitempty"`
 	AvailabilityOpen     *float64 `json:"availability_open,omitempty"`
 	TTFTDegradedMS       *int64   `json:"ttft_degraded_ms,omitempty"`
+	PollIntervalSeconds  *int     `json:"poll_interval_seconds,omitempty"`
 }
 
 // HealthTarget is the durable monitoring identity for a downstream channel.
@@ -365,17 +367,20 @@ type HealthTarget struct {
 	AvailabilityDegraded         float64    `gorm:"not null;default:0.95" json:"availability_degraded"`
 	AvailabilityOpen             float64    `gorm:"not null;default:0.80" json:"availability_open"`
 	TTFTDegradedMS               int64      `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	PollIntervalSeconds          int        `gorm:"not null;default:30" json:"poll_interval_seconds"`
 	BackfillDelaySecondsOverride *int       `gorm:"default:null" json:"backfill_delay_seconds_override,omitempty"`
 	StaleAfterSecondsOverride    *int       `gorm:"default:null" json:"stale_after_seconds_override,omitempty"`
 	AvailabilityDegradedOverride *float64   `gorm:"default:null" json:"availability_degraded_override,omitempty"`
 	AvailabilityOpenOverride     *float64   `gorm:"default:null" json:"availability_open_override,omitempty"`
 	TTFTDegradedMSOverride       *int64     `gorm:"default:null" json:"ttft_degraded_ms_override,omitempty"`
+	PollIntervalSecondsOverride  *int       `gorm:"default:null" json:"poll_interval_seconds_override,omitempty"`
 	UpstreamChannelID            uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
 	UpstreamChannelName          string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
 	UpstreamKeyID                int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
 	UpstreamKeyName              string     `gorm:"size:256" json:"upstream_key_name,omitempty"`
 	UpstreamGroup                string     `gorm:"size:256" json:"upstream_group,omitempty"`
 	LastSeenAt                   time.Time  `gorm:"not null;index" json:"last_seen_at"`
+	LastCollectedAt              *time.Time `gorm:"index" json:"last_collected_at,omitempty"`
 	RetiredAt                    *time.Time `gorm:"index" json:"retired_at,omitempty"`
 	CreatedAt                    time.Time  `json:"created_at"`
 	UpdatedAt                    time.Time  `json:"updated_at"`

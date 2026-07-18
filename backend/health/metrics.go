@@ -1,6 +1,7 @@
 package health
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -135,6 +136,27 @@ type ChannelOverview struct {
 	DownstreamFailureMatched int                  `json:"downstream_failure_matched"`
 }
 
+type GroupOverview struct {
+	Key                    string              `json:"key"`
+	Name                   string              `json:"name"`
+	UpstreamChannelID      uint                `json:"upstream_channel_id"`
+	UpstreamChannelName    string              `json:"upstream_channel_name,omitempty"`
+	State                  storage.HealthState `json:"state"`
+	Reason                 string              `json:"reason,omitempty"`
+	ObservedAt             *time.Time          `json:"observed_at,omitempty"`
+	ChannelCount           int                 `json:"channel_count"`
+	EnabledChannelCount    int                 `json:"enabled_channel_count"`
+	Healthy                int                 `json:"healthy"`
+	Degraded               int                 `json:"degraded"`
+	Open                   int                 `json:"open"`
+	HalfOpen               int                 `json:"half_open"`
+	Unknown                int                 `json:"unknown"`
+	ManualOff              int                 `json:"manual_off"`
+	PollIntervalMinSeconds int                 `json:"poll_interval_min_seconds"`
+	PollIntervalMaxSeconds int                 `json:"poll_interval_max_seconds"`
+	Metrics                Metrics             `json:"metrics"`
+}
+
 type SettingsView struct {
 	Defaults storage.HealthSettings `json:"defaults"`
 	Targets  []storage.HealthTarget `json:"targets"`
@@ -155,6 +177,7 @@ type Overview struct {
 	Start    time.Time         `json:"start"`
 	End      time.Time         `json:"end"`
 	Summary  OverviewSummary   `json:"summary"`
+	Groups   []GroupOverview   `json:"groups"`
 	Channels []ChannelOverview `json:"channels"`
 	Trend    []TrendPoint      `json:"trend"`
 }
@@ -182,6 +205,8 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
 	}
 	result := &Overview{Start: start, End: end}
+	groupRows := make(map[string]*GroupOverview)
+	groupObservations := make(map[string][]storage.HealthObservation)
 	overall := make([]storage.HealthObservation, 0, len(observations))
 	for _, target := range targets {
 		rows := preferredObservations(byTarget[target.ID])
@@ -198,6 +223,51 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 			}
 		}
 		result.Channels = append(result.Channels, channel)
+		if target.RetiredAt == nil {
+			key := healthGroupKey(target)
+			group := groupRows[key]
+			if group == nil {
+				group = &GroupOverview{
+					Key: key, Name: healthGroupName(target),
+					UpstreamChannelID: target.UpstreamChannelID, UpstreamChannelName: target.UpstreamChannelName,
+					State:                  storage.HealthStateUnknown,
+					PollIntervalMinSeconds: target.PollIntervalSeconds,
+					PollIntervalMaxSeconds: target.PollIntervalSeconds,
+				}
+				groupRows[key] = group
+			}
+			group.ChannelCount++
+			if target.PollIntervalSeconds > 0 {
+				if group.PollIntervalMinSeconds == 0 || target.PollIntervalSeconds < group.PollIntervalMinSeconds {
+					group.PollIntervalMinSeconds = target.PollIntervalSeconds
+				}
+				if target.PollIntervalSeconds > group.PollIntervalMaxSeconds {
+					group.PollIntervalMaxSeconds = target.PollIntervalSeconds
+				}
+			}
+			switch channel.State {
+			case storage.HealthStateHealthy:
+				group.Healthy++
+			case storage.HealthStateDegraded:
+				group.Degraded++
+			case storage.HealthStateOpen:
+				group.Open++
+			case storage.HealthStateHalfOpen:
+				group.HalfOpen++
+			case storage.HealthStateManualOff:
+				group.ManualOff++
+			default:
+				group.Unknown++
+			}
+			if target.Enabled {
+				group.EnabledChannelCount++
+				groupObservations[key] = append(groupObservations[key], rows...)
+				if channel.ObservedAt != nil && (group.ObservedAt == nil || group.ObservedAt.Before(*channel.ObservedAt)) {
+					observedAt := *channel.ObservedAt
+					group.ObservedAt = &observedAt
+				}
+			}
+		}
 		if target.RetiredAt == nil && target.Enabled {
 			overall = append(overall, rows...)
 			switch channel.State {
@@ -216,11 +286,49 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 			}
 		}
 	}
+	for key, group := range groupRows {
+		group.Metrics = summarize(groupObservations[key])
+		group.State, group.Reason = aggregateGroupState(group)
+		result.Groups = append(result.Groups, *group)
+	}
+	sort.Slice(result.Groups, func(i, j int) bool {
+		if result.Groups[i].UpstreamChannelName == result.Groups[j].UpstreamChannelName {
+			return result.Groups[i].Name < result.Groups[j].Name
+		}
+		return result.Groups[i].UpstreamChannelName < result.Groups[j].UpstreamChannelName
+	})
 	overallMetrics := summarize(overall)
 	result.Summary.RequestCount = overallMetrics.RequestCount
 	result.Summary.Availability = overallMetrics.Availability
 	result.Trend = buildTrend(overall, start, end)
 	return result, nil
+}
+
+func healthGroupKey(target storage.HealthTarget) string {
+	return fmt.Sprintf("%d:%s", target.UpstreamChannelID, target.UpstreamGroup)
+}
+
+func healthGroupName(target storage.HealthTarget) string {
+	if target.UpstreamGroup != "" {
+		return target.UpstreamGroup
+	}
+	return "未分组"
+}
+
+func aggregateGroupState(group *GroupOverview) (storage.HealthState, string) {
+	if group.EnabledChannelCount == 0 {
+		return storage.HealthStateManualOff, "组内没有启用监控的渠道"
+	}
+	if group.Open > 0 {
+		return storage.HealthStateOpen, "组内存在故障渠道"
+	}
+	if group.Degraded > 0 || group.HalfOpen > 0 {
+		return storage.HealthStateDegraded, "组内存在降级或恢复观察渠道"
+	}
+	if group.Unknown > 0 {
+		return storage.HealthStateUnknown, "组内存在状态未知渠道"
+	}
+	return storage.HealthStateHealthy, "组内渠道均健康"
 }
 
 func preferredObservations(rows []storage.HealthObservation) []storage.HealthObservation {

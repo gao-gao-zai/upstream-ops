@@ -117,6 +117,7 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 	}
 	overrideDelay := 15
 	overrideTTFT := int64(12000)
+	overridePoll := 60
 	if err := repo.UpdateSettings(HealthSettings{
 		BackfillDelaySeconds: 90, StaleAfterSeconds: 600,
 		AvailabilityDegraded: 0.90, AvailabilityOpen: 0.70, TTFTDegradedMS: 8000,
@@ -126,6 +127,7 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 		Overrides: HealthTargetOverrides{
 			BackfillDelaySeconds: &overrideDelay,
 			TTFTDegradedMS:       &overrideTTFT,
+			PollIntervalSeconds:  &overridePoll,
 		},
 	}}); err != nil {
 		t.Fatal(err)
@@ -137,11 +139,12 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 	}
 	if got.BackfillDelaySeconds != overrideDelay || got.StaleAfterSeconds != 600 ||
 		got.AvailabilityDegraded != 0.90 || got.AvailabilityOpen != 0.70 ||
-		got.TTFTDegradedMS != overrideTTFT {
+		got.TTFTDegradedMS != overrideTTFT || got.PollIntervalSeconds != overridePoll {
 		t.Fatalf("effective target = %#v", got)
 	}
 	if got.BackfillDelaySecondsOverride == nil || *got.BackfillDelaySecondsOverride != overrideDelay ||
-		got.TTFTDegradedMSOverride == nil || *got.TTFTDegradedMSOverride != overrideTTFT {
+		got.TTFTDegradedMSOverride == nil || *got.TTFTDegradedMSOverride != overrideTTFT ||
+		got.PollIntervalSecondsOverride == nil || *got.PollIntervalSecondsOverride != overridePoll {
 		t.Fatalf("target overrides = %#v", got)
 	}
 
@@ -158,7 +161,8 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.BackfillDelaySeconds != 30 || got.StaleAfterSeconds != 120 ||
-		got.TTFTDegradedMS != 9000 || got.BackfillDelaySecondsOverride != nil {
+		got.TTFTDegradedMS != 9000 || got.PollIntervalSeconds != 30 ||
+		got.BackfillDelaySecondsOverride != nil || got.PollIntervalSecondsOverride != nil {
 		t.Fatalf("reset target = %#v", got)
 	}
 }

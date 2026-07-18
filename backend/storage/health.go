@@ -21,6 +21,7 @@ func defaultHealthSettings() HealthSettings {
 		AvailabilityDegraded: 0.95,
 		AvailabilityOpen:     0.80,
 		TTFTDegradedMS:       8000,
+		PollIntervalSeconds:  30,
 	}
 }
 
@@ -43,6 +44,9 @@ func normalizeHealthSettings(settings *HealthSettings) {
 	}
 	if settings.TTFTDegradedMS <= 0 {
 		settings.TTFTDegradedMS = defaults.TTFTDegradedMS
+	}
+	if settings.PollIntervalSeconds <= 0 {
+		settings.PollIntervalSeconds = defaults.PollIntervalSeconds
 	}
 }
 
@@ -80,6 +84,10 @@ func (r *Health) Settings() (*HealthSettings, error) {
 				if target.TTFTDegradedMS != settings.TTFTDegradedMS {
 					value := target.TTFTDegradedMS
 					overrides["ttft_degraded_ms_override"] = &value
+				}
+				if target.PollIntervalSeconds != settings.PollIntervalSeconds {
+					value := target.PollIntervalSeconds
+					overrides["poll_interval_seconds_override"] = &value
 				}
 				if len(overrides) > 0 {
 					if err := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(overrides).Error; err != nil {
@@ -130,11 +138,14 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.AvailabilityDegraded = current.AvailabilityDegraded
 				target.AvailabilityOpen = current.AvailabilityOpen
 				target.TTFTDegradedMS = current.TTFTDegradedMS
+				target.PollIntervalSeconds = current.PollIntervalSeconds
 				target.BackfillDelaySecondsOverride = current.BackfillDelaySecondsOverride
 				target.StaleAfterSecondsOverride = current.StaleAfterSecondsOverride
 				target.AvailabilityDegradedOverride = current.AvailabilityDegradedOverride
 				target.AvailabilityOpenOverride = current.AvailabilityOpenOverride
 				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
+				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
+				target.LastCollectedAt = current.LastCollectedAt
 				target.CreatedAt = current.CreatedAt
 			} else {
 				applyHealthTargetDefaults(&target, *settings)
@@ -170,6 +181,9 @@ func applyHealthTargetDefaults(target *HealthTarget, settings HealthSettings) {
 	}
 	if target.TTFTDegradedMS <= 0 {
 		target.TTFTDegradedMS = settings.TTFTDegradedMS
+	}
+	if target.PollIntervalSeconds <= 0 {
+		target.PollIntervalSeconds = settings.PollIntervalSeconds
 	}
 }
 
@@ -230,6 +244,13 @@ func int64Override(defaultValue int64, override *int64) int64 {
 	return defaultValue
 }
 
+func intIntervalOverride(defaultValue int, override *int) int {
+	if override != nil {
+		return *override
+	}
+	return defaultValue
+}
+
 func floatOverride(defaultValue float64, override *float64) float64 {
 	if override != nil {
 		return *override
@@ -263,12 +284,14 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				target.AvailabilityDegradedOverride = update.Overrides.AvailabilityDegraded
 				target.AvailabilityOpenOverride = update.Overrides.AvailabilityOpen
 				target.TTFTDegradedMSOverride = update.Overrides.TTFTDegradedMS
+				target.PollIntervalSecondsOverride = update.Overrides.PollIntervalSeconds
 			}
 			target.BackfillDelaySeconds = intOverride(settings.BackfillDelaySeconds, target.BackfillDelaySecondsOverride)
 			target.StaleAfterSeconds = intOverride(settings.StaleAfterSeconds, target.StaleAfterSecondsOverride)
 			target.AvailabilityDegraded = floatOverride(settings.AvailabilityDegraded, target.AvailabilityDegradedOverride)
 			target.AvailabilityOpen = floatOverride(settings.AvailabilityOpen, target.AvailabilityOpenOverride)
 			target.TTFTDegradedMS = int64Override(settings.TTFTDegradedMS, target.TTFTDegradedMSOverride)
+			target.PollIntervalSeconds = intIntervalOverride(settings.PollIntervalSeconds, target.PollIntervalSecondsOverride)
 
 			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
 				"enabled":                         target.Enabled,
@@ -277,11 +300,13 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				"availability_degraded":           target.AvailabilityDegraded,
 				"availability_open":               target.AvailabilityOpen,
 				"ttft_degraded_ms":                target.TTFTDegradedMS,
+				"poll_interval_seconds":           target.PollIntervalSeconds,
 				"backfill_delay_seconds_override": target.BackfillDelaySecondsOverride,
 				"stale_after_seconds_override":    target.StaleAfterSecondsOverride,
 				"availability_degraded_override":  target.AvailabilityDegradedOverride,
 				"availability_open_override":      target.AvailabilityOpenOverride,
 				"ttft_degraded_ms_override":       target.TTFTDegradedMSOverride,
+				"poll_interval_seconds_override":  target.PollIntervalSecondsOverride,
 			})
 			if result.Error != nil {
 				return result.Error
@@ -331,6 +356,13 @@ func (r *Health) UpdateTargets(updates []HealthTargetUpdate) error {
 		}
 		return nil
 	})
+}
+
+func (r *Health) MarkTargetsCollected(targetIDs []uint, at time.Time) error {
+	if len(targetIDs) == 0 {
+		return nil
+	}
+	return r.db.Model(&HealthTarget{}).Where("id IN ?", targetIDs).Update("last_collected_at", at).Error
 }
 
 func (r *Health) CollectionStart(downstreamID uint, fallback time.Time) (time.Time, error) {

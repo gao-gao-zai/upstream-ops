@@ -32,6 +32,9 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 	if settings.BackfillDelaySeconds <= 0 || settings.StaleAfterSeconds <= 0 || settings.TTFTDegradedMS <= 0 {
 		return errors.New("时间和 TTFT 阈值必须大于 0")
 	}
+	if settings.PollIntervalSeconds < 10 || settings.PollIntervalSeconds > 3600 {
+		return errors.New("轮询间隔必须在 10 秒到 1 小时之间")
+	}
 	if settings.AvailabilityDegraded <= 0 || settings.AvailabilityDegraded > 1 ||
 		settings.AvailabilityOpen <= 0 || settings.AvailabilityOpen >= settings.AvailabilityDegraded {
 		return errors.New("可用率阈值无效")
@@ -40,6 +43,10 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 		overrides.StaleAfterSeconds != nil && *overrides.StaleAfterSeconds <= 0 ||
 		overrides.TTFTDegradedMS != nil && *overrides.TTFTDegradedMS <= 0 {
 		return errors.New("渠道覆写的时间和 TTFT 阈值必须大于 0")
+	}
+	if overrides.PollIntervalSeconds != nil &&
+		(*overrides.PollIntervalSeconds < 10 || *overrides.PollIntervalSeconds > 3600) {
+		return errors.New("渠道覆写的轮询间隔必须在 10 秒到 1 小时之间")
 	}
 	degraded := settings.AvailabilityDegraded
 	if overrides.AvailabilityDegraded != nil {
@@ -166,7 +173,7 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 	h.POST("/collect", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 		defer cancel()
-		if err := d.HealthSvc.Collect(ctx); err != nil {
+		if err := d.HealthSvc.CollectNow(ctx); err != nil {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}

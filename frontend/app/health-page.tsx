@@ -9,6 +9,7 @@ import {
   CircleHelp,
   Gauge,
   HeartPulse,
+  Layers3,
   Loader2,
   RotateCcw,
   RefreshCw,
@@ -39,6 +40,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
 import type {
   HealthChannelOverview,
+  HealthGroupOverview,
   HealthObservation,
   HealthSettings,
   HealthState,
@@ -91,6 +93,17 @@ function tps(value?: number | null) {
 
 function tokenCount(value?: number | null) {
   return value == null || !Number.isFinite(value) ? "—" : value.toLocaleString("en-US")
+}
+
+function pollInterval(value?: number | null) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  if (value < 60) return `${Math.round(value)} 秒`
+  const minutes = value / 60
+  return Number.isInteger(minutes) ? `${minutes} 分钟` : `${minutes.toFixed(1)} 分钟`
+}
+
+function healthGroupKey(target: HealthTarget) {
+  return `${target.upstream_channel_id}:${target.upstream_group || ""}`
 }
 
 function chartTime(value: string, window: HealthWindow) {
@@ -231,23 +244,98 @@ function TrendChart({
   )
 }
 
+function GroupHealthTable({
+  groups,
+  onSelect,
+}: {
+  groups: HealthGroupOverview[]
+  onSelect: (key: string) => void
+}) {
+  if (groups.length === 0) {
+    return <div className="flex h-24 items-center justify-center text-sm text-muted-foreground">暂无当前渠道分组</div>
+  }
+  return (
+    <div className="overflow-x-auto rounded-md border border-border bg-card">
+      <Table className="min-w-[1080px] text-xs">
+        <TableHeader>
+          <TableRow>
+            <TableHead>上游分组</TableHead>
+            <TableHead>状态</TableHead>
+            <TableHead>渠道</TableHead>
+            <TableHead className="text-right">可用率</TableHead>
+            <TableHead className="text-right">TTFT P95</TableHead>
+            <TableHead className="text-right">TPS P50</TableHead>
+            <TableHead className="text-right">请求 / 失败</TableHead>
+            <TableHead>采集间隔</TableHead>
+            <TableHead>最近样本</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {groups.map((group) => (
+            <TableRow
+              key={group.key}
+              className="cursor-pointer"
+              onClick={() => onSelect(group.key)}
+              title="点击查看该分组渠道"
+            >
+              <TableCell className="max-w-64">
+                <p className="truncate font-medium">{group.name}</p>
+                <p className="truncate text-[10px] text-muted-foreground">
+                  {group.upstream_channel_name || "未绑定上游"}
+                </p>
+              </TableCell>
+              <TableCell>
+                <StateBadge state={group.state} />
+                <p className="mt-1 max-w-44 truncate text-[10px] text-muted-foreground" title={group.reason}>{group.reason || "—"}</p>
+              </TableCell>
+              <TableCell className="tabular-nums">
+                {group.enabled_channel_count} / {group.channel_count}
+                <p className="text-[10px] text-muted-foreground">
+                  健康 {group.healthy} · 降级 {group.degraded} · 故障 {group.open}
+                </p>
+              </TableCell>
+              <TableCell className="text-right font-medium tabular-nums">{percent(group.metrics.availability)}</TableCell>
+              <TableCell className="text-right tabular-nums">{duration(group.metrics.ttft_p95_ms)}</TableCell>
+              <TableCell className="text-right tabular-nums">{tps(group.metrics.output_tps_p50)}</TableCell>
+              <TableCell className="text-right tabular-nums">
+                {group.metrics.request_count.toLocaleString("en-US")} / <span className={group.metrics.failure_count > 0 ? "text-danger" : ""}>{group.metrics.failure_count}</span>
+              </TableCell>
+              <TableCell className="whitespace-nowrap tabular-nums">
+                {group.poll_interval_min_seconds === group.poll_interval_max_seconds
+                  ? pollInterval(group.poll_interval_min_seconds)
+                  : `${pollInterval(group.poll_interval_min_seconds)} - ${pollInterval(group.poll_interval_max_seconds)}`}
+              </TableCell>
+              <TableCell className="whitespace-nowrap" title={dateTime(group.observed_at)}>
+                {relativeTime(group.observed_at)}
+                <p className="text-[10px] text-muted-foreground">{dateTime(group.observed_at)}</p>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  )
+}
+
 function NumberField({
   label,
   value,
   onChange,
   step = "1",
+  min = "0",
 }: {
   label: string
   value: number
   onChange: (value: number) => void
   step?: string
+  min?: string
 }) {
   return (
     <div className="space-y-1">
       <Label className="text-[11px] text-muted-foreground">{label}</Label>
       <Input
         type="number"
-        min="0"
+        min={min}
         step={step}
         value={String(value)}
         onChange={(event) => onChange(Number(event.target.value))}
@@ -262,7 +350,8 @@ function targetHasOverride(target: HealthTarget) {
     target.stale_after_seconds_override != null ||
     target.availability_degraded_override != null ||
     target.availability_open_override != null ||
-    target.ttft_degraded_ms_override != null
+    target.ttft_degraded_ms_override != null ||
+    target.poll_interval_seconds_override != null
 }
 
 function TargetSettingsSheet({
@@ -309,6 +398,7 @@ function TargetSettingsSheet({
           availability_degraded_override: null,
           availability_open_override: null,
           ttft_degraded_ms_override: null,
+          poll_interval_seconds_override: null,
         }
       }
       return {
@@ -318,11 +408,13 @@ function TargetSettingsSheet({
         availability_degraded: defaults?.availability_degraded ?? target.availability_degraded,
         availability_open: defaults?.availability_open ?? target.availability_open,
         ttft_degraded_ms: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
+        poll_interval_seconds: defaults?.poll_interval_seconds ?? target.poll_interval_seconds,
         backfill_delay_seconds_override: defaults?.backfill_delay_seconds ?? target.backfill_delay_seconds,
         stale_after_seconds_override: defaults?.stale_after_seconds ?? target.stale_after_seconds,
         availability_degraded_override: defaults?.availability_degraded ?? target.availability_degraded,
         availability_open_override: defaults?.availability_open ?? target.availability_open,
         ttft_degraded_ms_override: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
+        poll_interval_seconds_override: defaults?.poll_interval_seconds ?? target.poll_interval_seconds,
       }
     }))
   }
@@ -341,6 +433,8 @@ function TargetSettingsSheet({
           return { ...target, availability_open: value, availability_open_override: value }
         case "ttft_degraded_ms":
           return { ...target, ttft_degraded_ms: value, ttft_degraded_ms_override: value }
+        case "poll_interval_seconds":
+          return { ...target, poll_interval_seconds: value, poll_interval_seconds_override: value }
       }
     }))
   }
@@ -362,6 +456,7 @@ function TargetSettingsSheet({
               availability_degraded: target.availability_degraded_override ?? null,
               availability_open: target.availability_open_override ?? null,
               ttft_degraded_ms: target.ttft_degraded_ms_override ?? null,
+              poll_interval_seconds: target.poll_interval_seconds_override ?? null,
             },
           })),
         }),
@@ -393,12 +488,13 @@ function TargetSettingsSheet({
                 </div>
                 <Badge variant="outline">默认</Badge>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
                 <NumberField label="上游补全延迟（秒）" value={defaults.backfill_delay_seconds} onChange={(value) => updateDefault("backfill_delay_seconds", value)} />
                 <NumberField label="样本过期（秒）" value={defaults.stale_after_seconds} onChange={(value) => updateDefault("stale_after_seconds", value)} />
                 <NumberField label="降级可用率" value={defaults.availability_degraded} step="0.01" onChange={(value) => updateDefault("availability_degraded", value)} />
                 <NumberField label="故障可用率" value={defaults.availability_open} step="0.01" onChange={(value) => updateDefault("availability_open", value)} />
                 <NumberField label="TTFT 阈值（ms）" value={defaults.ttft_degraded_ms} onChange={(value) => updateDefault("ttft_degraded_ms", value)} />
+                <NumberField label="采集间隔（秒）" value={defaults.poll_interval_seconds} min="10" step="5" onChange={(value) => updateDefault("poll_interval_seconds", value)} />
               </div>
             </section>
           ) : null}
@@ -433,7 +529,7 @@ function TargetSettingsSheet({
                             </Badge>
                           </div>
                           <p className="truncate text-[11px] text-muted-foreground">
-                            #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"}
+                            #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"} · {pollInterval(target.poll_interval_seconds)}
                           </p>
                         </div>
                         <Switch
@@ -463,12 +559,13 @@ function TargetSettingsSheet({
                             ) : null}
                           </div>
                           {overridden ? (
-                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
                               <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => updateOverride(target.id, "backfill_delay_seconds", value)} />
                               <NumberField label="样本过期（秒）" value={target.stale_after_seconds} onChange={(value) => updateOverride(target.id, "stale_after_seconds", value)} />
                               <NumberField label="降级可用率" value={target.availability_degraded} step="0.01" onChange={(value) => updateOverride(target.id, "availability_degraded", value)} />
                               <NumberField label="故障可用率" value={target.availability_open} step="0.01" onChange={(value) => updateOverride(target.id, "availability_open", value)} />
                               <NumberField label="TTFT 阈值（ms）" value={target.ttft_degraded_ms} onChange={(value) => updateOverride(target.id, "ttft_degraded_ms", value)} />
+                              <NumberField label="采集间隔（秒）" value={target.poll_interval_seconds} min="10" step="5" onChange={(value) => updateOverride(target.id, "poll_interval_seconds", value)} />
                             </div>
                           ) : (
                             <p className="text-xs text-muted-foreground">当前使用全局默认值</p>
@@ -640,6 +737,7 @@ export default function HealthPage() {
   const [window, setWindow] = useState<HealthWindow>("1h")
   const [scope, setScope] = useState<ChannelScope>("current")
   const [stateFilter, setStateFilter] = useState<HealthState | "all">("all")
+  const [groupFilter, setGroupFilter] = useState("all")
   const [collecting, setCollecting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null)
@@ -657,9 +755,10 @@ export default function HealthPage() {
       const retired = Boolean(channel.target.retired_at)
       if (scope === "current" && retired) return false
       if (scope === "history" && !retired) return false
+      if (groupFilter !== "all" && healthGroupKey(channel.target) !== groupFilter) return false
       return stateFilter === "all" || channel.state === stateFilter
     })
-  }, [overview.data, scope, stateFilter])
+  }, [overview.data, scope, stateFilter, groupFilter])
 
   async function collect() {
     setCollecting(true)
@@ -697,7 +796,7 @@ export default function HealthPage() {
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
             {overview.data ? `${dateTime(overview.data.start)} 至 ${dateTime(overview.data.end)}` : "加载中"}
-            {" · "}15 秒自动刷新
+            {" · "}页面 15 秒刷新，采集间隔可在配置中调整
           </p>
         </div>
         <div className="grid w-full gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
@@ -757,6 +856,20 @@ export default function HealthPage() {
       </div>
 
       <section>
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 text-sm font-medium"><Layers3 className="size-4 text-brand" />分组健康</h2>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">按上游渠道和分组聚合，点击行可筛选下方渠道</p>
+          </div>
+          <span className="text-[11px] text-muted-foreground">{overview.data?.groups.length ?? 0} 个分组</span>
+        </div>
+        <GroupHealthTable
+          groups={overview.data?.groups ?? []}
+          onSelect={(key) => setGroupFilter((current) => current === key ? "all" : key)}
+        />
+      </section>
+
+      <section>
         <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="text-sm font-medium">渠道状态</h2>
@@ -776,6 +889,15 @@ export default function HealthPage() {
               <SelectContent>
                 <SelectItem value="all">全部状态</SelectItem>
                 {Object.entries(stateText).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Select value={groupFilter} onValueChange={setGroupFilter}>
+              <SelectTrigger className="h-8 w-40 text-xs"><SelectValue placeholder="全部分组" /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部分组</SelectItem>
+                {(overview.data?.groups ?? []).map((group) => (
+                  <SelectItem key={group.key} value={group.key}>{group.name}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>

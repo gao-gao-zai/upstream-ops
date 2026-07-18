@@ -8,8 +8,9 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
-func int64Ptr(value int64) *int64       { return &value }
-func float64Ptr(value float64) *float64 { return &value }
+func int64Ptr(value int64) *int64        { return &value }
+func float64Ptr(value float64) *float64  { return &value }
+func timePtr(value time.Time) *time.Time { return &value }
 
 func TestSummarizeCalculatesPercentilesAndWilsonBound(t *testing.T) {
 	rows := []storage.HealthObservation{
@@ -37,6 +38,22 @@ func TestSummarizeCalculatesPercentilesAndWilsonBound(t *testing.T) {
 	}
 	if got.OutputTPSP50 == nil || *got.OutputTPSP50 != 20 {
 		t.Fatalf("TPS P50 = %v, want 20", got.OutputTPSP50)
+	}
+}
+
+func TestDueTargetsHonorsGlobalAndChannelPollingIntervals(t *testing.T) {
+	now := time.Now()
+	channelOverride := 60
+	targets := []storage.HealthTarget{
+		{ID: 1, PollIntervalSeconds: 30, LastCollectedAt: timePtr(now.Add(-31 * time.Second))},
+		{ID: 2, PollIntervalSeconds: 30, LastCollectedAt: timePtr(now.Add(-10 * time.Second))},
+		{ID: 3, PollIntervalSeconds: 20, PollIntervalSecondsOverride: &channelOverride, LastCollectedAt: timePtr(now.Add(-45 * time.Second))},
+		{ID: 4, PollIntervalSeconds: 0},
+	}
+
+	got := selectDueTargets(targets, storage.HealthSettings{PollIntervalSeconds: 20}, now)
+	if len(got) != 3 || got[0].ID != 1 || got[1].ID != 3 || got[2].ID != 4 {
+		t.Fatalf("due targets = %#v", got)
 	}
 }
 

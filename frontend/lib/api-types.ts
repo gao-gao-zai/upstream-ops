@@ -519,6 +519,7 @@ export interface HealthTargetOverrides {
   availability_degraded?: number | null
   availability_open?: number | null
   ttft_degraded_ms?: number | null
+  poll_interval_seconds?: number | null
 }
 
 export interface HealthTarget {
@@ -533,11 +534,13 @@ export interface HealthTarget {
   availability_degraded: number
   availability_open: number
   ttft_degraded_ms: number
+  poll_interval_seconds: number
   backfill_delay_seconds_override?: number | null
   stale_after_seconds_override?: number | null
   availability_degraded_override?: number | null
   availability_open_override?: number | null
   ttft_degraded_ms_override?: number | null
+  poll_interval_seconds_override?: number | null
   upstream_channel_id: number
   upstream_channel_name?: string
   upstream_key_id: number
@@ -557,6 +560,7 @@ export interface HealthSettings {
     availability_degraded: number
     availability_open: number
     ttft_degraded_ms: number
+    poll_interval_seconds: number
   }
   targets: HealthTarget[]
 }
@@ -589,6 +593,27 @@ export interface HealthChannelOverview {
   downstream_failure_matched: number
 }
 
+export interface HealthGroupOverview {
+  key: string
+  name: string
+  upstream_channel_id: number
+  upstream_channel_name?: string
+  state: HealthState
+  reason?: string
+  observed_at?: string | null
+  channel_count: number
+  enabled_channel_count: number
+  healthy: number
+  degraded: number
+  open: number
+  half_open: number
+  unknown: number
+  manual_off: number
+  poll_interval_min_seconds: number
+  poll_interval_max_seconds: number
+  metrics: HealthMetrics
+}
+
 export interface HealthTrendPoint {
   time: string
   availability?: number | null
@@ -610,6 +635,7 @@ export interface HealthOverview {
     request_count: number
     availability?: number | null
   }
+  groups: HealthGroupOverview[]
   channels: HealthChannelOverview[]
   trend: HealthTrendPoint[]
 }

@@ -97,6 +97,14 @@ func (s *Service) SyncTargets(ctx context.Context) error {
 }
 
 func (s *Service) Collect(ctx context.Context) error {
+	return s.collect(ctx, false)
+}
+
+func (s *Service) CollectNow(ctx context.Context) error {
+	return s.collect(ctx, true)
+}
+
+func (s *Service) collect(ctx context.Context, force bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -113,21 +121,48 @@ func (s *Service) Collect(ctx context.Context) error {
 	if !item.Enabled {
 		return nil
 	}
+	settings, err := s.repo.Settings()
+	if err != nil {
+		return err
+	}
 	targets, err := s.repo.EnabledTargets()
 	if err != nil || len(targets) == 0 {
 		return err
 	}
-	targetByChannel := make(map[int64]storage.HealthTarget, len(targets))
-	for _, target := range targets {
+	now := time.Now()
+	collectTargets := targets
+	if !force {
+		collectTargets = selectDueTargets(targets, *settings, now)
+	}
+	if len(collectTargets) == 0 {
+		if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
+			s.log.Warn("health upstream reconciliation failed", "err", err)
+		}
+		if err := s.backfillStaleTargets(ctx, targets, now); err != nil && s.log != nil {
+			s.log.Warn("health stale target backfill failed", "err", err)
+		}
+		return s.refreshSnapshots(ctx, now)
+	}
+	targetByChannel := make(map[int64]storage.HealthTarget, len(collectTargets))
+	for _, target := range collectTargets {
 		targetByChannel[target.DownstreamChannelID] = target
 	}
-	now := time.Now()
 	start, err := s.repo.CollectionStart(item.ID, now.Add(-initialLookback))
 	if err != nil {
 		return err
 	}
 	if start.Before(now.Add(-24 * time.Hour)) {
 		start = now.Add(-24 * time.Hour)
+	}
+	for _, target := range collectTargets {
+		if target.LastCollectedAt == nil {
+			start = now.Add(-initialLookback)
+			break
+		}
+		candidate := target.LastCollectedAt.Add(-matchWindow)
+		if candidate.Before(start) {
+			start = candidate
+		}
 	}
 	logs, err := s.downstream.HealthLogs(ctx, start, now)
 	if err != nil {
@@ -145,6 +180,10 @@ func (s *Service) Collect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	dueIDs := storage.SortedTargetIDs(collectTargets)
+	if err := s.repo.MarkTargetsCollected(dueIDs, now); err != nil {
+		return err
+	}
 	if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
 		s.log.Warn("health upstream reconciliation failed", "err", err)
 	}
@@ -156,9 +195,23 @@ func (s *Service) Collect(ctx context.Context) error {
 	}
 	s.publish(ctx, eventbus.Event{
 		Type: "health.collect.completed", Source: "health", Summary: "渠道健康采集完成",
-		Data: map[string]any{"channels": len(targets), "remote_logs": len(logs), "inserted": inserted},
+		Data: map[string]any{"channels": len(collectTargets), "remote_logs": len(logs), "inserted": inserted},
 	})
 	return nil
+}
+
+func selectDueTargets(targets []storage.HealthTarget, settings storage.HealthSettings, now time.Time) []storage.HealthTarget {
+	out := make([]storage.HealthTarget, 0, len(targets))
+	for _, target := range targets {
+		interval := target.PollIntervalSeconds
+		if interval <= 0 {
+			interval = settings.PollIntervalSeconds
+		}
+		if target.LastCollectedAt == nil || now.Sub(*target.LastCollectedAt) >= time.Duration(interval)*time.Second {
+			out = append(out, target)
+		}
+	}
+	return out
 }
 
 func observationFromDownstream(target storage.HealthTarget, entry downstream.HealthLog, collectedAt time.Time) storage.HealthObservation {
