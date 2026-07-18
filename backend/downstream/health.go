@@ -77,6 +77,7 @@ func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token s
 					Content          string          `json:"content"`
 					PromptTokens     int64           `json:"prompt_tokens"`
 					CompletionTokens int64           `json:"completion_tokens"`
+					UseTime          json.RawMessage `json:"use_time"`
 					ElapsedTime      json.RawMessage `json:"elapsed_time"`
 					Other            json.RawMessage `json:"other"`
 				} `json:"items"`
@@ -94,10 +95,7 @@ func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token s
 					statusCode, _ = strconv.Atoi(matches[1])
 				}
 			}
-			totalLatency := rawDurationMS(raw.ElapsedTime, false)
-			if totalLatency == nil {
-				totalLatency = durationFromMap(other, "elapsed_time_ms", "latency_ms", "use_time", "elapsed_time", "latency")
-			}
+			totalLatency := healthLogTotalLatencyMS(raw.UseTime, raw.ElapsedTime, other)
 			firstToken := durationFromMap(other, "first_token_ms", "first_response_time_ms", "frt", "first_token_time", "first_response_time")
 			cacheTokens := int64(numberValue(other, "cache_tokens", "cached_tokens"))
 			requestID := stringValue(other, "request_id", "trace_id", "x_request_id")
@@ -186,7 +184,41 @@ func durationFromMap(values map[string]any, keys ...string) *int64 {
 	return nil
 }
 
+func healthLogTotalLatencyMS(useTime, elapsedTime json.RawMessage, other map[string]any) *int64 {
+	// NewAPI stores and displays use_time in seconds. Keep the older duration
+	// fields as fallbacks for compatible downstream implementations.
+	if parsed := rawSecondsDurationMS(useTime); parsed != nil {
+		return parsed
+	}
+	if parsed := rawDurationMS(elapsedTime, false); parsed != nil {
+		return parsed
+	}
+	return durationFromMap(other, "elapsed_time_ms", "latency_ms", "use_time", "elapsed_time", "latency")
+}
+
+func rawSecondsDurationMS(raw json.RawMessage) *int64 {
+	value := rawPositiveNumber(raw)
+	if value == nil {
+		return nil
+	}
+	result := int64(*value*1000 + 0.5)
+	return &result
+}
+
 func rawDurationMS(raw json.RawMessage, secondsLike bool) *int64 {
+	parsed := rawPositiveNumber(raw)
+	if parsed == nil {
+		return nil
+	}
+	value := *parsed
+	if secondsLike && value <= 300 {
+		value *= 1000
+	}
+	result := int64(value + 0.5)
+	return &result
+}
+
+func rawPositiveNumber(raw json.RawMessage) *float64 {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
@@ -205,9 +237,5 @@ func rawDurationMS(raw json.RawMessage, secondsLike bool) *int64 {
 	if value <= 0 {
 		return nil
 	}
-	if secondsLike && value <= 300 {
-		value *= 1000
-	}
-	result := int64(value + 0.5)
-	return &result
+	return &value
 }

@@ -281,17 +281,10 @@ func calculateOutputSpeed(observation *storage.HealthObservation) {
 		return
 	}
 	duration := *observation.TotalLatencyMS
-	estimated := true
-	if observation.FirstTokenMS != nil && *observation.FirstTokenMS > 0 && duration > *observation.FirstTokenMS {
-		duration -= *observation.FirstTokenMS
-	}
-	if duration <= 0 {
-		return
-	}
 	observation.OutputDurationMS = &duration
 	value := float64(*observation.CompletionTokens) / (float64(duration) / 1000)
 	observation.OutputTPS = &value
-	observation.OutputTPSEstimated = estimated
+	observation.OutputTPSEstimated = true
 }
 
 func (s *Service) reconcilePending(ctx context.Context, targets []storage.HealthTarget, now time.Time) error {

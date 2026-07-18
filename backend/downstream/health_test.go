@@ -12,6 +12,17 @@ func TestHealthLogDurationParsing(t *testing.T) {
 	if got := rawDurationMS(json.RawMessage(`"850"`), false); got == nil || *got != 850 {
 		t.Fatalf("millisecond duration = %v, want 850ms", got)
 	}
+	if got := rawSecondsDurationMS(json.RawMessage(`600`)); got == nil || *got != 600000 {
+		t.Fatalf("explicit seconds duration = %v, want 600000ms", got)
+	}
+}
+
+func TestHealthLogTotalLatencyPrefersUseTime(t *testing.T) {
+	other := map[string]any{"latency_ms": float64(9000)}
+	got := healthLogTotalLatencyMS(json.RawMessage(`68`), json.RawMessage(`70000`), other)
+	if got == nil || *got != 68000 {
+		t.Fatalf("total latency = %v, want 68000ms", got)
+	}
 }
 
 func TestHealthLogOtherParsing(t *testing.T) {

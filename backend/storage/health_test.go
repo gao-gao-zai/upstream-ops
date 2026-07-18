@@ -103,6 +103,60 @@ func TestHealthCollectionStartUsesLatestDownstreamObservation(t *testing.T) {
 	}
 }
 
+func TestHealthUpsertObservationsBackfillsMissingOutputTPS(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10,
+		Name:                "monitored",
+		RemoteStatus:        1,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := HealthObservation{
+		TargetID: targets[0].ID, Source: "downstream", SourceRecordID: "remote-1",
+		DownstreamChannelID: 10, ChannelName: "monitored", Success: true,
+		StartedAt: now.Add(-time.Minute), CollectedAt: now,
+	}
+	if _, err := repo.UpsertObservations([]HealthObservation{base}); err != nil {
+		t.Fatal(err)
+	}
+
+	totalLatency, outputDuration := int64(68000), int64(68000)
+	outputTPS := 51.0
+	backfilled := base
+	backfilled.TotalLatencyMS = &totalLatency
+	backfilled.OutputDurationMS = &outputDuration
+	backfilled.OutputTPS = &outputTPS
+	backfilled.OutputTPSEstimated = true
+	if _, err := repo.UpsertObservations([]HealthObservation{backfilled}); err != nil {
+		t.Fatal(err)
+	}
+
+	observations, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(observations) != 1 || observations[0].OutputTPS == nil || *observations[0].OutputTPS != outputTPS {
+		t.Fatalf("observations = %#v", observations)
+	}
+
+	if _, err := repo.UpsertObservations([]HealthObservation{base}); err != nil {
+		t.Fatal(err)
+	}
+	observations, err = repo.Observations([]uint{targets[0].ID}, now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observations[0].OutputTPS == nil || *observations[0].OutputTPS != outputTPS {
+		t.Fatalf("output TPS was overwritten: %#v", observations[0])
+	}
+}
+
 func TestHealthSyncKeepsDisabledTargetDisabled(t *testing.T) {
 	repo := openHealthTestDB(t)
 	now := time.Now()

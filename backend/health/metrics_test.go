@@ -128,18 +128,18 @@ func TestSharedKeyCountsMarksAmbiguousBindings(t *testing.T) {
 	}
 }
 
-func TestCalculateOutputSpeedUsesPostFirstTokenDuration(t *testing.T) {
+func TestCalculateOutputSpeedMatchesDownstreamUseTime(t *testing.T) {
 	observation := storage.HealthObservation{
 		CompletionTokens: int64Ptr(80),
 		FirstTokenMS:     int64Ptr(1000),
 		TotalLatencyMS:   int64Ptr(5000),
 	}
 	calculateOutputSpeed(&observation)
-	if observation.OutputDurationMS == nil || *observation.OutputDurationMS != 4000 {
-		t.Fatalf("output duration = %v, want 4000", observation.OutputDurationMS)
+	if observation.OutputDurationMS == nil || *observation.OutputDurationMS != 5000 {
+		t.Fatalf("output duration = %v, want 5000", observation.OutputDurationMS)
 	}
-	if observation.OutputTPS == nil || math.Abs(*observation.OutputTPS-20) > 0.0001 {
-		t.Fatalf("output TPS = %v, want 20", observation.OutputTPS)
+	if observation.OutputTPS == nil || math.Abs(*observation.OutputTPS-16) > 0.0001 {
+		t.Fatalf("output TPS = %v, want 16", observation.OutputTPS)
 	}
 	if !observation.OutputTPSEstimated {
 		t.Fatal("output TPS should be marked estimated")
@@ -160,7 +160,7 @@ func TestMergeUpstreamRecordPreservesDownstreamFailure(t *testing.T) {
 	if observation.UpstreamRecordID == 0 || observation.ReconcileStatus != "matched" {
 		t.Fatalf("reconciliation = %#v", observation)
 	}
-	if observation.OutputTPS == nil || math.Abs(*observation.OutputTPS-10) > 0.0001 {
-		t.Fatalf("output TPS = %v, want 10", observation.OutputTPS)
+	if observation.OutputTPS == nil || math.Abs(*observation.OutputTPS-(20.0/3.0)) > 0.0001 {
+		t.Fatalf("output TPS = %v, want %v", observation.OutputTPS, 20.0/3.0)
 	}
 }

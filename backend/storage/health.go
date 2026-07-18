@@ -424,7 +424,22 @@ func (r *Health) UpsertObservations(observations []HealthObservation) (int64, er
 	if len(observations) == 0 {
 		return 0, nil
 	}
-	result := r.db.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(observations, 200)
+	result := r.db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{
+			{Name: "target_id"},
+			{Name: "source"},
+			{Name: "source_record_id"},
+		},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"total_latency_ms",
+			"output_duration_ms",
+			"output_tps",
+			"output_tps_estimated",
+		}),
+		Where: clause.Where{Exprs: []clause.Expression{
+			clause.Expr{SQL: "health_observations.output_tps IS NULL AND excluded.output_tps IS NOT NULL"},
+		}},
+	}).CreateInBatches(observations, 200)
 	return result.RowsAffected, result.Error
 }
 
