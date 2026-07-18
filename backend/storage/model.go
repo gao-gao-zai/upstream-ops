@@ -360,6 +360,7 @@ type HealthTarget struct {
 	DownstreamID                 uint       `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
 	DownstreamChannelID          int64      `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
 	Name                         string     `gorm:"size:256;not null" json:"name"`
+	DownstreamGroups             string     `gorm:"type:text" json:"-"`
 	RemoteStatus                 int        `gorm:"not null;default:0" json:"remote_status"`
 	Enabled                      bool       `gorm:"not null;default:false;index" json:"enabled"`
 	BackfillDelaySeconds         int        `gorm:"not null;default:90" json:"backfill_delay_seconds"`

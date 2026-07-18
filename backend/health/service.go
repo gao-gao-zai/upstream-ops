@@ -79,10 +79,15 @@ func (s *Service) SyncTargets(ctx context.Context) error {
 	now := time.Now()
 	targets := make([]storage.HealthTarget, 0, len(channels))
 	for _, channel := range channels {
+		groups := channel.Groups
+		if len(groups) == 0 && strings.TrimSpace(channel.Group) != "" {
+			groups = []string{channel.Group}
+		}
 		target := storage.HealthTarget{
 			DownstreamID: item.ID, DownstreamChannelID: channel.ID, Name: channel.Name,
 			RemoteStatus: channel.Status, Enabled: channel.Binding != nil && channel.Status == 1,
-			LastSeenAt: now,
+			DownstreamGroups: storage.EncodeHealthTargetGroups(groups),
+			LastSeenAt:       now,
 		}
 		if channel.Binding != nil {
 			target.UpstreamChannelID = channel.Binding.UpstreamChannelID

@@ -1,7 +1,6 @@
 package health
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -129,6 +128,7 @@ type TrendPoint struct {
 
 type ChannelOverview struct {
 	Target                   storage.HealthTarget `json:"target"`
+	DownstreamGroups         []string             `json:"downstream_groups"`
 	State                    storage.HealthState  `json:"state"`
 	Reason                   string               `json:"reason,omitempty"`
 	ObservedAt               *time.Time           `json:"observed_at,omitempty"`
@@ -139,8 +139,6 @@ type ChannelOverview struct {
 type GroupOverview struct {
 	Key                    string              `json:"key"`
 	Name                   string              `json:"name"`
-	UpstreamChannelID      uint                `json:"upstream_channel_id"`
-	UpstreamChannelName    string              `json:"upstream_channel_name,omitempty"`
 	State                  storage.HealthState `json:"state"`
 	Reason                 string              `json:"reason,omitempty"`
 	ObservedAt             *time.Time          `json:"observed_at,omitempty"`
@@ -211,7 +209,10 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	for _, target := range targets {
 		rows := preferredObservations(byTarget[target.ID])
 		metrics := summarize(rows)
-		channel := ChannelOverview{Target: target, Metrics: metrics, State: storage.HealthStateUnknown}
+		channel := ChannelOverview{
+			Target: target, DownstreamGroups: healthGroupNames(target),
+			Metrics: metrics, State: storage.HealthStateUnknown,
+		}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
 			channel.State = snapshot.State
 			channel.Reason = snapshot.Reason
@@ -224,47 +225,48 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		}
 		result.Channels = append(result.Channels, channel)
 		if target.RetiredAt == nil {
-			key := healthGroupKey(target)
-			group := groupRows[key]
-			if group == nil {
-				group = &GroupOverview{
-					Key: key, Name: healthGroupName(target),
-					UpstreamChannelID: target.UpstreamChannelID, UpstreamChannelName: target.UpstreamChannelName,
-					State:                  storage.HealthStateUnknown,
-					PollIntervalMinSeconds: target.PollIntervalSeconds,
-					PollIntervalMaxSeconds: target.PollIntervalSeconds,
+			for _, groupName := range channel.DownstreamGroups {
+				key := healthGroupKey(groupName)
+				group := groupRows[key]
+				if group == nil {
+					group = &GroupOverview{
+						Key: key, Name: groupName,
+						State:                  storage.HealthStateUnknown,
+						PollIntervalMinSeconds: target.PollIntervalSeconds,
+						PollIntervalMaxSeconds: target.PollIntervalSeconds,
+					}
+					groupRows[key] = group
 				}
-				groupRows[key] = group
-			}
-			group.ChannelCount++
-			if target.PollIntervalSeconds > 0 {
-				if group.PollIntervalMinSeconds == 0 || target.PollIntervalSeconds < group.PollIntervalMinSeconds {
-					group.PollIntervalMinSeconds = target.PollIntervalSeconds
+				group.ChannelCount++
+				if target.PollIntervalSeconds > 0 {
+					if group.PollIntervalMinSeconds == 0 || target.PollIntervalSeconds < group.PollIntervalMinSeconds {
+						group.PollIntervalMinSeconds = target.PollIntervalSeconds
+					}
+					if target.PollIntervalSeconds > group.PollIntervalMaxSeconds {
+						group.PollIntervalMaxSeconds = target.PollIntervalSeconds
+					}
 				}
-				if target.PollIntervalSeconds > group.PollIntervalMaxSeconds {
-					group.PollIntervalMaxSeconds = target.PollIntervalSeconds
+				switch channel.State {
+				case storage.HealthStateHealthy:
+					group.Healthy++
+				case storage.HealthStateDegraded:
+					group.Degraded++
+				case storage.HealthStateOpen:
+					group.Open++
+				case storage.HealthStateHalfOpen:
+					group.HalfOpen++
+				case storage.HealthStateManualOff:
+					group.ManualOff++
+				default:
+					group.Unknown++
 				}
-			}
-			switch channel.State {
-			case storage.HealthStateHealthy:
-				group.Healthy++
-			case storage.HealthStateDegraded:
-				group.Degraded++
-			case storage.HealthStateOpen:
-				group.Open++
-			case storage.HealthStateHalfOpen:
-				group.HalfOpen++
-			case storage.HealthStateManualOff:
-				group.ManualOff++
-			default:
-				group.Unknown++
-			}
-			if target.Enabled {
-				group.EnabledChannelCount++
-				groupObservations[key] = append(groupObservations[key], rows...)
-				if channel.ObservedAt != nil && (group.ObservedAt == nil || group.ObservedAt.Before(*channel.ObservedAt)) {
-					observedAt := *channel.ObservedAt
-					group.ObservedAt = &observedAt
+				if target.Enabled {
+					group.EnabledChannelCount++
+					groupObservations[key] = append(groupObservations[key], rows...)
+					if channel.ObservedAt != nil && (group.ObservedAt == nil || group.ObservedAt.Before(*channel.ObservedAt)) {
+						observedAt := *channel.ObservedAt
+						group.ObservedAt = &observedAt
+					}
 				}
 			}
 		}
@@ -292,10 +294,7 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		result.Groups = append(result.Groups, *group)
 	}
 	sort.Slice(result.Groups, func(i, j int) bool {
-		if result.Groups[i].UpstreamChannelName == result.Groups[j].UpstreamChannelName {
-			return result.Groups[i].Name < result.Groups[j].Name
-		}
-		return result.Groups[i].UpstreamChannelName < result.Groups[j].UpstreamChannelName
+		return result.Groups[i].Name < result.Groups[j].Name
 	})
 	overallMetrics := summarize(overall)
 	result.Summary.RequestCount = overallMetrics.RequestCount
@@ -304,15 +303,16 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	return result, nil
 }
 
-func healthGroupKey(target storage.HealthTarget) string {
-	return fmt.Sprintf("%d:%s", target.UpstreamChannelID, target.UpstreamGroup)
+func healthGroupKey(name string) string {
+	return "downstream:" + name
 }
 
-func healthGroupName(target storage.HealthTarget) string {
-	if target.UpstreamGroup != "" {
-		return target.UpstreamGroup
+func healthGroupNames(target storage.HealthTarget) []string {
+	groups := storage.HealthTargetGroups(target)
+	if len(groups) > 0 {
+		return groups
 	}
-	return "未分组"
+	return []string{"未分组"}
 }
 
 func aggregateGroupState(group *GroupOverview) (storage.HealthState, string) {

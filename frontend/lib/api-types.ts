@@ -586,6 +586,7 @@ export interface HealthMetrics {
 
 export interface HealthChannelOverview {
   target: HealthTarget
+  downstream_groups: string[]
   state: HealthState
   reason?: string
   observed_at?: string | null
@@ -596,8 +597,6 @@ export interface HealthChannelOverview {
 export interface HealthGroupOverview {
   key: string
   name: string
-  upstream_channel_id: number
-  upstream_channel_name?: string
   state: HealthState
   reason?: string
   observed_at?: string | null

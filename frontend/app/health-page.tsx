@@ -102,8 +102,8 @@ function pollInterval(value?: number | null) {
   return Number.isInteger(minutes) ? `${minutes} 分钟` : `${minutes.toFixed(1)} 分钟`
 }
 
-function healthGroupKey(target: HealthTarget) {
-  return `${target.upstream_channel_id}:${target.upstream_group || ""}`
+function healthGroupKey(name: string) {
+  return `downstream:${name}`
 }
 
 function chartTime(value: string, window: HealthWindow) {
@@ -259,7 +259,7 @@ function GroupHealthTable({
       <Table className="min-w-[1080px] text-xs">
         <TableHeader>
           <TableRow>
-            <TableHead>上游分组</TableHead>
+            <TableHead>下游分组</TableHead>
             <TableHead>状态</TableHead>
             <TableHead>渠道</TableHead>
             <TableHead className="text-right">可用率</TableHead>
@@ -280,9 +280,7 @@ function GroupHealthTable({
             >
               <TableCell className="max-w-64">
                 <p className="truncate font-medium">{group.name}</p>
-                <p className="truncate text-[10px] text-muted-foreground">
-                  {group.upstream_channel_name || "未绑定上游"}
-                </p>
+                <p className="truncate text-[10px] text-muted-foreground">下游路由分组</p>
               </TableCell>
               <TableCell>
                 <StateBadge state={group.state} />
@@ -755,7 +753,7 @@ export default function HealthPage() {
       const retired = Boolean(channel.target.retired_at)
       if (scope === "current" && retired) return false
       if (scope === "history" && !retired) return false
-      if (groupFilter !== "all" && healthGroupKey(channel.target) !== groupFilter) return false
+      if (groupFilter !== "all" && !channel.downstream_groups.some((group) => healthGroupKey(group) === groupFilter)) return false
       return stateFilter === "all" || channel.state === stateFilter
     })
   }, [overview.data, scope, stateFilter, groupFilter])
@@ -859,7 +857,7 @@ export default function HealthPage() {
         <div className="mb-3 flex items-center justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-sm font-medium"><Layers3 className="size-4 text-brand" />分组健康</h2>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">按上游渠道和分组聚合，点击行可筛选下方渠道</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">按下游路由分组聚合，点击行可筛选下方渠道</p>
           </div>
           <span className="text-[11px] text-muted-foreground">{overview.data?.groups.length ?? 0} 个分组</span>
         </div>

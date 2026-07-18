@@ -39,6 +39,32 @@ func TestHealthCollectionStartUsesFallbackWhenEmpty(t *testing.T) {
 	}
 }
 
+func TestHealthTargetGroupsAreNormalizedAndPersisted(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10,
+		Name:                "grouped",
+		DownstreamGroups:    EncodeHealthTargetGroups([]string{" vip ", "beta", "vip"}),
+		RemoteStatus:        1,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 {
+		t.Fatalf("targets = %#v", targets)
+	}
+	got := HealthTargetGroups(targets[0])
+	want := []string{"beta", "vip"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("groups = %#v, want %#v", got, want)
+	}
+}
+
 func TestHealthCollectionStartUsesLatestDownstreamObservation(t *testing.T) {
 	repo := openHealthTestDB(t)
 	now := time.Now().Truncate(time.Second)

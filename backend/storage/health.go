@@ -1,8 +1,10 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -12,6 +14,41 @@ import (
 type Health struct{ db *gorm.DB }
 
 func NewHealth(db *gorm.DB) *Health { return &Health{db: db} }
+
+func EncodeHealthTargetGroups(groups []string) string {
+	normalized := normalizeHealthTargetGroups(groups)
+	data, _ := json.Marshal(normalized)
+	return string(data)
+}
+
+func HealthTargetGroups(target HealthTarget) []string {
+	if strings.TrimSpace(target.DownstreamGroups) == "" {
+		return nil
+	}
+	var groups []string
+	if err := json.Unmarshal([]byte(target.DownstreamGroups), &groups); err != nil {
+		return nil
+	}
+	return normalizeHealthTargetGroups(groups)
+}
+
+func normalizeHealthTargetGroups(groups []string) []string {
+	out := make([]string, 0, len(groups))
+	seen := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group == "" {
+			continue
+		}
+		if _, ok := seen[group]; ok {
+			continue
+		}
+		seen[group] = struct{}{}
+		out = append(out, group)
+	}
+	sort.Strings(out)
+	return out
+}
 
 func defaultHealthSettings() HealthSettings {
 	return HealthSettings{
