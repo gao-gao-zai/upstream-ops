@@ -549,6 +549,7 @@ export interface HealthTarget {
   auto_backfill_enabled: boolean
   backfill_model: string
   backfill_api_format: HealthBackfillAPIFormat | ""
+  downstream_groups: string[]
   upstream_channel_id: number
   upstream_channel_name?: string
   upstream_key_id: number

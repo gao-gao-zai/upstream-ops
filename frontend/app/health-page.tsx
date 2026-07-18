@@ -520,16 +520,51 @@ function TargetSettingsSheet({
   const [draft, setDraft] = useState<HealthTarget[]>([])
   const [defaults, setDefaults] = useState<HealthSettings["defaults"] | null>(null)
   const [saving, setSaving] = useState(false)
-  const [expandedId, setExpandedId] = useState<number | null>(null)
+  const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null)
+  const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(new Set())
   const [search, setSearch] = useState("")
 
   useEffect(() => {
     if (!settings || !open) return
     setDraft(settings.targets.map((target) => ({ ...target })))
     setDefaults({ ...settings.defaults })
-    setExpandedId(null)
+    setExpandedTargetKey(null)
+    setExpandedGroupKeys(new Set())
     setSearch("")
   }, [settings, open])
+
+  const groupedTargets = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    const groups = new Map<string, { key: string; name: string; targets: HealthTarget[] }>()
+    for (const target of draft) {
+      const names = target.downstream_groups.length > 0 ? target.downstream_groups : ["未分组"]
+      const targetMatches = !query ||
+        target.name.toLowerCase().includes(query) ||
+        target.upstream_channel_name?.toLowerCase().includes(query) ||
+        target.upstream_key_name?.toLowerCase().includes(query)
+      for (const name of names) {
+        if (query && !targetMatches && !name.toLowerCase().includes(query)) continue
+        const key = healthGroupKey(name)
+        const group = groups.get(key) ?? { key, name, targets: [] }
+        group.targets.push(target)
+        groups.set(key, group)
+      }
+    }
+    return Array.from(groups.values()).sort((left, right) => {
+      if (left.name === "未分组") return 1
+      if (right.name === "未分组") return -1
+      return left.name.localeCompare(right.name, "zh-CN")
+    })
+  }, [draft, search])
+
+  function setGroupExpanded(key: string, expanded: boolean) {
+    setExpandedGroupKeys((current) => {
+      const next = new Set(current)
+      if (expanded) next.add(key)
+      else next.delete(key)
+      return next
+    })
+  }
 
   function update(id: number, patch: Partial<HealthTarget>) {
     setDraft((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item))
@@ -661,19 +696,48 @@ function TargetSettingsSheet({
               </div>
               <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索渠道" className="h-8 w-full text-xs sm:w-48" />
             </div>
-            <div className="divide-y divide-border border-y border-border">
-              {draft.filter((target) => {
-                if (!search.trim()) return true
-                const query = search.trim().toLowerCase()
-                return target.name.toLowerCase().includes(query) ||
-                  target.upstream_channel_name?.toLowerCase().includes(query) ||
-                  target.upstream_key_name?.toLowerCase().includes(query)
-              }).map((target) => {
-                const overridden = targetHasOverride(target)
-                const expanded = expandedId === target.id
+            <div className="border-y border-border">
+              {groupedTargets.length === 0 ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">没有符合条件的渠道</div>
+              ) : groupedTargets.map((group) => {
+                const groupExpanded = Boolean(search.trim()) || expandedGroupKeys.has(group.key)
+                const currentTargets = group.targets.filter((target) => !target.retired_at)
+                const enabledCount = currentTargets.filter((target) => target.enabled).length
+                const autoBackfillCount = currentTargets.filter((target) => target.auto_backfill_enabled).length
                 return (
-                  <Collapsible key={target.id} open={expanded} onOpenChange={(value) => setExpandedId(value ? target.id : null)}>
-                    <div className={cn("py-3", target.retired_at && "opacity-60")}>
+                  <Collapsible key={group.key} open={groupExpanded} onOpenChange={(value) => setGroupExpanded(group.key, value)}>
+                    <div className="flex items-center gap-3 border-b border-border bg-muted/30 px-3 py-3">
+                      <Layers3 className="size-4 shrink-0 text-brand" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="truncate text-sm font-medium">{group.name}</p>
+                          <Badge variant="outline" className="text-[10px]">{currentTargets.length} 个当前渠道</Badge>
+                          <Badge variant="outline" className="text-[10px]">{enabledCount} 个监控中</Badge>
+                          {autoBackfillCount > 0 ? (
+                            <Badge variant="outline" className="border-primary/30 bg-primary/10 text-[10px] text-primary">
+                              {autoBackfillCount} 个自动补全
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {group.targets.length > currentTargets.length ? (
+                          <p className="mt-0.5 text-[11px] text-muted-foreground">{group.targets.length - currentTargets.length} 个历史渠道</p>
+                        ) : null}
+                      </div>
+                      <CollapsibleTrigger asChild>
+                        <Button variant="ghost" size="icon" className="size-8" aria-label={`${group.name} 分组`}>
+                          <ChevronDown className={cn("size-4 transition-transform", groupExpanded && "rotate-180")} />
+                        </Button>
+                      </CollapsibleTrigger>
+                    </div>
+                    <CollapsibleContent>
+                      <div className="divide-y divide-border px-3">
+                        {group.targets.map((target) => {
+                          const overridden = targetHasOverride(target)
+                          const targetKey = `${group.key}:${target.id}`
+                          const expanded = expandedTargetKey === targetKey
+                          return (
+                            <Collapsible key={targetKey} open={expanded} onOpenChange={(value) => setExpandedTargetKey(value ? targetKey : null)}>
+                              <div className={cn("py-3", target.retired_at && "opacity-60")}>
                       <div className="flex items-center gap-3">
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
@@ -780,7 +844,12 @@ function TargetSettingsSheet({
                           </div>
                         </div>
                       </CollapsibleContent>
-                    </div>
+                              </div>
+                            </Collapsible>
+                          )
+                        })}
+                      </div>
+                    </CollapsibleContent>
                   </Collapsible>
                 )
               })}

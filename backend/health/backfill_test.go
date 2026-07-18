@@ -135,3 +135,24 @@ func TestReconcilePendingSkipsChannelsWithoutAutoBackfill(t *testing.T) {
 		t.Fatalf("usage calls = %d, want 0", upstream.usageCalls)
 	}
 }
+
+func TestSettingsIncludesDownstreamGroups(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 10, Name: "grouped", RemoteStatus: 1,
+		DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"vip", "beta"}),
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{repo: repo}
+	settings, err := service.Settings(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(settings.Targets) != 1 || len(settings.Targets[0].DownstreamGroups) != 2 ||
+		settings.Targets[0].DownstreamGroups[0] != "beta" ||
+		settings.Targets[0].DownstreamGroups[1] != "vip" {
+		t.Fatalf("settings targets = %#v", settings.Targets)
+	}
+}

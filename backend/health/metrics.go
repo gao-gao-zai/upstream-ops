@@ -158,7 +158,12 @@ type GroupOverview struct {
 
 type SettingsView struct {
 	Defaults storage.HealthSettings `json:"defaults"`
-	Targets  []storage.HealthTarget `json:"targets"`
+	Targets  []SettingsTarget       `json:"targets"`
+}
+
+type SettingsTarget struct {
+	storage.HealthTarget
+	DownstreamGroups []string `json:"downstream_groups"`
 }
 
 type OverviewSummary struct {
@@ -396,7 +401,14 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SettingsView{Defaults: *defaults, Targets: targets}, nil
+	items := make([]SettingsTarget, 0, len(targets))
+	for _, target := range targets {
+		items = append(items, SettingsTarget{
+			HealthTarget:     target,
+			DownstreamGroups: healthGroupNames(target),
+		})
+	}
+	return &SettingsView{Defaults: *defaults, Targets: items}, nil
 }
 
 func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
