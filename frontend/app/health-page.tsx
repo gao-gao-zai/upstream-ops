@@ -373,7 +373,7 @@ function GroupHealthCard({
             <GroupMetric label="可用率" value={percent(group.metrics.availability)} detail={`${group.metrics.success_count} 成功`} />
             <GroupMetric label="TTFT P95" value={duration(group.metrics.ttft_p95_ms)} detail={`P50 ${duration(group.metrics.ttft_p50_ms)}`} />
             <GroupMetric label="输出 TPS" value={tps(group.metrics.output_tps_p50)} detail={`P95 ${tps(group.metrics.output_tps_p95)}`} />
-            <GroupMetric label="请求 / 失败" value={`${group.metrics.request_count} / ${group.metrics.failure_count}`} detail={`${window} 统计窗口`} tone={group.metrics.failure_count > 0 ? "text-danger" : undefined} />
+            <GroupMetric label="有效请求 / 失败" value={`${group.metrics.request_count} / ${group.metrics.failure_count}`} detail={`${window} · ${group.metrics.client_error_count} 个用户错误`} tone={group.metrics.failure_count > 0 ? "text-danger" : undefined} />
             <GroupMetric label="启用渠道" value={`${group.enabled_channel_count} / ${group.channel_count}`} detail={`健康 ${group.healthy} · 降级 ${group.degraded} · 故障 ${group.open}`} />
             <GroupMetric label="采集间隔" value={poll} detail={`最近样本 ${relativeTime(group.observed_at)}`} />
           </div>
@@ -424,6 +424,7 @@ function GroupHealthCard({
                     <TableCell className="text-right tabular-nums">{tps(channel.metrics.output_tps_p50)}</TableCell>
                     <TableCell className="text-right tabular-nums">
                       {channel.metrics.request_count.toLocaleString("en-US")} / <span className={channel.metrics.failure_count > 0 ? "text-danger" : ""}>{channel.metrics.failure_count}</span>
+                      {channel.metrics.client_error_count > 0 ? <p className="text-[10px] text-muted-foreground">{channel.metrics.client_error_count} 个用户错误</p> : null}
                     </TableCell>
                     <TableCell className="whitespace-nowrap" title={dateTime(channel.observed_at)}>
                       {relativeTime(channel.observed_at)}
@@ -1225,6 +1226,7 @@ export default function HealthPage() {
                     <TableCell className="text-right tabular-nums">{tps(metrics.output_tps_p50)} / {tps(metrics.output_tps_p95)}</TableCell>
                     <TableCell className="text-right tabular-nums">
                       {metrics.request_count.toLocaleString("en-US")} / <span className={metrics.failure_count > 0 ? "text-danger" : ""}>{metrics.failure_count}</span>
+                      {metrics.client_error_count > 0 ? <p className="text-[10px] text-muted-foreground">{metrics.client_error_count} 个用户错误</p> : null}
                       {channel.downstream_failure_matched > 0 ? <p className="text-[10px] text-warning">{channel.downstream_failure_matched} 次上游有记录</p> : null}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{metrics.downstream_count} / {metrics.upstream_count}</TableCell>

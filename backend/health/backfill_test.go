@@ -11,9 +11,10 @@ import (
 )
 
 type fakeHealthUpstream struct {
-	usageCalls int
-	probeCalls int
-	result     *connector.HealthProbeResult
+	usageCalls   int
+	probeCalls   int
+	result       *connector.HealthProbeResult
+	probeResults []*connector.HealthProbeResult
 }
 
 func (f *fakeHealthUpstream) GetMarginUsage(context.Context, uint, connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
@@ -23,6 +24,11 @@ func (f *fakeHealthUpstream) GetMarginUsage(context.Context, uint, connector.Mar
 
 func (f *fakeHealthUpstream) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
 	f.probeCalls++
+	if len(f.probeResults) > 0 {
+		result := f.probeResults[0]
+		f.probeResults = f.probeResults[1:]
+		return result, nil
+	}
 	return f.result, nil
 }
 
@@ -133,6 +139,23 @@ func TestReconcilePendingSkipsChannelsWithoutAutoBackfill(t *testing.T) {
 	}
 	if upstream.usageCalls != 0 {
 		t.Fatalf("usage calls = %d, want 0", upstream.usageCalls)
+	}
+}
+
+func TestProbeWithRetryIgnoresOneTransientFailure(t *testing.T) {
+	first := &connector.HealthProbeResult{StatusCode: 503, Success: false, ErrorMessage: "temporary unavailable"}
+	second := &connector.HealthProbeResult{StatusCode: 200, Success: true}
+	upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{first, second}}
+	service := &Service{upstream: upstream}
+
+	result, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
+		UpstreamChannelID: 1, UpstreamKeyID: 2,
+	}, connector.HealthProbeRequest{Model: "probe", APIFormat: connector.HealthProbeAPIFormatOpenAIChat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != second || upstream.probeCalls != 2 {
+		t.Fatalf("result = %#v, probe calls = %d", result, upstream.probeCalls)
 	}
 }
 

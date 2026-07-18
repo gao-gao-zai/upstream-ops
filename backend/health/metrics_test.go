@@ -83,6 +83,7 @@ func TestEvaluateTargetOpensAfterConsecutiveFailures(t *testing.T) {
 		AvailabilityDegraded: 0.95, AvailabilityOpen: 0.80, TTFTDegradedMS: 8000,
 	}
 	rows := []storage.HealthObservation{
+		{TargetID: 1, Source: "downstream", Success: false, StartedAt: now.Add(-3 * time.Minute)},
 		{TargetID: 1, Source: "downstream", Success: false, StartedAt: now.Add(-2 * time.Minute)},
 		{TargetID: 1, Source: "downstream", Success: false, StartedAt: now.Add(-time.Minute)},
 	}
@@ -90,6 +91,45 @@ func TestEvaluateTargetOpensAfterConsecutiveFailures(t *testing.T) {
 	got := evaluateTarget(target, rows, nil, now.Add(-5*time.Minute), now)
 	if got.State != storage.HealthStateOpen {
 		t.Fatalf("state = %s, want open", got.State)
+	}
+}
+
+func TestEvaluateTargetDoesNotOpenOnOneFailure(t *testing.T) {
+	now := time.Now()
+	target := storage.HealthTarget{
+		ID: 1, Enabled: true, RemoteStatus: 1, StaleAfterSeconds: 300,
+		AvailabilityDegraded: 0.95, AvailabilityOpen: 0.80, TTFTDegradedMS: 8000,
+	}
+	got := evaluateTarget(target, []storage.HealthObservation{{
+		TargetID: 1, Source: "downstream", Success: false, StartedAt: now.Add(-time.Minute),
+	}}, nil, now.Add(-5*time.Minute), now)
+	if got.State != storage.HealthStateHealthy {
+		t.Fatalf("state = %s, want healthy", got.State)
+	}
+}
+
+func TestEvaluateTargetIgnoresDownstreamClientErrors(t *testing.T) {
+	now := time.Now()
+	target := storage.HealthTarget{
+		ID: 1, Enabled: true, RemoteStatus: 1, StaleAfterSeconds: 300,
+		AvailabilityDegraded: 0.95, AvailabilityOpen: 0.80, TTFTDegradedMS: 8000,
+	}
+	got := evaluateTarget(target, []storage.HealthObservation{{
+		TargetID: 1, Source: "downstream", Success: false, StatusCode: 400,
+		FailureOrigin: "downstream_client", StartedAt: now.Add(-time.Minute),
+	}}, nil, now.Add(-5*time.Minute), now)
+	if got.State != storage.HealthStateUnknown {
+		t.Fatalf("state = %s, want unknown", got.State)
+	}
+}
+
+func TestSummarizeClassifiesLegacyDownstreamClientErrors(t *testing.T) {
+	got := summarize([]storage.HealthObservation{{
+		Source: "downstream", Success: false, StatusCode: 400,
+		ErrorClass: "unknown",
+	}})
+	if got.RequestCount != 0 || got.ClientErrorCount != 1 {
+		t.Fatalf("metrics = %#v, want no health sample and one client error", got)
 	}
 }
 

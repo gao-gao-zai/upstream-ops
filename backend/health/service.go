@@ -223,8 +223,10 @@ func selectDueTargets(targets []storage.HealthTarget, settings storage.HealthSet
 func observationFromDownstream(target storage.HealthTarget, entry downstream.HealthLog, collectedAt time.Time) storage.HealthObservation {
 	success := entry.Type == 2
 	reconcileStatus := "complete"
-	if !success || entry.PromptTokens == 0 || entry.CompletionTokens == 0 {
+	if success && (entry.PromptTokens == 0 || entry.CompletionTokens == 0) {
 		reconcileStatus = "pending"
+	} else if !success {
+		reconcileStatus = "not_applicable"
 	}
 	observation := storage.HealthObservation{
 		TargetID: target.ID, Source: "downstream", SourceRecordID: strconv.FormatInt(entry.ID, 10),
@@ -249,9 +251,44 @@ func observationFromDownstream(target storage.HealthTarget, entry downstream.Hea
 	}
 	if !success {
 		observation.ErrorClass = classifyError(entry.StatusCode, entry.Content)
+		observation.FailureOrigin = classifyFailureOrigin(entry.StatusCode, observation.ErrorClass)
 	}
 	calculateOutputSpeed(&observation)
 	return observation
+}
+
+func classifyFailureOrigin(status int, errorClass string) string {
+	switch {
+	case errorClass == "client_cancelled":
+		return "downstream_client"
+	case status == 400 || status == 404 || status == 422:
+		return "downstream_client"
+	case status == 401 || status == 403:
+		return "downstream_auth"
+	case status == 429 || errorClass == "rate_limited":
+		return "rate_limit_ambiguous"
+	default:
+		return "upstream_or_network"
+	}
+}
+
+func healthRelevantObservation(observation storage.HealthObservation) bool {
+	switch observationFailureOrigin(observation) {
+	case "downstream_client", "downstream_auth", "rate_limit_ambiguous":
+		return false
+	default:
+		return true
+	}
+}
+
+func observationFailureOrigin(observation storage.HealthObservation) string {
+	if strings.TrimSpace(observation.FailureOrigin) != "" {
+		return observation.FailureOrigin
+	}
+	if observation.Source == "downstream" && !observation.Success {
+		return classifyFailureOrigin(observation.StatusCode, observation.ErrorClass)
+	}
+	return ""
 }
 
 func classifyError(status int, message string) string {
@@ -310,6 +347,13 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 		target, ok := targetByID[observation.TargetID]
 		if !ok || !target.AutoBackfillEnabled ||
 			observation.StartedAt.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
+			continue
+		}
+		if !observation.Success || !healthRelevantObservation(observation) {
+			observation.ReconcileStatus = "not_applicable"
+			if err := s.repo.SaveObservation(&observation); err != nil {
+				return err
+			}
 			continue
 		}
 		grouped[target.ID] = append(grouped[target.ID], observation)
@@ -459,7 +503,7 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		if latestUpstreamErr != nil && !errors.Is(latestUpstreamErr, gorm.ErrRecordNotFound) {
 			return latestUpstreamErr
 		}
-		probe, probeErr := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, connector.HealthProbeRequest{
+		probe, probeErr := s.probeWithRetry(ctx, target, connector.HealthProbeRequest{
 			Model: target.BackfillModel, APIFormat: target.BackfillAPIFormat,
 		})
 		if probeErr != nil {
@@ -491,6 +535,7 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		}
 		if !observation.Success {
 			observation.ErrorClass = classifyError(observation.StatusCode, observation.ErrorMessage)
+			observation.FailureOrigin = "upstream_probe"
 		}
 		calculateOutputSpeed(&observation)
 		if _, err := s.repo.UpsertObservations([]storage.HealthObservation{observation}); err != nil {
@@ -498,6 +543,33 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		}
 	}
 	return firstErr
+}
+
+func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	result, err := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+	if err != nil || result == nil || result.Success || !retryableProbeFailure(result) {
+		return result, err
+	}
+	timer := time.NewTimer(300 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return result, ctx.Err()
+	case <-timer.C:
+	}
+	return s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+}
+
+func retryableProbeFailure(result *connector.HealthProbeResult) bool {
+	if result == nil {
+		return false
+	}
+	switch result.StatusCode {
+	case 0, 408, 429, 500, 502, 503, 504:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) sharedKeyCounts(targets []storage.HealthTarget) (map[[2]int64]int, error) {
@@ -566,6 +638,7 @@ func evaluateTarget(target storage.HealthTarget, observations []storage.HealthOb
 	upstreamObservations := filterSource(observations, "upstream")
 	snapshot.DownstreamCount = len(downstreamObservations)
 	snapshot.UpstreamCount = len(upstreamObservations)
+	downstreamObservations = filterHealthRelevant(downstreamObservations)
 	if len(downstreamObservations) == 0 {
 		if len(upstreamObservations) > 0 {
 			latest := upstreamObservations[len(upstreamObservations)-1].StartedAt
@@ -584,19 +657,24 @@ func evaluateTarget(target storage.HealthTarget, observations []storage.HealthOb
 		return snapshot
 	}
 	candidate, reason := storage.HealthStateHealthy, "近期请求表现正常"
-	if len(downstreamObservations) >= 2 {
-		last := downstreamObservations[len(downstreamObservations)-2:]
-		if !last[0].Success && !last[1].Success {
-			candidate, reason = storage.HealthStateOpen, "连续两次请求失败"
+	if len(downstreamObservations) >= 3 {
+		last := downstreamObservations[len(downstreamObservations)-3:]
+		if !last[0].Success && !last[1].Success && !last[2].Success {
+			candidate, reason = storage.HealthStateOpen, "连续三次请求失败"
 		}
 	}
-	if latestObservation := downstreamObservations[len(downstreamObservations)-1]; !latestObservation.Success &&
-		(latestObservation.ErrorClass == "authentication" || latestObservation.ErrorClass == "quota_exhausted") {
-		candidate, reason = storage.HealthStateOpen, "鉴权失败或额度耗尽"
+	if len(downstreamObservations) >= 2 {
+		last := downstreamObservations[len(downstreamObservations)-2:]
+		if !last[0].Success && !last[1].Success &&
+			last[0].ErrorClass == last[1].ErrorClass &&
+			(last[1].ErrorClass == "authentication" || last[1].ErrorClass == "quota_exhausted") {
+			candidate, reason = storage.HealthStateOpen, "连续两次鉴权失败或额度耗尽"
+		}
 	}
 	if metrics.RequestCount >= minimumStatisticalSample && metrics.ConservativeAvailability != nil && *metrics.ConservativeAvailability < target.AvailabilityOpen {
 		candidate, reason = storage.HealthStateOpen, "保守可用率低于故障阈值"
-	} else if candidate != storage.HealthStateOpen && metrics.RequestCount >= 5 && metrics.Availability != nil && *metrics.Availability < target.AvailabilityDegraded {
+	} else if candidate != storage.HealthStateOpen && metrics.RequestCount >= 10 &&
+		metrics.FailureCount >= 2 && metrics.Availability != nil && *metrics.Availability < target.AvailabilityDegraded {
 		candidate, reason = storage.HealthStateDegraded, "可用率低于降级阈值"
 	}
 	if candidate == storage.HealthStateHealthy && metrics.TTFTP95MS != nil && *metrics.TTFTP95MS > target.TTFTDegradedMS {
@@ -624,6 +702,16 @@ func filterSource(observations []storage.HealthObservation, source string) []sto
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	return out
+}
+
+func filterHealthRelevant(observations []storage.HealthObservation) []storage.HealthObservation {
+	out := make([]storage.HealthObservation, 0, len(observations))
+	for _, observation := range observations {
+		if healthRelevantObservation(observation) {
+			out = append(out, observation)
+		}
+	}
 	return out
 }
 

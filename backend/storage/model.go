@@ -407,6 +407,7 @@ type HealthObservation struct {
 	Success             bool       `gorm:"not null;index" json:"success"`
 	StatusCode          int        `gorm:"not null;default:0" json:"status_code,omitempty"`
 	ErrorClass          string     `gorm:"size:64;index" json:"error_class,omitempty"`
+	FailureOrigin       string     `gorm:"size:32;index" json:"failure_origin,omitempty"`
 	ErrorMessage        string     `gorm:"type:text" json:"error_message,omitempty"`
 	StartedAt           time.Time  `gorm:"not null;index" json:"started_at"`
 	FirstTokenMS        *int64     `json:"first_token_ms,omitempty"`

@@ -578,6 +578,7 @@ export interface HealthMetrics {
   request_count: number
   success_count: number
   failure_count: number
+  client_error_count: number
   availability?: number | null
   conservative_availability?: number | null
   ttft_p50_ms?: number | null
@@ -664,6 +665,7 @@ export interface HealthObservation {
   success: boolean
   status_code?: number
   error_class?: string
+  failure_origin?: string
   error_message?: string
   started_at: string
   first_token_ms?: number | null

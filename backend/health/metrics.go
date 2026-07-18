@@ -12,6 +12,7 @@ type Metrics struct {
 	RequestCount             int      `json:"request_count"`
 	SuccessCount             int      `json:"success_count"`
 	FailureCount             int      `json:"failure_count"`
+	ClientErrorCount         int      `json:"client_error_count"`
 	Availability             *float64 `json:"availability,omitempty"`
 	ConservativeAvailability *float64 `json:"conservative_availability,omitempty"`
 	TTFTP50MS                *int64   `json:"ttft_p50_ms,omitempty"`
@@ -28,11 +29,19 @@ type Metrics struct {
 }
 
 func summarize(observations []storage.HealthObservation) Metrics {
-	metrics := Metrics{RequestCount: len(observations)}
+	metrics := Metrics{}
 	ttft := make([]int64, 0, len(observations))
 	latency := make([]int64, 0, len(observations))
 	outputTPS := make([]float64, 0, len(observations))
 	for _, observation := range observations {
+		if !healthRelevantObservation(observation) {
+			if observation.Source == "downstream" && !observation.Success &&
+				observationFailureOrigin(observation) == "downstream_client" {
+				metrics.ClientErrorCount++
+			}
+			continue
+		}
+		metrics.RequestCount++
 		if observation.Success {
 			metrics.SuccessCount++
 		} else {
@@ -340,10 +349,18 @@ func aggregateGroupState(group *GroupOverview) (storage.HealthState, string) {
 
 func preferredObservations(rows []storage.HealthObservation) []storage.HealthObservation {
 	downstreamRows := filterSource(rows, "downstream")
+	for _, row := range downstreamRows {
+		if healthRelevantObservation(row) {
+			return downstreamRows
+		}
+	}
+	if len(filterSource(rows, "upstream")) > 0 {
+		return filterSource(rows, "upstream")
+	}
 	if len(downstreamRows) > 0 {
 		return downstreamRows
 	}
-	return filterSource(rows, "upstream")
+	return nil
 }
 
 func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendPoint {
