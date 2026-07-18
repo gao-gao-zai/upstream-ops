@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/channel"
@@ -65,6 +67,10 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 
 // ScanAllBalances 扫描所有启用监控的渠道余额。单个失败不影响其他。
 func (s *Service) ScanAllBalances(ctx context.Context) {
+	s.ScanAllBalancesWithConcurrency(ctx, 1)
+}
+
+func (s *Service) ScanAllBalancesWithConcurrency(ctx context.Context, concurrency int) {
 	started := time.Now()
 	list, err := s.channels.ListMonitorEnabled()
 	if err != nil {
@@ -78,18 +84,16 @@ func (s *Service) ScanAllBalances(ctx context.Context) {
 		})
 		return
 	}
-	failed := 0
-	for i := range list {
-		c := list[i]
-		if err := s.RefreshBalance(ctx, &c); err != nil {
-			failed++
+	failed := scanChannels(ctx, list, concurrency, func(c *storage.Channel) error {
+		if err := s.RefreshBalance(ctx, c); err != nil {
 			s.log.Warn("refresh balance failed", "channel", c.Name, "err", err)
-			continue
+			return err
 		}
-		if err := s.CheckSubscriptionUsageAlerts(ctx, &c); err != nil {
+		if err := s.CheckSubscriptionUsageAlerts(ctx, c); err != nil {
 			s.log.Warn("check subscription usage failed", "channel", c.Name, "err", err)
 		}
-	}
+		return nil
+	})
 	s.publish(ctx, eventbus.Event{
 		Type:   "monitor.scan.completed",
 		Source: "monitor",
@@ -106,6 +110,10 @@ func (s *Service) ScanAllBalances(ctx context.Context) {
 
 // ScanAllRates 扫描所有启用监控的渠道倍率。
 func (s *Service) ScanAllRates(ctx context.Context) {
+	s.ScanAllRatesWithConcurrency(ctx, 1)
+}
+
+func (s *Service) ScanAllRatesWithConcurrency(ctx context.Context, concurrency int) {
 	started := time.Now()
 	list, err := s.channels.ListMonitorEnabled()
 	if err != nil {
@@ -119,14 +127,13 @@ func (s *Service) ScanAllRates(ctx context.Context) {
 		})
 		return
 	}
-	failed := 0
-	for i := range list {
-		c := list[i]
-		if err := s.RefreshRates(ctx, &c); err != nil {
-			failed++
+	failed := scanChannels(ctx, list, concurrency, func(c *storage.Channel) error {
+		if err := s.RefreshRates(ctx, c); err != nil {
 			s.log.Warn("refresh rates failed", "channel", c.Name, "err", err)
+			return err
 		}
-	}
+		return nil
+	})
 	s.publish(ctx, eventbus.Event{
 		Type:   "monitor.scan.completed",
 		Source: "monitor",
@@ -139,6 +146,50 @@ func (s *Service) ScanAllRates(ctx context.Context) {
 		Summary: "倍率扫描完成",
 		Data:    map[string]any{"job": "rates", "channels": len(list), "failed": failed, "duration_ms": time.Since(started).Milliseconds()},
 	})
+}
+
+func scanChannels(
+	ctx context.Context,
+	list []storage.Channel,
+	concurrency int,
+	scan func(*storage.Channel) error,
+) int {
+	if len(list) == 0 {
+		return 0
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > len(list) {
+		concurrency = len(list)
+	}
+
+	jobs := make(chan int)
+	var failed atomic.Int64
+	var workers sync.WaitGroup
+	workers.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				if err := scan(&list[index]); err != nil {
+					failed.Add(1)
+				}
+			}
+		}()
+	}
+
+sendLoop:
+	for index := range list {
+		select {
+		case jobs <- index:
+		case <-ctx.Done():
+			break sendLoop
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	return int(failed.Load())
 }
 
 // RefreshBalance 单个渠道余额刷新，可被 API 手动触发。

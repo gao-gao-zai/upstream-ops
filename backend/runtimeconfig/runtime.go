@@ -119,13 +119,24 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	oldScheduler := m.scheduler
 	m.mu.RUnlock()
 
-	cfg, err := config.LoadFile(path)
+	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, err
 	}
 
 	authSvc, err := buildAuth(cfg.Auth, secret)
 	if err != nil {
+		return nil, err
+	}
+
+	if factory == nil {
+		return nil, fmt.Errorf("scheduler factory is nil")
+	}
+	newScheduler := factory(cfg.Scheduler, cfg.Proxy)
+	if newScheduler == nil {
+		return nil, fmt.Errorf("scheduler factory returned nil")
+	}
+	if err := newScheduler.Start(); err != nil {
 		return nil, err
 	}
 
@@ -147,11 +158,6 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	if channelSvc != nil {
 		channelSvc.UpdateProxyConfig(cfg.Proxy)
 		channelSvc.UpdateUpstreamConfig(cfg.Upstream)
-	}
-
-	newScheduler := factory(cfg.Scheduler, cfg.Proxy)
-	if err := newScheduler.Start(); err != nil {
-		return nil, err
 	}
 
 	m.mu.Lock()

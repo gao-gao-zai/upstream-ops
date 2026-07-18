@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Bell,
@@ -90,6 +90,7 @@ export default function SettingsPage() {
   const refresh = useTriggerRefresh();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [form, setForm] = useState<SystemConfig | null>(null);
+  const lastSavedConfigSnapshot = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [applying, setApplying] = useState(false);
   const [configSavedPendingApply, setConfigSavedPendingApply] = useState(false);
@@ -110,10 +111,23 @@ export default function SettingsPage() {
   const [versionInfo, setVersionInfo] = useState<AppVersion | null>(null);
 
   useEffect(() => {
-    if (query.data?.config) {
-      setForm(query.data.config);
-    }
-  }, [query.data]);
+    const config = query.data?.config;
+    if (!config) return;
+
+    const previousSavedSnapshot = lastSavedConfigSnapshot.current;
+    const nextSavedSnapshot = stableStringify(config);
+    setForm((current) => {
+      if (!current) return config;
+      if (
+        previousSavedSnapshot !== null &&
+        stableStringify(current) === previousSavedSnapshot
+      ) {
+        return config;
+      }
+      return current;
+    });
+    lastSavedConfigSnapshot.current = nextSavedSnapshot;
+  }, [query.data?.config]);
 
   useEffect(() => {
     if (appVersion.data) {

@@ -42,6 +42,52 @@ func openTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func TestScanChannelsHonorsConcurrency(t *testing.T) {
+	list := make([]storage.Channel, 6)
+	started := make(chan struct{}, len(list))
+	release := make(chan struct{})
+	done := make(chan int, 1)
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var completed atomic.Int32
+
+	go func() {
+		done <- scanChannels(context.Background(), list, 2, func(*storage.Channel) error {
+			current := active.Add(1)
+			for {
+				previous := maxActive.Load()
+				if current <= previous || maxActive.CompareAndSwap(previous, current) {
+					break
+				}
+			}
+			started <- struct{}{}
+			<-release
+			completed.Add(1)
+			active.Add(-1)
+			return nil
+		})
+	}()
+
+	<-started
+	<-started
+	select {
+	case <-started:
+		t.Fatal("more than two scans started before a worker was released")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	if failed := <-done; failed != 0 {
+		t.Fatalf("failed scans = %d", failed)
+	}
+	if got := maxActive.Load(); got != 2 {
+		t.Fatalf("max active scans = %d, want 2", got)
+	}
+	if got := completed.Load(); got != int32(len(list)) {
+		t.Fatalf("completed scans = %d, want %d", got, len(list))
+	}
+}
+
 func TestRefreshRatesSyncAnnouncementsAndNotify(t *testing.T) {
 	db := openTestDB(t)
 	channels := storage.NewChannels(db)

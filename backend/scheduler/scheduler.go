@@ -169,7 +169,7 @@ func (s *Scheduler) runBalance() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	started := time.Now()
-	s.monitor.ScanAllBalances(ctx)
+	s.monitor.ScanAllBalancesWithConcurrency(ctx, s.cfg.Concurrency)
 	if s.captchas != nil && s.cipher != nil {
 		if _, err := captcha.RefreshAllBalancesWithProxy(ctx, s.captchas, s.cipher, s.log, s.proxy); err != nil {
 			s.log.Warn("refresh captcha balances failed", "err", err)
@@ -182,7 +182,7 @@ func (s *Scheduler) runRates() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	started := time.Now()
-	s.monitor.ScanAllRates(ctx)
+	s.monitor.ScanAllRatesWithConcurrency(ctx, s.cfg.Concurrency)
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "倍率监控任务完成", Data: map[string]any{"job": "rates", "duration_ms": time.Since(started).Milliseconds()}})
 }
 
