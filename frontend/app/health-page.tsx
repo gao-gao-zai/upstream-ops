@@ -511,11 +511,13 @@ function TargetSettingsSheet({
   open,
   onOpenChange,
   settings,
+  loading,
   onSaved,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   settings: HealthSettings | null
+  loading: boolean
   onSaved: () => void
 }) {
   const [draft, setDraft] = useState<HealthTarget[]>([])
@@ -670,6 +672,13 @@ function TargetSettingsSheet({
           <SheetDescription>全局默认值统一生效，单渠道开启覆写后使用自定义值。</SheetDescription>
         </SheetHeader>
         <div className="mt-5 space-y-6">
+          {loading && !settings ? (
+            <div className="flex min-h-64 flex-col items-center justify-center gap-3 text-sm text-muted-foreground" aria-live="polite">
+              <Loader2 className="size-5 animate-spin text-primary" />
+              <span>正在同步渠道配置</span>
+            </div>
+          ) : (
+            <>
           {defaults ? (
             <section className="border-b border-border pb-5">
               <div className="mb-3 flex items-center justify-between gap-3">
@@ -856,9 +865,11 @@ function TargetSettingsSheet({
               })}
             </div>
           </section>
+            </>
+          )}
         </div>
         <SheetFooter className="mt-5 border-t border-border pt-4">
-          <Button onClick={() => void save()} disabled={saving || !defaults || draft.length === 0}>
+          <Button onClick={() => void save()} disabled={loading || saving || !defaults || draft.length === 0}>
             {saving ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
             保存配置
           </Button>
@@ -1018,6 +1029,7 @@ export default function HealthPage() {
   const [groupFilter, setGroupFilter] = useState("all")
   const [collecting, setCollecting] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsLoading, setSettingsLoading] = useState(false)
   const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null)
   const [selected, setSelected] = useState<HealthChannelOverview | null>(null)
   const overview = useHealthOverview(window)
@@ -1052,12 +1064,15 @@ export default function HealthPage() {
   }
 
   async function syncTargets() {
+    setSettingsOpen(true)
+    setSettingsLoading(true)
     try {
       const settings = await apiFetch<HealthSettings>("/health/settings?sync=true")
       setHealthSettings(settings)
-      setSettingsOpen(true)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "同步渠道失败")
+    } finally {
+      setSettingsLoading(false)
     }
   }
 
@@ -1092,9 +1107,9 @@ export default function HealthPage() {
             ))}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:flex">
-            <Button variant="outline" size="sm" onClick={() => void syncTargets()}>
-              <Settings2 className="size-3.5" />
-              配置
+            <Button variant="outline" size="sm" onClick={() => void syncTargets()} disabled={settingsLoading}>
+              {settingsLoading ? <Loader2 className="size-3.5 animate-spin" /> : <Settings2 className="size-3.5" />}
+              {settingsLoading ? "加载中" : "配置"}
             </Button>
             <Button size="sm" onClick={() => void collect()} disabled={collecting}>
               {collecting ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
@@ -1252,6 +1267,7 @@ export default function HealthPage() {
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         settings={healthSettings}
+        loading={settingsLoading}
         onSaved={overview.refetch}
       />
       <ChannelDetailSheet
