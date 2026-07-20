@@ -1,9 +1,11 @@
 package scheduler
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +14,23 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
+
+type blockingHealthService struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingHealthService) Collect(context.Context) error {
+	s.calls.Add(1)
+	close(s.started)
+	<-s.release
+	return nil
+}
+
+func (s *blockingHealthService) DeleteObservationsBefore(time.Time) (int64, error) {
+	return 0, nil
+}
 
 func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -78,5 +97,37 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 	}
 	if total != 0 || len(list) != 0 {
 		t.Fatalf("announcements not cleaned: total=%d list=%#v", total, list)
+	}
+}
+
+func TestRunHealthCollectSkipsOverlappingRuns(t *testing.T) {
+	health := &blockingHealthService{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	s := New(
+		config.SchedulerConfig{},
+		nil, nil, nil, nil, nil, nil, nil, config.ProxyConfig{},
+		nil, health, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+
+	done := make(chan struct{})
+	go func() {
+		s.runHealthCollect()
+		close(done)
+	}()
+	<-health.started
+
+	s.runHealthCollect()
+	if got := health.calls.Load(); got != 1 {
+		t.Fatalf("health collect calls = %d, want 1", got)
+	}
+
+	close(health.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("first health collect did not finish")
 	}
 }

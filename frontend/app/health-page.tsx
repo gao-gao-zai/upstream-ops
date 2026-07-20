@@ -35,6 +35,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
@@ -47,6 +48,8 @@ import type {
   HealthState,
   HealthTarget,
   HealthTargetOverrides,
+  HealthThresholdPolicy,
+  HealthThresholdPreview,
   HealthTrendPoint,
 } from "@/lib/api-types"
 import {
@@ -476,12 +479,14 @@ function NumberField({
   onChange,
   step = "1",
   min = "0",
+  max,
 }: {
   label: string
   value: number
   onChange: (value: number) => void
   step?: string
   min?: string
+  max?: string
 }) {
   return (
     <div className="space-y-1">
@@ -489,6 +494,7 @@ function NumberField({
       <Input
         type="number"
         min={min}
+        max={max}
         step={step}
         value={String(value)}
         onChange={(event) => onChange(Number(event.target.value))}
@@ -498,13 +504,98 @@ function NumberField({
   )
 }
 
+function cloneThresholds(value: HealthThresholdPolicy): HealthThresholdPolicy {
+  return {
+    ...value,
+    unknown: { ...value.unknown },
+    open: { ...value.open },
+    degraded: { ...value.degraded },
+    half_open: { ...value.half_open },
+    healthy: { ...value.healthy },
+  }
+}
+
+type ThresholdSection = "unknown" | "open" | "degraded" | "half_open" | "healthy"
+
+function ThresholdEditor({
+  value,
+  onChange,
+}: {
+  value: HealthThresholdPolicy
+  onChange: (value: HealthThresholdPolicy) => void
+}) {
+  function updateSection(section: ThresholdSection, patch: Record<string, number>) {
+    onChange({
+      ...value,
+      [section]: { ...value[section], ...patch },
+    })
+  }
+
+  return (
+    <div className="border-y border-border">
+      <div className="grid gap-3 px-3 py-3 sm:grid-cols-2 lg:grid-cols-4">
+        <NumberField
+          label="评估窗口（秒）"
+          value={value.evaluation_window_seconds}
+          min="30"
+          step="30"
+          onChange={(next) => onChange({ ...value, evaluation_window_seconds: next })}
+        />
+      </div>
+      <div className="border-t border-border px-3 py-3">
+        <p className="mb-2 text-xs font-medium">未知状态</p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <NumberField label="样本过期（秒）" value={value.unknown.stale_after_seconds} onChange={(next) => updateSection("unknown", { stale_after_seconds: next })} />
+          <NumberField label="最小有效样本" value={value.unknown.minimum_samples} min="1" onChange={(next) => updateSection("unknown", { minimum_samples: next })} />
+        </div>
+      </div>
+      <div className="border-t border-border px-3 py-3">
+        <p className="mb-2 text-xs font-medium">故障状态</p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <NumberField label="保守可用率 ≤" value={value.open.availability_enter} step="0.01" onChange={(next) => updateSection("open", { availability_enter: next })} />
+          <NumberField label="统计最小样本" value={value.open.minimum_samples} min="1" onChange={(next) => updateSection("open", { minimum_samples: next })} />
+          <NumberField label="连续普通失败" value={value.open.consecutive_failures} min="1" onChange={(next) => updateSection("open", { consecutive_failures: next })} />
+          <NumberField label="连续鉴权失败" value={value.open.consecutive_auth_failures} min="1" onChange={(next) => updateSection("open", { consecutive_auth_failures: next })} />
+          <NumberField label="连续额度失败" value={value.open.consecutive_quota_failures} min="1" onChange={(next) => updateSection("open", { consecutive_quota_failures: next })} />
+          <NumberField label="持续命中（秒）" value={value.open.enter_for_seconds} onChange={(next) => updateSection("open", { enter_for_seconds: next })} />
+        </div>
+      </div>
+      <div className="border-t border-border px-3 py-3">
+        <p className="mb-2 text-xs font-medium">降级状态</p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <NumberField label="可用率 ≤" value={value.degraded.availability_enter} step="0.01" onChange={(next) => updateSection("degraded", { availability_enter: next })} />
+          <NumberField label="统计最小样本" value={value.degraded.minimum_samples} min="1" onChange={(next) => updateSection("degraded", { minimum_samples: next })} />
+          <NumberField label="最小失败数" value={value.degraded.minimum_failures} min="1" onChange={(next) => updateSection("degraded", { minimum_failures: next })} />
+          <NumberField label="TTFT P95 ≥（ms）" value={value.degraded.ttft_enter_ms} min="1" onChange={(next) => updateSection("degraded", { ttft_enter_ms: next })} />
+          <NumberField label="持续命中（秒）" value={value.degraded.enter_for_seconds} onChange={(next) => updateSection("degraded", { enter_for_seconds: next })} />
+        </div>
+      </div>
+      <div className="border-t border-border px-3 py-3">
+        <p className="mb-2 text-xs font-medium">恢复观察</p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <NumberField label="故障冷却（秒）" value={value.half_open.open_cooldown_seconds} onChange={(next) => updateSection("half_open", { open_cooldown_seconds: next })} />
+          <NumberField label="连续探测成功" value={value.half_open.consecutive_probe_successes} min="1" onChange={(next) => updateSection("half_open", { consecutive_probe_successes: next })} />
+          <NumberField label="观察时间（秒）" value={value.half_open.observation_seconds} min="1" onChange={(next) => updateSection("half_open", { observation_seconds: next })} />
+          <NumberField label="允许失败数" value={value.half_open.maximum_failures} onChange={(next) => updateSection("half_open", { maximum_failures: next })} />
+        </div>
+      </div>
+      <div className="border-t border-border px-3 py-3">
+        <p className="mb-2 text-xs font-medium">健康恢复</p>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <NumberField label="恢复可用率 ≥" value={value.healthy.availability_recover} step="0.01" onChange={(next) => updateSection("healthy", { availability_recover: next })} />
+          <NumberField label="恢复 TTFT ≤（ms）" value={value.healthy.ttft_recover_ms} min="1" onChange={(next) => updateSection("healthy", { ttft_recover_ms: next })} />
+          <NumberField label="连续成功次数" value={value.healthy.consecutive_successes} min="1" onChange={(next) => updateSection("healthy", { consecutive_successes: next })} />
+          <NumberField label="稳定持续（秒）" value={value.healthy.recover_for_seconds} onChange={(next) => updateSection("healthy", { recover_for_seconds: next })} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function targetHasOverride(target: HealthTarget) {
   return target.backfill_delay_seconds_override != null ||
-    target.stale_after_seconds_override != null ||
-    target.availability_degraded_override != null ||
-    target.availability_open_override != null ||
-    target.ttft_degraded_ms_override != null ||
-    target.poll_interval_seconds_override != null
+    target.poll_interval_seconds_override != null ||
+    target.threshold_overrides != null
 }
 
 function TargetSettingsSheet({
@@ -523,14 +614,22 @@ function TargetSettingsSheet({
   const [draft, setDraft] = useState<HealthTarget[]>([])
   const [defaults, setDefaults] = useState<HealthSettings["defaults"] | null>(null)
   const [saving, setSaving] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
+  const [preview, setPreview] = useState<HealthThresholdPreview | null>(null)
   const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null)
   const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(new Set())
   const [search, setSearch] = useState("")
+  const { confirm, dialog } = useConfirm()
 
   useEffect(() => {
     if (!settings || !open) return
-    setDraft(settings.targets.map((target) => ({ ...target })))
-    setDefaults({ ...settings.defaults })
+    setDraft(settings.targets.map((target) => ({
+      ...target,
+      threshold_overrides: target.threshold_overrides ? cloneThresholds(target.threshold_overrides) : null,
+      effective_thresholds: cloneThresholds(target.effective_thresholds),
+    })))
+    setDefaults({ ...settings.defaults, thresholds: cloneThresholds(settings.defaults.thresholds) })
+    setPreview(null)
     setExpandedTargetKey(null)
     setExpandedGroupKeys(new Set())
     setSearch("")
@@ -570,14 +669,22 @@ function TargetSettingsSheet({
   }
 
   function update(id: number, patch: Partial<HealthTarget>) {
+    setPreview(null)
     setDraft((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item))
   }
 
   function updateDefault(key: keyof HealthSettings["defaults"], value: number) {
+    setPreview(null)
     setDefaults((current) => current ? { ...current, [key]: value } : current)
   }
 
+  function updateDefaultThresholds(value: HealthThresholdPolicy) {
+    setPreview(null)
+    setDefaults((current) => current ? { ...current, thresholds: value } : current)
+  }
+
   function setOverride(id: number, enabled: boolean) {
+    setPreview(null)
     setDraft((items) => items.map((target) => {
       if (target.id !== id) return target
       if (!enabled) {
@@ -589,27 +696,24 @@ function TargetSettingsSheet({
           availability_open_override: null,
           ttft_degraded_ms_override: null,
           poll_interval_seconds_override: null,
+          threshold_overrides: null,
+          effective_thresholds: defaults ? cloneThresholds(defaults.thresholds) : target.effective_thresholds,
         }
       }
       return {
         ...target,
         backfill_delay_seconds: defaults?.backfill_delay_seconds ?? target.backfill_delay_seconds,
-        stale_after_seconds: defaults?.stale_after_seconds ?? target.stale_after_seconds,
-        availability_degraded: defaults?.availability_degraded ?? target.availability_degraded,
-        availability_open: defaults?.availability_open ?? target.availability_open,
-        ttft_degraded_ms: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
         poll_interval_seconds: defaults?.poll_interval_seconds ?? target.poll_interval_seconds,
         backfill_delay_seconds_override: defaults?.backfill_delay_seconds ?? target.backfill_delay_seconds,
-        stale_after_seconds_override: defaults?.stale_after_seconds ?? target.stale_after_seconds,
-        availability_degraded_override: defaults?.availability_degraded ?? target.availability_degraded,
-        availability_open_override: defaults?.availability_open ?? target.availability_open,
-        ttft_degraded_ms_override: defaults?.ttft_degraded_ms ?? target.ttft_degraded_ms,
         poll_interval_seconds_override: defaults?.poll_interval_seconds ?? target.poll_interval_seconds,
+        threshold_overrides: defaults ? cloneThresholds(defaults.thresholds) : cloneThresholds(target.effective_thresholds),
+        effective_thresholds: defaults ? cloneThresholds(defaults.thresholds) : cloneThresholds(target.effective_thresholds),
       }
     }))
   }
 
   function updateOverride(id: number, field: keyof HealthTargetOverrides, value: number) {
+    setPreview(null)
     setDraft((items) => items.map((target) => {
       if (target.id !== id) return target
       switch (field) {
@@ -629,30 +733,77 @@ function TargetSettingsSheet({
     }))
   }
 
+  function updateThresholdOverride(id: number, value: HealthThresholdPolicy) {
+    setPreview(null)
+    setDraft((items) => items.map((target) => target.id === id ? {
+      ...target,
+      threshold_overrides: value,
+      effective_thresholds: value,
+    } : target))
+  }
+
+  function settingsPayload() {
+    if (!defaults) return null
+    return {
+      defaults,
+      channels: draft.filter((target) => !target.retired_at).map((target) => ({
+        id: target.id,
+        enabled: target.enabled,
+        auto_backfill_enabled: target.auto_backfill_enabled,
+        backfill_model: target.backfill_model,
+        backfill_api_format: target.backfill_api_format,
+        threshold_overrides: target.threshold_overrides ?? null,
+        overrides: {
+          backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
+          stale_after_seconds: null,
+          availability_degraded: null,
+          availability_open: null,
+          ttft_degraded_ms: null,
+          poll_interval_seconds: target.poll_interval_seconds_override ?? null,
+        },
+      })),
+    }
+  }
+
+  async function runPreview(showToast = true) {
+    const payload = settingsPayload()
+    if (!payload) return null
+    setPreviewing(true)
+    try {
+      const result = await apiFetch<HealthThresholdPreview>("/health/settings/preview", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+      setPreview(result)
+      if (showToast) {
+        const affected = result.changed + result.pending
+        toast.success(affected > 0 ? `预演完成，${affected} 个渠道会立即或延迟变化` : "预演完成，渠道状态不变")
+      }
+      return result
+    } finally {
+      setPreviewing(false)
+    }
+  }
+
   async function save() {
     if (!defaults) return
     setSaving(true)
     try {
+      const result = await runPreview(false)
+      if (!result) return
+      if (result.changed > 0 || result.pending > 0) {
+        const accepted = await confirm({
+          title: "确认应用健康阈值",
+          description: `新阈值预计立即改变 ${result.changed} 个渠道，另有 ${result.pending} 个进入待切换；结果中故障 ${result.open} 个、降级 ${result.degraded} 个、未知 ${result.unknown} 个。`,
+          confirmLabel: "应用配置",
+        })
+        if (!accepted) return
+      }
+      const payload = settingsPayload()
+      if (!payload) return
       await apiFetch("/health/settings", {
         method: "PUT",
-        body: JSON.stringify({
-          defaults,
-          channels: draft.filter((target) => !target.retired_at).map((target) => ({
-            id: target.id,
-            enabled: target.enabled,
-            auto_backfill_enabled: target.auto_backfill_enabled,
-            backfill_model: target.backfill_model,
-            backfill_api_format: target.backfill_api_format,
-            overrides: {
-              backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
-              stale_after_seconds: target.stale_after_seconds_override ?? null,
-              availability_degraded: target.availability_degraded_override ?? null,
-              availability_open: target.availability_open_override ?? null,
-              ttft_degraded_ms: target.ttft_degraded_ms_override ?? null,
-              poll_interval_seconds: target.poll_interval_seconds_override ?? null,
-            },
-          })),
-        }),
+        body: JSON.stringify(payload),
       })
       toast.success("健康监控配置已保存")
       onOpenChange(false)
@@ -688,13 +839,27 @@ function TargetSettingsSheet({
                 </div>
                 <Badge variant="outline">默认</Badge>
               </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <NumberField label="上游补全延迟（秒）" value={defaults.backfill_delay_seconds} onChange={(value) => updateDefault("backfill_delay_seconds", value)} />
-                <NumberField label="样本过期（秒）" value={defaults.stale_after_seconds} onChange={(value) => updateDefault("stale_after_seconds", value)} />
-                <NumberField label="降级可用率" value={defaults.availability_degraded} step="0.01" onChange={(value) => updateDefault("availability_degraded", value)} />
-                <NumberField label="故障可用率" value={defaults.availability_open} step="0.01" onChange={(value) => updateDefault("availability_open", value)} />
-                <NumberField label="TTFT 阈值（ms）" value={defaults.ttft_degraded_ms} onChange={(value) => updateDefault("ttft_degraded_ms", value)} />
                 <NumberField label="采集间隔（秒）" value={defaults.poll_interval_seconds} min="10" step="5" onChange={(value) => updateDefault("poll_interval_seconds", value)} />
+              </div>
+              <div className="mt-4">
+                <div className="mb-2">
+                  <h4 className="text-xs font-medium">采集执行参数</h4>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">保存后从下一轮采集开始生效，定时采集与立即采集共用这些参数。</p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <NumberField label="主动探测并发数（1–10）" value={defaults.probe_concurrency} min="1" max="10" onChange={(value) => updateDefault("probe_concurrency", value)} />
+                  <NumberField label="单目标超时（秒，5–120）" value={defaults.probe_timeout_seconds} min="5" max="120" step="5" onChange={(value) => updateDefault("probe_timeout_seconds", value)} />
+                  <NumberField label="整轮超时（秒，60–900）" value={defaults.collect_timeout_seconds} min="60" max="900" step="30" onChange={(value) => updateDefault("collect_timeout_seconds", value)} />
+                </div>
+              </div>
+              <div className="mt-4">
+                <div className="mb-2">
+                  <h4 className="text-xs font-medium">状态判定阈值</h4>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">进入阈值与恢复阈值分离，避免边界附近频繁切换。</p>
+                </div>
+                <ThresholdEditor value={defaults.thresholds} onChange={updateDefaultThresholds} />
               </div>
             </section>
           ) : null}
@@ -791,13 +956,15 @@ function TargetSettingsSheet({
                             ) : null}
                           </div>
                           {overridden ? (
-                            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
-                              <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => updateOverride(target.id, "backfill_delay_seconds", value)} />
-                              <NumberField label="样本过期（秒）" value={target.stale_after_seconds} onChange={(value) => updateOverride(target.id, "stale_after_seconds", value)} />
-                              <NumberField label="降级可用率" value={target.availability_degraded} step="0.01" onChange={(value) => updateOverride(target.id, "availability_degraded", value)} />
-                              <NumberField label="故障可用率" value={target.availability_open} step="0.01" onChange={(value) => updateOverride(target.id, "availability_open", value)} />
-                              <NumberField label="TTFT 阈值（ms）" value={target.ttft_degraded_ms} onChange={(value) => updateOverride(target.id, "ttft_degraded_ms", value)} />
-                              <NumberField label="采集间隔（秒）" value={target.poll_interval_seconds} min="10" step="5" onChange={(value) => updateOverride(target.id, "poll_interval_seconds", value)} />
+                            <div className="space-y-4">
+                              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => updateOverride(target.id, "backfill_delay_seconds", value)} />
+                                <NumberField label="采集间隔（秒）" value={target.poll_interval_seconds} min="10" step="5" onChange={(value) => updateOverride(target.id, "poll_interval_seconds", value)} />
+                              </div>
+                              <ThresholdEditor
+                                value={target.threshold_overrides ?? target.effective_thresholds}
+                                onChange={(value) => updateThresholdOverride(target.id, value)}
+                              />
                             </div>
                           ) : (
                             <p className="text-xs text-muted-foreground">当前使用全局默认值</p>
@@ -868,12 +1035,43 @@ function TargetSettingsSheet({
             </>
           )}
         </div>
+        {preview ? (
+          <div className="mt-5 border-y border-border py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium">阈值预演</span>
+              <Badge variant="outline">{preview.changed} 个状态变化</Badge>
+              {preview.pending > 0 ? <Badge variant="outline">{preview.pending} 个待切换</Badge> : null}
+              <Badge variant="outline" className={stateClass("open")}>故障 {preview.open}</Badge>
+              <Badge variant="outline" className={stateClass("degraded")}>降级 {preview.degraded}</Badge>
+              <Badge variant="outline" className={stateClass("healthy")}>健康 {preview.healthy}</Badge>
+              <Badge variant="outline">未知 {preview.unknown}</Badge>
+            </div>
+            {preview.items.some((item) => item.before_state !== item.after_state || item.pending_state) ? (
+              <div className="mt-3 max-h-40 overflow-y-auto border-t border-border">
+                {preview.items.filter((item) => item.before_state !== item.after_state || item.pending_state).map((item) => (
+                  <div key={item.target_id} className="flex items-center gap-2 border-b border-border px-2 py-2 text-xs last:border-b-0">
+                    <span className="min-w-0 flex-1 truncate">{item.name}</span>
+                    <StateBadge state={item.before_state} />
+                    <ChevronRight className="size-3.5 text-muted-foreground" />
+                    <StateBadge state={item.after_state} />
+                    {item.pending_state ? <Badge variant="outline">待切换 {stateText[item.pending_state]}</Badge> : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <SheetFooter className="mt-5 border-t border-border pt-4">
-          <Button onClick={() => void save()} disabled={loading || saving || !defaults || draft.length === 0}>
+          <Button variant="outline" onClick={() => void runPreview()} disabled={loading || saving || previewing || !defaults || draft.length === 0}>
+            {previewing ? <Loader2 className="animate-spin" /> : <ShieldAlert />}
+            预演影响
+          </Button>
+          <Button onClick={() => void save()} disabled={loading || saving || previewing || !defaults || draft.length === 0}>
             {saving ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
             保存配置
           </Button>
         </SheetFooter>
+        {dialog}
       </SheetContent>
     </Sheet>
   )
@@ -898,12 +1096,16 @@ function ChannelDetailSheet({
   onOpenChange: (open: boolean) => void
 }) {
   const [page, setPage] = useState(1)
+  const [activeTab, setActiveTab] = useState("requests")
   const targetID = channel?.target.id ?? null
-  const trend = useHealthTrend(targetID, window)
-  const observations = useHealthObservations(targetID, window, page, 50)
-  const transitions = useHealthTransitions(targetID, 100)
+  const trend = useHealthTrend(targetID, window, activeTab === "trend")
+  const observations = useHealthObservations(targetID, window, page, 50, activeTab === "requests")
+  const transitions = useHealthTransitions(targetID, 100, activeTab === "transitions")
 
-  useEffect(() => setPage(1), [targetID, window])
+  useEffect(() => {
+    setPage(1)
+    setActiveTab("requests")
+  }, [targetID, window])
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -918,7 +1120,7 @@ function ChannelDetailSheet({
           </SheetDescription>
         </SheetHeader>
         {channel ? (
-          <Tabs defaultValue="requests" className="mt-5">
+          <Tabs value={activeTab} onValueChange={setActiveTab} className="mt-5">
             <TabsList>
               <TabsTrigger value="requests">请求明细</TabsTrigger>
               <TabsTrigger value="trend">渠道趋势</TabsTrigger>
@@ -941,7 +1143,7 @@ function ChannelDetailSheet({
                   <TableBody>
                     {observations.loading && !observations.data ? (
                       <TableRow><TableCell colSpan={7} className="h-32 text-center"><Loader2 className="mx-auto animate-spin" /></TableCell></TableRow>
-                    ) : observations.data?.items.length ? observations.data.items.map((item) => (
+                    ) : observations.data?.items?.length ? observations.data.items.map((item) => (
                       <TableRow key={item.id}>
                         <TableCell className="whitespace-nowrap" title={dateTime(item.started_at)}>
                           {dateTime(item.started_at)}
@@ -1035,9 +1237,10 @@ export default function HealthPage() {
   const overview = useHealthOverview(window)
 
   useEffect(() => {
+    if (selected) return
     const timer = windowThis.setInterval(() => overview.refetch(), 15000)
     return () => windowThis.clearInterval(timer)
-  }, [overview.refetch])
+  }, [overview.refetch, selected])
 
   const channels = useMemo(() => {
     const rows = overview.data?.channels ?? []
@@ -1107,9 +1310,16 @@ export default function HealthPage() {
             ))}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:flex">
-            <Button variant="outline" size="sm" onClick={() => void syncTargets()} disabled={settingsLoading}>
+            <Button
+              variant="outline"
+              size="sm"
+              className="border-primary/40 bg-primary/5 text-primary hover:bg-primary/10"
+              onClick={() => void syncTargets()}
+              disabled={settingsLoading}
+              title="配置健康采集参数、全局状态阈值和单渠道阈值覆写"
+            >
               {settingsLoading ? <Loader2 className="size-3.5 animate-spin" /> : <Settings2 className="size-3.5" />}
-              {settingsLoading ? "加载中" : "配置"}
+              {settingsLoading ? "加载中" : "健康配置"}
             </Button>
             <Button size="sm" onClick={() => void collect()} disabled={collecting}>
               {collecting ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
@@ -1118,6 +1328,22 @@ export default function HealthPage() {
           </div>
         </div>
       </header>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border border-primary/20 bg-primary/5 px-3 py-2 text-xs">
+        <div className="flex items-center gap-2 text-primary">
+          <Settings2 className="size-3.5 shrink-0" />
+          <span>采集并发、超时和状态切换阈值可在“健康配置”中统一调整。</span>
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-xs text-primary hover:bg-primary/10"
+          onClick={() => void syncTargets()}
+          disabled={settingsLoading}
+        >
+          打开设置
+        </Button>
+      </div>
 
       {overview.error ? (
         <div className="border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">{overview.error}</div>
@@ -1154,7 +1380,7 @@ export default function HealthPage() {
             <h2 className="flex items-center gap-2 text-sm font-medium"><Layers3 className="size-4 text-brand" />分组健康</h2>
             <p className="mt-0.5 text-[11px] text-muted-foreground">每个下游分组独立展示趋势，可展开查看组内渠道</p>
           </div>
-          <span className="text-[11px] text-muted-foreground">{overview.data?.groups.length ?? 0} 个分组</span>
+          <span className="text-[11px] text-muted-foreground">{overview.data?.groups?.length ?? 0} 个分组</span>
         </div>
         <GroupHealthCards
           groups={overview.data?.groups ?? []}
@@ -1260,7 +1486,7 @@ export default function HealthPage() {
       <div className="grid gap-2 text-[11px] text-muted-foreground sm:grid-cols-3">
         <div className="flex items-start gap-2"><TimerReset className="mt-0.5 size-3.5 shrink-0" /><span>输出 TPS 使用总耗时减首字延迟估算，明细中标记为“估算”。</span></div>
         <div className="flex items-start gap-2"><ShieldAlert className="mt-0.5 size-3.5 shrink-0" /><span>下游失败但上游存在用量时仍计为下游失败，并记录上游匹配。</span></div>
-        <div className="flex items-start gap-2"><CircleHelp className="mt-0.5 size-3.5 shrink-0" /><span>仅有上游补全数据时状态保持未知，不据此判断下游链路健康。</span></div>
+        <div className="flex items-start gap-2"><CircleHelp className="mt-0.5 size-3.5 shrink-0" /><span>主动补全请求作为真实健康样本参与判定；普通未验证的上游记录不参与。</span></div>
       </div>
 
       <TargetSettingsSheet

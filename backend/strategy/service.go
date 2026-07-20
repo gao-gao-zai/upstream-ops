@@ -19,7 +19,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 2
+const plannerVersion = 3
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -33,14 +33,15 @@ type Service struct {
 	downstreams *storage.Downstreams
 	rates       *storage.Rates
 	channels    *storage.Channels
+	health      *storage.Health
 	control     controlClient
 	log         *slog.Logger
 	events      eventbus.Publisher
 	executeMu   sync.Mutex
 }
 
-func NewService(repo *storage.Strategies, margins *storage.Margins, downstreams *storage.Downstreams, rates *storage.Rates, channels *storage.Channels, control controlClient, log *slog.Logger) (*Service, error) {
-	service := &Service{repo: repo, margins: margins, downstreams: downstreams, rates: rates, channels: channels, control: control, log: log}
+func NewService(repo *storage.Strategies, margins *storage.Margins, downstreams *storage.Downstreams, rates *storage.Rates, channels *storage.Channels, health *storage.Health, control controlClient, log *slog.Logger) (*Service, error) {
+	service := &Service{repo: repo, margins: margins, downstreams: downstreams, rates: rates, channels: channels, health: health, control: control, log: log}
 	if _, err := repo.EnsureDefaultPolicy(); err != nil {
 		return nil, err
 	}
@@ -255,7 +256,12 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err != nil {
 		return nil, err
 	}
-	plan, actions, scenarios, err := s.buildPlan(*policy, state, facts24, facts1, trigger, now)
+	healthSignals, healthSummary, err := s.healthSignals(downstreamItem.ID)
+	if err != nil {
+		return nil, err
+	}
+	healthSummary = summarizeChannelHealth(state.Channels, healthSignals, healthSummary)
+	plan, actions, scenarios, err := s.buildPlan(*policy, state, facts24, facts1, healthSignals, healthSummary, trigger, now)
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +302,86 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 		}
 	}
 	return detail, nil
+}
+
+type channelHealth struct {
+	state  storage.HealthState
+	reason string
+}
+
+type healthSummary struct {
+	used       bool
+	configured int
+	healthy    int
+	degraded   int
+	halfOpen   int
+	open       int
+	unknown    int
+	manualOff  int
+}
+
+func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, healthSummary, error) {
+	summary := healthSummary{used: s.health != nil}
+	if s.health == nil {
+		return nil, summary, nil
+	}
+	targets, err := s.health.ListTargets(false)
+	if err != nil {
+		return nil, summary, err
+	}
+	snapshots, err := s.health.ListSnapshots()
+	if err != nil {
+		return nil, summary, err
+	}
+	snapshotByTarget := make(map[uint]storage.HealthSnapshot, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotByTarget[snapshot.TargetID] = snapshot
+	}
+	signals := make(map[int64]channelHealth)
+	for _, target := range targets {
+		if target.DownstreamID != downstreamID {
+			continue
+		}
+		signal := channelHealth{state: storage.HealthStateUnknown, reason: "暂无健康快照"}
+		if snapshot, ok := snapshotByTarget[target.ID]; ok {
+			signal.state, signal.reason = snapshot.State, snapshot.Reason
+		}
+		if !target.Enabled {
+			signal.state, signal.reason = storage.HealthStateManualOff, "渠道健康监控已停用"
+		}
+		signals[target.DownstreamChannelID] = signal
+		summary.configured++
+	}
+	return signals, summary, nil
+}
+
+func summarizeChannelHealth(channels []downstream.RemoteChannel, signals map[int64]channelHealth, summary healthSummary) healthSummary {
+	summary.healthy, summary.degraded, summary.halfOpen = 0, 0, 0
+	summary.open, summary.unknown, summary.manualOff = 0, 0, 0
+	if !summary.used {
+		return summary
+	}
+	for _, channel := range channels {
+		if channel.Status != 1 {
+			continue
+		}
+		signal := signals[channel.ID]
+		switch signal.state {
+		case storage.HealthStateHealthy:
+			summary.healthy++
+		case storage.HealthStateDegraded:
+			summary.degraded++
+		case storage.HealthStateHalfOpen:
+			summary.halfOpen++
+		case storage.HealthStateOpen:
+			summary.open++
+		case storage.HealthStateManualOff:
+			summary.manualOff++
+		default:
+			summary.unknown++
+		}
+	}
+	return summary
 }
 
 func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, now time.Time) string {

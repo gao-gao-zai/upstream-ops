@@ -141,7 +141,7 @@ func main() {
 	marginSvc.SetEventPublisher(events)
 	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)
 	healthSvc.SetEventPublisher(events)
-	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, downstreamSvc, log)
+	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, healthRepo, downstreamSvc, log)
 	if err != nil {
 		log.Error("init strategy service failed", "err", err)
 		os.Exit(1)

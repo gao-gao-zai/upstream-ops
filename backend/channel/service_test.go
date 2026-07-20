@@ -3,12 +3,18 @@ package channel
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -346,5 +352,140 @@ func TestClearLoginInfoKeepsPasswordCredential(t *testing.T) {
 	}
 	if saved != nil {
 		t.Fatalf("auth session = %#v, want nil", saved)
+	}
+}
+
+func TestEnsureSessionDoesNotReloginAfterCallerTimeout(t *testing.T) {
+	svc, cipher := testService(t)
+	var loginCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			<-r.Context().Done()
+		case "/api/v1/auth/login":
+			loginCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	enc, err := cipher.Encrypt("password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &storage.Channel{
+		Name: "timeout", Type: storage.ChannelTypeSub2API, SiteURL: server.URL,
+		Username: "user", PasswordCipher: enc, CredentialMode: storage.CredentialModePassword,
+		MonitorEnabled: true, LastError: "existing error",
+	}
+	if err := svc.Channels.Create(ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.persistSession(ch.ID, &connector.AuthSession{
+		AccessToken: "access", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := svc.Resolve(context.Background(), ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err = svc.EnsureSession(ctx, ch, resolved, sub2api.New())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("EnsureSession error = %v, want deadline exceeded", err)
+	}
+	if loginCalls.Load() != 0 {
+		t.Fatalf("login calls = %d, want 0", loginCalls.Load())
+	}
+	logs, err := svc.MonitorLogs.List(ch.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("monitor logs = %#v, want none", logs)
+	}
+	updated, err := svc.Channels.FindByID(ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LastError != "existing error" {
+		t.Fatalf("last error = %q, want unchanged", updated.LastError)
+	}
+}
+
+func TestEnsureSessionCoalescesConcurrentLogin(t *testing.T) {
+	svc, cipher := testService(t)
+	var loginCalls atomic.Int32
+	var checkCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/auth/login":
+			loginCalls.Add(1)
+			time.Sleep(30 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"access_token":"access","expires_in":3600}}`))
+		case "/api/v1/auth/me":
+			checkCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	enc, err := cipher.Encrypt("password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := &storage.Channel{
+		Name: "concurrent", Type: storage.ChannelTypeSub2API, SiteURL: server.URL,
+		Username: "user", PasswordCipher: enc, CredentialMode: storage.CredentialModePassword,
+		MonitorEnabled: true,
+	}
+	if err := svc.Channels.Create(ch); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := svc.Resolve(context.Background(), ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var callers sync.WaitGroup
+	callers.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer callers.Done()
+			<-start
+			_, err := svc.EnsureSession(context.Background(), ch, resolved, sub2api.New())
+			errs <- err
+		}()
+	}
+	close(start)
+	callers.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("EnsureSession error: %v", err)
+		}
+	}
+	if loginCalls.Load() != 1 {
+		t.Fatalf("login calls = %d, want 1", loginCalls.Load())
+	}
+	if checkCalls.Load() != 1 {
+		t.Fatalf("check calls = %d, want 1", checkCalls.Load())
+	}
+	logs, err := svc.MonitorLogs.List(ch.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 1 || !logs[0].Success || logs[0].Job != storage.MonitorJobLogin {
+		t.Fatalf("monitor logs = %#v", logs)
 	}
 }

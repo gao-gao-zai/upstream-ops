@@ -332,14 +332,32 @@ const (
 	HealthStateManualOff HealthState = "manual_off"
 )
 
+const (
+	HealthProbeConcurrencyMin      = 1
+	HealthProbeConcurrencyMax      = 10
+	DefaultHealthProbeConcurrency  = 3
+	HealthProbeTimeoutSecondsMin   = 5
+	HealthProbeTimeoutSecondsMax   = 120
+	DefaultHealthProbeTimeout      = 30
+	HealthCollectTimeoutSecondsMin = 60
+	HealthCollectTimeoutSecondsMax = 900
+	DefaultHealthCollectTimeout    = 300
+)
+
 type HealthSettings struct {
-	ID                   uint    `gorm:"primaryKey" json:"id"`
-	BackfillDelaySeconds int     `gorm:"not null;default:90" json:"backfill_delay_seconds"`
-	StaleAfterSeconds    int     `gorm:"not null;default:300" json:"stale_after_seconds"`
-	AvailabilityDegraded float64 `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen     float64 `gorm:"not null;default:0.80" json:"availability_open"`
-	TTFTDegradedMS       int64   `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
-	PollIntervalSeconds  int     `gorm:"not null;default:30" json:"poll_interval_seconds"`
+	ID                    uint                  `gorm:"primaryKey" json:"id"`
+	BackfillDelaySeconds  int                   `gorm:"not null;default:90" json:"backfill_delay_seconds"`
+	StaleAfterSeconds     int                   `gorm:"not null;default:300" json:"stale_after_seconds"`
+	AvailabilityDegraded  float64               `gorm:"not null;default:0.95" json:"availability_degraded"`
+	AvailabilityOpen      float64               `gorm:"not null;default:0.80" json:"availability_open"`
+	TTFTDegradedMS        int64                 `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	PollIntervalSeconds   int                   `gorm:"not null;default:30" json:"poll_interval_seconds"`
+	ProbeConcurrency      int                   `gorm:"not null;default:3" json:"probe_concurrency"`
+	ProbeTimeoutSeconds   int                   `gorm:"not null;default:30" json:"probe_timeout_seconds"`
+	CollectTimeoutSeconds int                   `gorm:"not null;default:300" json:"collect_timeout_seconds"`
+	ThresholdsJSON        string                `gorm:"type:text;not null;default:''" json:"-"`
+	Thresholds            HealthThresholdPolicy `gorm:"-" json:"thresholds"`
+	PolicyVersion         uint                  `gorm:"not null;default:1" json:"policy_version"`
 }
 
 func (HealthSettings) TableName() string { return "health_settings" }
@@ -356,46 +374,49 @@ type HealthTargetOverrides struct {
 // HealthTarget is the durable monitoring identity for a downstream channel.
 // Snapshot fields preserve history after a binding or remote channel is removed.
 type HealthTarget struct {
-	ID                           uint       `gorm:"primaryKey" json:"id"`
-	DownstreamID                 uint       `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
-	DownstreamChannelID          int64      `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
-	Name                         string     `gorm:"size:256;not null" json:"name"`
-	DownstreamGroups             string     `gorm:"type:text" json:"-"`
-	RemoteStatus                 int        `gorm:"not null;default:0" json:"remote_status"`
-	Enabled                      bool       `gorm:"not null;default:false;index" json:"enabled"`
-	BackfillDelaySeconds         int        `gorm:"not null;default:90" json:"backfill_delay_seconds"`
-	StaleAfterSeconds            int        `gorm:"not null;default:300" json:"stale_after_seconds"`
-	AvailabilityDegraded         float64    `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen             float64    `gorm:"not null;default:0.80" json:"availability_open"`
-	TTFTDegradedMS               int64      `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
-	PollIntervalSeconds          int        `gorm:"not null;default:30" json:"poll_interval_seconds"`
-	BackfillDelaySecondsOverride *int       `gorm:"default:null" json:"backfill_delay_seconds_override,omitempty"`
-	StaleAfterSecondsOverride    *int       `gorm:"default:null" json:"stale_after_seconds_override,omitempty"`
-	AvailabilityDegradedOverride *float64   `gorm:"default:null" json:"availability_degraded_override,omitempty"`
-	AvailabilityOpenOverride     *float64   `gorm:"default:null" json:"availability_open_override,omitempty"`
-	TTFTDegradedMSOverride       *int64     `gorm:"default:null" json:"ttft_degraded_ms_override,omitempty"`
-	PollIntervalSecondsOverride  *int       `gorm:"default:null" json:"poll_interval_seconds_override,omitempty"`
-	AutoBackfillEnabled          bool       `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
-	BackfillModel                string     `gorm:"size:256;not null;default:''" json:"backfill_model"`
-	BackfillAPIFormat            string     `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
-	UpstreamChannelID            uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
-	UpstreamChannelName          string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
-	UpstreamKeyID                int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
-	UpstreamKeyName              string     `gorm:"size:256" json:"upstream_key_name,omitempty"`
-	UpstreamGroup                string     `gorm:"size:256" json:"upstream_group,omitempty"`
-	LastSeenAt                   time.Time  `gorm:"not null;index" json:"last_seen_at"`
-	LastCollectedAt              *time.Time `gorm:"index" json:"last_collected_at,omitempty"`
-	RetiredAt                    *time.Time `gorm:"index" json:"retired_at,omitempty"`
-	CreatedAt                    time.Time  `json:"created_at"`
-	UpdatedAt                    time.Time  `json:"updated_at"`
+	ID                           uint                   `gorm:"primaryKey" json:"id"`
+	DownstreamID                 uint                   `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
+	DownstreamChannelID          int64                  `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
+	Name                         string                 `gorm:"size:256;not null" json:"name"`
+	DownstreamGroups             string                 `gorm:"type:text" json:"-"`
+	RemoteStatus                 int                    `gorm:"not null;default:0" json:"remote_status"`
+	Enabled                      bool                   `gorm:"not null;default:false;index" json:"enabled"`
+	BackfillDelaySeconds         int                    `gorm:"not null;default:90" json:"backfill_delay_seconds"`
+	StaleAfterSeconds            int                    `gorm:"not null;default:300" json:"stale_after_seconds"`
+	AvailabilityDegraded         float64                `gorm:"not null;default:0.95" json:"availability_degraded"`
+	AvailabilityOpen             float64                `gorm:"not null;default:0.80" json:"availability_open"`
+	TTFTDegradedMS               int64                  `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	PollIntervalSeconds          int                    `gorm:"not null;default:30" json:"poll_interval_seconds"`
+	BackfillDelaySecondsOverride *int                   `gorm:"default:null" json:"backfill_delay_seconds_override,omitempty"`
+	StaleAfterSecondsOverride    *int                   `gorm:"default:null" json:"stale_after_seconds_override,omitempty"`
+	AvailabilityDegradedOverride *float64               `gorm:"default:null" json:"availability_degraded_override,omitempty"`
+	AvailabilityOpenOverride     *float64               `gorm:"default:null" json:"availability_open_override,omitempty"`
+	TTFTDegradedMSOverride       *int64                 `gorm:"default:null" json:"ttft_degraded_ms_override,omitempty"`
+	PollIntervalSecondsOverride  *int                   `gorm:"default:null" json:"poll_interval_seconds_override,omitempty"`
+	ThresholdOverridesJSON       string                 `gorm:"type:text;not null;default:''" json:"-"`
+	ThresholdOverrides           *HealthThresholdPolicy `gorm:"-" json:"threshold_overrides,omitempty"`
+	EffectiveThresholds          HealthThresholdPolicy  `gorm:"-" json:"effective_thresholds"`
+	AutoBackfillEnabled          bool                   `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
+	BackfillModel                string                 `gorm:"size:256;not null;default:''" json:"backfill_model"`
+	BackfillAPIFormat            string                 `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
+	UpstreamChannelID            uint                   `gorm:"not null;default:0;index" json:"upstream_channel_id"`
+	UpstreamChannelName          string                 `gorm:"size:128" json:"upstream_channel_name,omitempty"`
+	UpstreamKeyID                int64                  `gorm:"not null;default:0;index" json:"upstream_key_id"`
+	UpstreamKeyName              string                 `gorm:"size:256" json:"upstream_key_name,omitempty"`
+	UpstreamGroup                string                 `gorm:"size:256" json:"upstream_group,omitempty"`
+	LastSeenAt                   time.Time              `gorm:"not null;index" json:"last_seen_at"`
+	LastCollectedAt              *time.Time             `gorm:"index" json:"last_collected_at,omitempty"`
+	RetiredAt                    *time.Time             `gorm:"index" json:"retired_at,omitempty"`
+	CreatedAt                    time.Time              `json:"created_at"`
+	UpdatedAt                    time.Time              `json:"updated_at"`
 }
 
 func (HealthTarget) TableName() string { return "health_targets" }
 
 type HealthObservation struct {
 	ID                  uint       `gorm:"primaryKey" json:"id"`
-	TargetID            uint       `gorm:"not null;index;uniqueIndex:idx_health_observation_source" json:"target_id"`
-	Source              string     `gorm:"size:24;not null;index;uniqueIndex:idx_health_observation_source" json:"source"`
+	TargetID            uint       `gorm:"not null;index;index:idx_health_observation_target_started,priority:1;index:idx_health_observation_target_source_started,priority:1;uniqueIndex:idx_health_observation_source" json:"target_id"`
+	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;uniqueIndex:idx_health_observation_source" json:"source"`
 	SourceRecordID      string     `gorm:"size:128;not null;uniqueIndex:idx_health_observation_source" json:"source_record_id"`
 	RequestID           string     `gorm:"size:128;index" json:"request_id,omitempty"`
 	DownstreamChannelID int64      `gorm:"not null;index" json:"downstream_channel_id"`
@@ -409,7 +430,7 @@ type HealthObservation struct {
 	ErrorClass          string     `gorm:"size:64;index" json:"error_class,omitempty"`
 	FailureOrigin       string     `gorm:"size:32;index" json:"failure_origin,omitempty"`
 	ErrorMessage        string     `gorm:"type:text" json:"error_message,omitempty"`
-	StartedAt           time.Time  `gorm:"not null;index" json:"started_at"`
+	StartedAt           time.Time  `gorm:"not null;index;index:idx_health_observation_target_started,priority:2;index:idx_health_observation_target_source_started,priority:3;index:idx_health_observation_pending,priority:3" json:"started_at"`
 	FirstTokenMS        *int64     `json:"first_token_ms,omitempty"`
 	TotalLatencyMS      *int64     `json:"total_latency_ms,omitempty"`
 	OutputDurationMS    *int64     `json:"output_duration_ms,omitempty"`
@@ -418,7 +439,7 @@ type HealthObservation struct {
 	CacheTokens         *int64     `json:"cache_tokens,omitempty"`
 	OutputTPS           *float64   `json:"output_tps,omitempty"`
 	OutputTPSEstimated  bool       `gorm:"not null;default:false" json:"output_tps_estimated"`
-	ReconcileStatus     string     `gorm:"size:24;not null;default:'complete';index" json:"reconcile_status"`
+	ReconcileStatus     string     `gorm:"size:24;not null;default:'complete';index;index:idx_health_observation_pending,priority:2" json:"reconcile_status"`
 	ReconcileAttempts   int        `gorm:"not null;default:0" json:"reconcile_attempts"`
 	MatchConfidence     string     `gorm:"size:24" json:"match_confidence,omitempty"`
 	ReconciledAt        *time.Time `json:"reconciled_at,omitempty"`
@@ -434,6 +455,10 @@ type HealthSnapshot struct {
 	State                    HealthState `gorm:"size:24;not null;index" json:"state"`
 	Reason                   string      `gorm:"size:512" json:"reason,omitempty"`
 	StateSince               time.Time   `gorm:"not null" json:"state_since"`
+	PendingState             HealthState `gorm:"size:24;not null;default:''" json:"pending_state,omitempty"`
+	PendingSince             *time.Time  `json:"pending_since,omitempty"`
+	PendingReason            string      `gorm:"size:512" json:"pending_reason,omitempty"`
+	PolicyVersion            uint        `gorm:"not null;default:1" json:"policy_version"`
 	Availability             *float64    `json:"availability,omitempty"`
 	ConservativeAvailability *float64    `json:"conservative_availability,omitempty"`
 	RequestCount             int         `gorm:"not null;default:0" json:"request_count"`
@@ -457,17 +482,18 @@ func (HealthSnapshot) TableName() string { return "health_snapshots" }
 
 type HealthStateTransition struct {
 	ID        uint        `gorm:"primaryKey" json:"id"`
-	TargetID  uint        `gorm:"not null;index" json:"target_id"`
+	TargetID  uint        `gorm:"not null;index;index:idx_health_transition_target_changed,priority:1" json:"target_id"`
 	FromState HealthState `gorm:"size:24;not null" json:"from_state"`
 	ToState   HealthState `gorm:"size:24;not null;index" json:"to_state"`
 	Reason    string      `gorm:"size:512" json:"reason,omitempty"`
-	ChangedAt time.Time   `gorm:"not null;index" json:"changed_at"`
+	ChangedAt time.Time   `gorm:"not null;index;index:idx_health_transition_target_changed,priority:2" json:"changed_at"`
 }
 
 func (HealthStateTransition) TableName() string { return "health_state_transitions" }
 
 // StrategyPolicy controls recommendation generation and action-level automation.
-// The first release intentionally excludes channel health signals.
+// Channel health is read from the health snapshots and acts as a candidate and
+// execution gate; profitability remains an independent hard constraint.
 type StrategyPolicy struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
 	Name               string    `gorm:"size:128;not null" json:"name"`

@@ -19,6 +19,19 @@ func TestAllocateUsesNewAPIWeightSemantics(t *testing.T) {
 	}
 }
 
+func TestAllocateHonorsCandidateHealthCap(t *testing.T) {
+	allocation := Allocate([]Candidate{
+		{ID: 1, CostRate: 0.9},
+		{ID: 2, CostRate: 0.5, ScoreWeight: 0.35, MaxShare: 0.35},
+	}, 0.7)
+	if allocation.Shares[2] > 0.350001 {
+		t.Fatalf("degraded share = %f, want <= 0.35", allocation.Shares[2])
+	}
+	if allocation.Shares[1] < 0.649999 {
+		t.Fatalf("healthy share = %f, want >= 0.65", allocation.Shares[1])
+	}
+}
+
 func TestProposeRatioHonorsAsymmetricLimits(t *testing.T) {
 	raised := ProposeRatio(PriceInput{CurrentRatio: 1, CurrentMargin: 0.05, WeightedCost: 0.95, TargetMargin: 0.15, BandLow: 0.13, BandHigh: 0.17, Gain: 1, MaxRaisePct: 0.05, MaxLowerPct: 0.02})
 	if raised != 1.05 {

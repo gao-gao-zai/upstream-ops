@@ -100,6 +100,7 @@ type healthService interface {
 	Targets(includeRetired bool) ([]storage.HealthTarget, error)
 	Settings(includeRetired bool) (*healthservice.SettingsView, error)
 	UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error
+	PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*healthservice.ThresholdPreview, error)
 	CollectNow(ctx context.Context) error
 	UpdateTargets(updates []storage.HealthTargetUpdate) error
 	TargetTrend(targetID uint, start, end time.Time) ([]healthservice.TrendPoint, error)

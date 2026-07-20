@@ -9,6 +9,9 @@ type Candidate struct {
 	ID             int64
 	CostRate       float64
 	CurrentPrimary bool
+	HealthRank     int
+	ScoreWeight    float64
+	MaxShare       float64
 }
 
 type Allocation struct {
@@ -35,6 +38,9 @@ func Allocate(candidates []Candidate, maxShare float64) Allocation {
 	for _, candidate := range candidates {
 		cost := math.Max(candidate.CostRate, 0.000001)
 		score := 1 / cost
+		if candidate.ScoreWeight > 0 {
+			score *= candidate.ScoreWeight
+		}
 		if candidate.CurrentPrimary {
 			score *= 1.02 // small stability preference
 		}
@@ -45,29 +51,70 @@ func Allocate(candidates []Candidate, maxShare float64) Allocation {
 	for _, candidate := range candidates {
 		shares[candidate.ID] = scores[candidate.ID] / total
 	}
-	capShares(shares, maxShare)
+	capShares(shares, candidateShareLimits(candidates, maxShare))
 	weights, err := integerWeights(shares)
 	return Allocation{Shares: shares, Weights: weights, Error: err}
 }
 
-func capShares(shares map[int64]float64, maxShare float64) {
+func candidateShareLimits(candidates []Candidate, maxShare float64) map[int64]float64 {
+	if maxShare <= 0 || maxShare > 1 {
+		maxShare = 1
+	}
+	if float64(len(candidates))*maxShare < 1 {
+		maxShare = 1 / float64(len(candidates))
+	}
+	limits := make(map[int64]float64, len(candidates))
+	total := 0.0
+	for _, candidate := range candidates {
+		limit := maxShare
+		if candidate.MaxShare > 0 && candidate.MaxShare < limit {
+			limit = candidate.MaxShare
+		}
+		limits[candidate.ID] = limit
+		total += limit
+	}
+	for total < 1-1e-12 {
+		headroom := 0.0
+		for _, limit := range limits {
+			headroom += maxShare - limit
+		}
+		if headroom <= 1e-12 {
+			break
+		}
+		deficit := 1 - total
+		total = 0
+		for id, limit := range limits {
+			limit += deficit * (maxShare - limit) / headroom
+			if limit > maxShare {
+				limit = maxShare
+			}
+			limits[id] = limit
+			total += limit
+		}
+	}
+	return limits
+}
+
+func capShares(shares map[int64]float64, limits map[int64]float64) {
 	for iteration := 0; iteration < len(shares)+2; iteration++ {
 		excess := 0.0
-		freeTotal := 0.0
+		freeCapacity := 0.0
 		for id, share := range shares {
-			if share > maxShare {
-				excess += share - maxShare
-				shares[id] = maxShare
-			} else {
-				freeTotal += share
+			limit := limits[id]
+			if share > limit {
+				excess += share - limit
+				shares[id] = limit
+			} else if limit > share {
+				freeCapacity += limit - share
 			}
 		}
-		if excess < 1e-12 || freeTotal <= 0 {
+		if excess < 1e-12 || freeCapacity <= 0 {
 			break
 		}
 		for id, share := range shares {
-			if share < maxShare {
-				shares[id] += excess * share / freeTotal
+			room := limits[id] - share
+			if room > 0 {
+				shares[id] += excess * room / freeCapacity
 			}
 		}
 	}
@@ -164,6 +211,9 @@ func ProposeRatio(input PriceInput) float64 {
 func Cheapest(candidates []Candidate, limit int) []Candidate {
 	out := append([]Candidate(nil), candidates...)
 	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].HealthRank != out[j].HealthRank {
+			return out[i].HealthRank > out[j].HealthRank
+		}
 		left := out[i].CostRate
 		right := out[j].CostRate
 		if math.Abs(left-right) < 1e-9 && out[i].CurrentPrimary != out[j].CurrentPrimary {

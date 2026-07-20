@@ -1,11 +1,13 @@
 package health
 
 import (
+	"errors"
 	"math"
 	"sort"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
 )
 
 type Metrics struct {
@@ -173,6 +175,28 @@ type SettingsView struct {
 type SettingsTarget struct {
 	storage.HealthTarget
 	DownstreamGroups []string `json:"downstream_groups"`
+}
+
+type ThresholdPreviewItem struct {
+	TargetID     uint                `json:"target_id"`
+	ChannelID    int64               `json:"channel_id"`
+	Name         string              `json:"name"`
+	BeforeState  storage.HealthState `json:"before_state"`
+	AfterState   storage.HealthState `json:"after_state"`
+	PendingState storage.HealthState `json:"pending_state,omitempty"`
+	Reason       string              `json:"reason"`
+}
+
+type ThresholdPreview struct {
+	Changed   int                    `json:"changed"`
+	Pending   int                    `json:"pending"`
+	Healthy   int                    `json:"healthy"`
+	Degraded  int                    `json:"degraded"`
+	Open      int                    `json:"open"`
+	HalfOpen  int                    `json:"half_open"`
+	Unknown   int                    `json:"unknown"`
+	ManualOff int                    `json:"manual_off"`
+	Items     []ThresholdPreviewItem `json:"items"`
 }
 
 type OverviewSummary struct {
@@ -430,6 +454,100 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 
 func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
 	return s.repo.UpdateSettings(settings, updates)
+}
+
+func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*ThresholdPreview, error) {
+	if settings.Thresholds.EvaluationWindowSeconds <= 0 {
+		settings.Thresholds = storage.HealthThresholdPolicyFromLegacy(settings)
+	}
+	storage.NormalizeHealthThresholdPolicy(&settings.Thresholds)
+	targets, err := s.repo.ListTargets(true)
+	if err != nil {
+		return nil, err
+	}
+	updatesByID := make(map[uint]storage.HealthTargetSettingsUpdate, len(updates))
+	for _, update := range updates {
+		updatesByID[update.ID] = update
+	}
+	maxWindow := settings.Thresholds.EvaluationWindowSeconds
+	for _, target := range targets {
+		policy := settings.Thresholds
+		if update, ok := updatesByID[target.ID]; ok {
+			if update.ThresholdOverrides != nil {
+				policy = *update.ThresholdOverrides
+			}
+		} else if target.ThresholdOverrides != nil {
+			policy = *target.ThresholdOverrides
+		}
+		if policy.EvaluationWindowSeconds > maxWindow {
+			maxWindow = policy.EvaluationWindowSeconds
+		}
+	}
+	now := time.Now()
+	queryStart := now.Add(-time.Duration(maxWindow) * time.Second)
+	rows, err := s.repo.Observations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
+	if err != nil {
+		return nil, err
+	}
+	byTarget := make(map[uint][]storage.HealthObservation)
+	for _, row := range rows {
+		byTarget[row.TargetID] = append(byTarget[row.TargetID], row)
+	}
+	result := &ThresholdPreview{}
+	for _, current := range targets {
+		proposed := current
+		policy := settings.Thresholds
+		if update, ok := updatesByID[current.ID]; ok {
+			proposed.Enabled = update.Enabled
+			if update.ThresholdOverrides != nil {
+				policy = *update.ThresholdOverrides
+			}
+		} else if current.ThresholdOverrides != nil {
+			policy = *current.ThresholdOverrides
+		}
+		storage.NormalizeHealthThresholdPolicy(&policy)
+		proposed.EffectiveThresholds = policy
+		start := now.Add(-time.Duration(policy.EvaluationWindowSeconds) * time.Second)
+		observations := observationsSince(byTarget[current.ID], start)
+		previous, previousErr := s.repo.Snapshot(current.ID)
+		before := storage.HealthStateUnknown
+		if previousErr == nil {
+			before = previous.State
+			copy := *previous
+			copy.PendingState = ""
+			copy.PendingSince = nil
+			copy.PendingReason = ""
+			previous = &copy
+		} else if !errors.Is(previousErr, gorm.ErrRecordNotFound) {
+			return nil, previousErr
+		}
+		after := evaluateTargetWithPolicy(proposed, observations, previous, start, now, policy)
+		if after.State != before {
+			result.Changed++
+		}
+		if after.PendingState != "" {
+			result.Pending++
+		}
+		switch after.State {
+		case storage.HealthStateHealthy:
+			result.Healthy++
+		case storage.HealthStateDegraded:
+			result.Degraded++
+		case storage.HealthStateOpen:
+			result.Open++
+		case storage.HealthStateHalfOpen:
+			result.HalfOpen++
+		case storage.HealthStateManualOff:
+			result.ManualOff++
+		default:
+			result.Unknown++
+		}
+		result.Items = append(result.Items, ThresholdPreviewItem{
+			TargetID: current.ID, ChannelID: current.DownstreamChannelID, Name: current.Name,
+			BeforeState: before, AfterState: after.State, PendingState: after.PendingState, Reason: after.Reason,
+		})
+	}
+	return result, nil
 }
 
 func (s *Service) UpdateTargets(updates []storage.HealthTargetUpdate) error {

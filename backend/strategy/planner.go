@@ -21,6 +21,14 @@ type candidateInfo struct {
 	costBase       float64
 	confidence     string
 	currentPrimary bool
+	healthState    storage.HealthState
+	healthReason   string
+	healthRank     int
+	healthWeight   float64
+	healthMaxShare float64
+	healthRisk     int
+	healthAuto     bool
+	healthBlocked  string
 }
 
 type controlProposal struct {
@@ -29,6 +37,9 @@ type controlProposal struct {
 	value   int
 	passed  bool
 	impact  map[string]any
+	auto    bool
+	risk    int
+	blocked string
 }
 
 type pendingAction struct {
@@ -44,7 +55,7 @@ type pendingAction struct {
 	blockedReason string
 }
 
-func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
+func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, healthSignals map[int64]channelHealth, health healthSummary, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
 	groups24 := groupFacts(facts24)
 	groups1 := groupFacts(facts1)
 	channelsByID := make(map[int64]downstream.RemoteChannel, len(state.Channels))
@@ -86,9 +97,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		}
 		requiredModels := modelsFromFacts(rows24)
 		currentMaxPriority := maxPriorityForGroup(state.Channels, group)
-		candidates := s.candidatesForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, rows24)
+		candidates, healthExcluded := s.candidatesForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, rows24, healthSignals)
 		if len(candidates) == 0 {
-			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, reason: "no_cost_candidate", blockedReason: "没有同时具备绑定、模型覆盖和成本数据的启用渠道", impact: map[string]any{"current_margin": *currentMargin}})
+			reason, blocked := "no_cost_candidate", "没有同时具备绑定、模型覆盖和成本数据的启用渠道"
+			if healthExcluded > 0 {
+				reason, blocked = "no_healthy_candidate", "健康状态不允许任何渠道参与自动策略"
+			}
+			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, reason: reason, blockedReason: blocked, impact: map[string]any{"current_margin": *currentMargin, "health_excluded": healthExcluded}})
 			continue
 		}
 
@@ -109,7 +124,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		candidateByID := map[int64]candidateInfo{}
 		for _, candidate := range candidates {
 			candidateByID[candidate.channel.ID] = candidate
-			selectedRaw = append(selectedRaw, optimizer.Candidate{ID: candidate.channel.ID, CostRate: candidate.costRate, CurrentPrimary: candidate.currentPrimary})
+			selectedRaw = append(selectedRaw, optimizer.Candidate{ID: candidate.channel.ID, CostRate: candidate.costRate, CurrentPrimary: candidate.currentPrimary, HealthRank: candidate.healthRank, ScoreWeight: candidate.healthWeight, MaxShare: candidate.healthMaxShare})
 		}
 		selectedRaw = optimizer.Cheapest(selectedRaw, minimumCount)
 		allocation := optimizer.Allocate(selectedRaw, policy.MaxPrimaryShare)
@@ -124,6 +139,19 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			selectedIDs[selected.ID] = struct{}{}
 		}
 
+		healthAutoEligible := true
+		healthRisk := 1
+		healthBlockedReason := ""
+		for _, selected := range selectedRaw {
+			candidate := candidateByID[selected.ID]
+			healthAutoEligible = healthAutoEligible && candidate.healthAuto
+			if candidate.healthRisk > healthRisk {
+				healthRisk = candidate.healthRisk
+			}
+			if candidate.healthBlocked != "" && healthBlockedReason == "" {
+				healthBlockedReason = candidate.healthBlocked
+			}
+		}
 		allowLower := confidence == "high" && aggregate1.GrossMarginRate != nil && *aggregate1.GrossMarginRate > policy.BandHigh && *currentMargin > policy.BandHigh
 		proposedRatio := optimizer.ProposeRatio(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: *currentMargin, WeightedCost: weightedCostBase,
@@ -154,31 +182,45 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			weightedRevenue += aggregate24.Revenue
 		}
 
-		impact := map[string]any{"group": group, "current_margin": *currentMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst, "current_ratio": currentRatio, "proposed_ratio": proposedRatio, "weight_error": allocation.Error}
-		blockReason := ""
+		impact := map[string]any{"group": group, "current_margin": *currentMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst, "current_ratio": currentRatio, "proposed_ratio": proposedRatio, "weight_error": allocation.Error, "health_auto_eligible": healthAutoEligible}
+		blockReason := healthBlockedReason
 		if !passed {
 			blockReason = "基础压力场景低于利润硬底线"
 		}
 		for _, selected := range selectedRaw {
 			candidate := candidateByID[selected.ID]
-			priorityProposals[selected.ID] = append(priorityProposals[selected.ID], controlProposal{group: group, current: candidate.channel.Priority, value: currentMaxPriority, passed: passed, impact: impact})
-			weightProposals[selected.ID] = append(weightProposals[selected.ID], controlProposal{group: group, current: candidate.channel.Weight, value: allocation.Weights[selected.ID], passed: passed, impact: impact})
+			priorityProposals[selected.ID] = append(priorityProposals[selected.ID], controlProposal{group: group, current: candidate.channel.Priority, value: currentMaxPriority, passed: passed, impact: impact, auto: candidate.healthAuto, risk: candidate.healthRisk, blocked: candidate.healthBlocked})
+			weightProposals[selected.ID] = append(weightProposals[selected.ID], controlProposal{group: group, current: candidate.channel.Weight, value: allocation.Weights[selected.ID], passed: passed, impact: impact, auto: candidate.healthAuto, risk: candidate.healthRisk, blocked: candidate.healthBlocked})
 		}
-		for _, candidate := range candidates {
-			if candidate.currentPrimary {
-				if _, selected := selectedIDs[candidate.channel.ID]; !selected {
-					priorityProposals[candidate.channel.ID] = append(priorityProposals[candidate.channel.ID], controlProposal{group: group, current: candidate.channel.Priority, value: currentMaxPriority - 1, passed: passed, impact: impact})
+		for _, channel := range state.Channels {
+			if channel.Status != 1 || !contains(channel.Groups, group) || !channelIsPrimary(channel, currentMaxPriority) {
+				continue
+			}
+			if _, selected := selectedIDs[channel.ID]; selected {
+				continue
+			}
+			signal := channelHealthSignal(healthSignals, channel.ID)
+			auto, risk, blocked := true, 2, ""
+			if signal.state == storage.HealthStateDegraded || signal.state == storage.HealthStateHalfOpen || signal.state == storage.HealthStateUnknown {
+				auto, risk = false, 3
+				if signal.state == storage.HealthStateUnknown {
+					blocked = "当前主渠道健康状态未知，切换需要人工确认"
 				}
 			}
+			priorityProposals[channel.ID] = append(priorityProposals[channel.ID], controlProposal{group: group, current: channel.Priority, value: currentMaxPriority - 1, passed: passed, impact: impact, auto: auto, risk: risk, blocked: blocked})
 		}
 		if !almostEqual(proposedRatio, currentRatio) {
-			action := pendingAction{actionType: "set_group_ratio", risk: 2, scopeType: "group", scopeID: group, reason: "margin_band_control", before: map[string]any{"ratio": currentRatio}, after: map[string]any{"ratio": proposedRatio}, impact: impact, blockedReason: blockReason}
+			risk := 2
+			if healthRisk > risk {
+				risk = healthRisk
+			}
+			action := pendingAction{actionType: "set_group_ratio", risk: risk, scopeType: "group", scopeID: group, reason: "margin_band_control", before: map[string]any{"ratio": currentRatio}, after: map[string]any{"ratio": proposedRatio}, impact: impact, blockedReason: blockReason}
 			if proposedRatio > currentRatio {
-				action.autoEligible = policy.AutoRaisePrice && passed
+				action.autoEligible = policy.AutoRaisePrice && passed && healthAutoEligible
 				ratioRaises = append(ratioRaises, action)
 			} else {
 				action.risk = 3
-				action.autoEligible = policy.AutoLowerPrice && passed && allowLower
+				action.autoEligible = policy.AutoLowerPrice && passed && allowLower && healthAutoEligible
 				if !allowLower {
 					action.blockedReason = "自动降价需要 1 小时和 24 小时高质量利润同时高于上限"
 				}
@@ -189,9 +231,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		channelViews := []map[string]any{}
 		for _, selected := range selectedRaw {
 			candidate := candidateByID[selected.ID]
-			channelViews = append(channelViews, map[string]any{"id": selected.ID, "name": candidate.channel.Name, "cost_rate": candidate.costRate, "share": allocation.Shares[selected.ID], "weight": allocation.Weights[selected.ID], "confidence": candidate.confidence})
+			channelViews = append(channelViews, map[string]any{"id": selected.ID, "name": candidate.channel.Name, "cost_rate": candidate.costRate, "share": allocation.Shares[selected.ID], "weight": allocation.Weights[selected.ID], "confidence": candidate.confidence, "health_state": candidate.healthState, "health_reason": candidate.healthReason, "health_weight": candidate.healthWeight, "health_max_share": candidate.healthMaxShare})
 		}
-		groupSummaries = append(groupSummaries, map[string]any{"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate), "proposed_margin": normalMargin, "worst_margin": groupWorst, "current_ratio": currentRatio, "proposed_ratio": proposedRatio, "passed": passed, "channels": channelViews})
+		groupSummaries = append(groupSummaries, map[string]any{"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate), "proposed_margin": normalMargin, "worst_margin": groupWorst, "current_ratio": currentRatio, "proposed_ratio": proposedRatio, "passed": passed, "health_auto_eligible": healthAutoEligible, "channels": channelViews})
 	}
 
 	routingActions := s.routingActions(policy, channelsByID, priorityProposals, weightProposals)
@@ -242,8 +284,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		value := weightedMargin / weightedRevenue
 		expectedMargin = &value
 	}
-	summary := map[string]any{"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked, "health_signals_used": false}
-	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": plannerVersion, "facts24": facts24, "facts1": facts1})
+	summary := map[string]any{"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked, "health_signals_used": health.used, "health_summary": map[string]any{"configured": health.configured, "healthy": health.healthy, "degraded": health.degraded, "half_open": health.halfOpen, "open": health.open, "unknown": health.unknown, "manual_off": health.manualOff}}
+	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": plannerVersion, "facts24": facts24, "facts1": facts1, "health": healthSignals})
 	planDigest := digest(map[string]any{"input": inputDigest, "actions": actions, "scenarios": scenarioRows})
 	blockedReason := ""
 	if blocked > 0 {
@@ -291,12 +333,14 @@ func maxPriorityForGroup(channels []downstream.RemoteChannel, group string) int 
 	return maxPriority
 }
 
-func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact) []candidateInfo {
+func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth) ([]candidateInfo, int) {
 	factsByChannel := map[int64][]storage.MarginFact{}
 	for _, fact := range facts {
 		factsByChannel[fact.DownstreamChannelID] = append(factsByChannel[fact.DownstreamChannelID], fact)
 	}
 	out := []candidateInfo{}
+	healthExcluded := 0
+	base := []candidateInfo{}
 	for _, channel := range channels {
 		if channel.Status != 1 || channel.Binding == nil || !contains(channel.Groups, group) || !supportsModels(channel, requiredModels) {
 			continue
@@ -305,9 +349,74 @@ func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPrio
 		if !ok || costRate <= 0 {
 			continue
 		}
-		out = append(out, candidateInfo{channel: channel, costRate: costRate, costBase: costRate * currentRatio, confidence: confidence, currentPrimary: channel.Priority == maxPriority})
+		signal := channelHealthSignal(healthSignals, channel.ID)
+		candidate := candidateInfo{channel: channel, costRate: costRate, costBase: costRate * currentRatio, confidence: confidence, currentPrimary: channel.Priority == maxPriority, healthState: signal.state, healthReason: signal.reason}
+		switch signal.state {
+		case storage.HealthStateHealthy:
+			candidate.healthRank, candidate.healthWeight, candidate.healthRisk, candidate.healthAuto = 3, 1, 1, true
+		case storage.HealthStateDegraded:
+			candidate.healthRank, candidate.healthWeight, candidate.healthRisk, candidate.healthAuto = 2, 0.35, 3, false
+			candidate.healthMaxShare = 0.35
+		case storage.HealthStateHalfOpen:
+			candidate.healthRank, candidate.healthWeight, candidate.healthRisk, candidate.healthAuto = 1, 0.15, 3, false
+			candidate.healthMaxShare = 0.20
+		case storage.HealthStateUnknown:
+			candidate.healthRank, candidate.healthWeight, candidate.healthRisk, candidate.healthAuto = 0, 0.05, 3, false
+			candidate.healthMaxShare = 0.10
+			candidate.healthBlocked = "存在健康状态未知渠道，策略需要人工确认"
+		case storage.HealthStateOpen, storage.HealthStateManualOff:
+			healthExcluded++
+			continue
+		default:
+			healthExcluded++
+			continue
+		}
+		base = append(base, candidate)
 	}
-	return out
+	hasStable := false
+	hasHalfOpen := false
+	for _, candidate := range base {
+		switch candidate.healthState {
+		case storage.HealthStateHealthy, storage.HealthStateDegraded:
+			hasStable = true
+		case storage.HealthStateHalfOpen:
+			hasHalfOpen = true
+		}
+	}
+	for _, candidate := range base {
+		if candidate.healthState == storage.HealthStateUnknown && hasStable {
+			continue
+		}
+		if candidate.healthState == storage.HealthStateHalfOpen && !hasStable {
+			continue
+		}
+		out = append(out, candidate)
+	}
+	if len(out) == 0 && !hasStable && !hasHalfOpen {
+		out = base
+	}
+	return out, healthExcluded
+}
+
+func channelHealthSignal(healthSignals map[int64]channelHealth, channelID int64) channelHealth {
+	if healthSignals == nil {
+		return channelHealth{
+			state:  storage.HealthStateHealthy,
+			reason: "未接入健康监控，按传统策略处理",
+		}
+	}
+	signal, ok := healthSignals[channelID]
+	if !ok || signal.state == "" {
+		return channelHealth{
+			state:  storage.HealthStateUnknown,
+			reason: "暂无健康快照",
+		}
+	}
+	return signal
+}
+
+func channelIsPrimary(channel downstream.RemoteChannel, maxPriority int) bool {
+	return channel.Priority == maxPriority
 }
 
 func (s *Service) channelCostRate(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact) (float64, string, bool) {
@@ -356,14 +465,15 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out := []pendingAction{}
 	type channelChange struct {
-		id     int64
-		name   string
-		groups map[string]struct{}
-		before map[string]any
-		after  map[string]any
-		risk   int
-		passed bool
-		auto   bool
+		id            int64
+		name          string
+		groups        map[string]struct{}
+		before        map[string]any
+		after         map[string]any
+		risk          int
+		passed        bool
+		auto          bool
+		blockedReason string
 	}
 	changes := map[int64]*channelChange{}
 	ensureChange := func(id int64, channel downstream.RemoteChannel) *channelChange {
@@ -380,10 +490,20 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			values := make([]int, 0, len(proposals))
 			groups := make([]string, 0, len(proposals))
 			passed := true
+			auto := true
+			risk := 1
+			blockedReason := ""
 			for _, proposal := range proposals {
 				values = append(values, proposal.value)
 				groups = append(groups, proposal.group)
 				passed = passed && proposal.passed
+				auto = auto && proposal.auto
+				if proposal.risk > risk {
+					risk = proposal.risk
+				}
+				if proposal.blocked != "" && blockedReason == "" {
+					blockedReason = proposal.blocked
+				}
 			}
 			value, consistent := uniqueInt(values)
 			if !consistent {
@@ -391,9 +511,12 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			} else if value != channel.Priority {
 				change := ensureChange(id, channel)
 				change.before["priority"], change.after["priority"] = channel.Priority, value
-				change.risk = 2
+				change.risk = maxInt(change.risk, risk)
 				change.passed = change.passed && passed
-				change.auto = change.auto && policy.AutoPriority && passed
+				change.auto = change.auto && policy.AutoPriority && passed && auto
+				if blockedReason != "" && change.blockedReason == "" {
+					change.blockedReason = blockedReason
+				}
 				for _, group := range groups {
 					change.groups[group] = struct{}{}
 				}
@@ -403,10 +526,20 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			values := make([]int, 0, len(proposals))
 			groups := make([]string, 0, len(proposals))
 			passed := true
+			auto := true
+			risk := 1
+			blockedReason := ""
 			for _, proposal := range proposals {
 				values = append(values, proposal.value)
 				groups = append(groups, proposal.group)
 				passed = passed && proposal.passed
+				auto = auto && proposal.auto
+				if proposal.risk > risk {
+					risk = proposal.risk
+				}
+				if proposal.blocked != "" && blockedReason == "" {
+					blockedReason = proposal.blocked
+				}
 			}
 			value, consistent := uniqueInt(values)
 			if !consistent {
@@ -414,8 +547,12 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			} else if value != channel.Weight {
 				change := ensureChange(id, channel)
 				change.before["weight"], change.after["weight"] = channel.Weight, value
+				change.risk = maxInt(change.risk, risk)
 				change.passed = change.passed && passed
-				change.auto = change.auto && policy.AutoWeight && passed
+				change.auto = change.auto && policy.AutoWeight && passed && auto
+				if blockedReason != "" && change.blockedReason == "" {
+					change.blockedReason = blockedReason
+				}
 				for _, group := range groups {
 					change.groups[group] = struct{}{}
 				}
@@ -494,7 +631,19 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 		if !passed {
 			blocked = "关联分组的基础压力场景未通过"
 		}
+		for _, id := range channelIDs {
+			if item.changes[id].blockedReason != "" && blocked == "" {
+				blocked = item.changes[id].blockedReason
+			}
+		}
 		out = append(out, pendingAction{actionType: "set_group_routing", risk: risk, scopeType: "group", scopeID: strings.Join(groups, ", "), reason: "route_cost_optimization", before: map[string]any{"channels": before}, after: map[string]any{"channels": after}, impact: map[string]any{"groups": groups, "channel_count": len(channelIDs)}, autoEligible: auto, blockedReason: blocked})
 	}
 	return out
+}
+
+func maxInt(left, right int) int {
+	if left > right {
+		return left
+	}
+	return right
 }

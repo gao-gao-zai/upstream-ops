@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 func openHealthTestDB(t *testing.T) *Health {
@@ -24,6 +26,49 @@ func openHealthTestDB(t *testing.T) *Health {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return NewHealth(db)
+}
+
+func TestHealthAutoMigrateCreatesDetailQueryIndexes(t *testing.T) {
+	repo := openHealthTestDB(t)
+	for _, index := range []string{
+		"idx_health_observation_target_started",
+		"idx_health_observation_target_source_started",
+		"idx_health_observation_pending",
+	} {
+		if !repo.db.Migrator().HasIndex(&HealthObservation{}, index) {
+			t.Fatalf("missing health observation index %s", index)
+		}
+	}
+	if !repo.db.Migrator().HasIndex(&HealthStateTransition{}, "idx_health_transition_target_changed") {
+		t.Fatal("missing health transition detail index")
+	}
+}
+
+func TestHealthSettingsReadDoesNotRewriteNormalizedRow(t *testing.T) {
+	repo := openHealthTestDB(t)
+	if _, err := repo.Settings(); err != nil {
+		t.Fatal(err)
+	}
+
+	updateCount := 0
+	callbackName := "test:count_health_settings_updates"
+	if err := repo.db.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == "health_settings" {
+			updateCount++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = repo.db.Callback().Update().Remove(callbackName)
+	})
+
+	if _, err := repo.Settings(); err != nil {
+		t.Fatal(err)
+	}
+	if updateCount != 0 {
+		t.Fatalf("normalized settings read issued %d updates, want 0", updateCount)
+	}
 }
 
 func TestHealthCollectionStartUsesFallbackWhenEmpty(t *testing.T) {
@@ -238,6 +283,7 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 	if err := repo.UpdateSettings(HealthSettings{
 		BackfillDelaySeconds: 90, StaleAfterSeconds: 600,
 		AvailabilityDegraded: 0.90, AvailabilityOpen: 0.70, TTFTDegradedMS: 8000,
+		ProbeConcurrency: 6, ProbeTimeoutSeconds: 45, CollectTimeoutSeconds: 480,
 	}, []HealthTargetSettingsUpdate{{
 		ID:      targets[0].ID,
 		Enabled: true,
@@ -264,6 +310,14 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 		got.PollIntervalSecondsOverride == nil || *got.PollIntervalSecondsOverride != overridePoll {
 		t.Fatalf("target overrides = %#v", got)
 	}
+	settings, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings.ProbeConcurrency != 6 || settings.ProbeTimeoutSeconds != 45 ||
+		settings.CollectTimeoutSeconds != 480 {
+		t.Fatalf("execution settings = %#v", settings)
+	}
 
 	if err := repo.UpdateSettings(HealthSettings{
 		BackfillDelaySeconds: 30, StaleAfterSeconds: 120,
@@ -279,7 +333,51 @@ func TestHealthSettingsApplyDefaultsAndChannelOverrides(t *testing.T) {
 	}
 	if got.BackfillDelaySeconds != 30 || got.StaleAfterSeconds != 120 ||
 		got.TTFTDegradedMS != 9000 || got.PollIntervalSeconds != 30 ||
-		got.BackfillDelaySecondsOverride != nil || got.PollIntervalSecondsOverride != nil {
+		got.BackfillDelaySecondsOverride != nil || got.PollIntervalSecondsOverride != nil ||
+		got.StaleAfterSecondsOverride != nil || got.AvailabilityDegradedOverride != nil ||
+		got.AvailabilityOpenOverride != nil || got.TTFTDegradedMSOverride != nil ||
+		got.ThresholdOverrides != nil || got.ThresholdOverridesJSON != "" {
 		t.Fatalf("reset target = %#v", got)
+	}
+}
+
+func TestHealthSettingsPersistStructuredThresholdsAndVersionOnlyChangesForPolicy(t *testing.T) {
+	repo := openHealthTestDB(t)
+	initial, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	executionOnly := *initial
+	executionOnly.ProbeConcurrency++
+	if err := repo.UpdateSettings(executionOnly, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterExecution, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterExecution.PolicyVersion != initial.PolicyVersion {
+		t.Fatalf("execution-only policy version = %d, want %d", afterExecution.PolicyVersion, initial.PolicyVersion)
+	}
+
+	thresholdUpdate := *afterExecution
+	thresholdUpdate.ThresholdsJSON = ""
+	thresholdUpdate.Thresholds.Open.ConsecutiveFailures++
+	if err := repo.UpdateSettings(thresholdUpdate, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterThreshold, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterThreshold.PolicyVersion != initial.PolicyVersion+1 {
+		t.Fatalf("threshold policy version = %d, want %d", afterThreshold.PolicyVersion, initial.PolicyVersion+1)
+	}
+	if afterThreshold.Thresholds.Open.ConsecutiveFailures != thresholdUpdate.Thresholds.Open.ConsecutiveFailures {
+		t.Fatalf("consecutive failures = %d, want %d",
+			afterThreshold.Thresholds.Open.ConsecutiveFailures,
+			thresholdUpdate.Thresholds.Open.ConsecutiveFailures,
+		)
 	}
 }

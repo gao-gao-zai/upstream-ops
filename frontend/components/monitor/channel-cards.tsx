@@ -88,7 +88,7 @@ function statusOf(c: Channel): Status {
 const statusMap: Record<Status, { label: string; cls: string }> = {
   healthy: { label: "健康", cls: "text-success bg-success/10" },
   low: { label: "低余额", cls: "text-warning bg-warning/10" },
-  failed: { label: "登录失败", cls: "text-danger bg-danger/10" },
+  failed: { label: "连接异常", cls: "text-danger bg-danger/10" },
   idle: { label: "尚未采集", cls: "text-muted-foreground bg-muted/40" },
 }
 

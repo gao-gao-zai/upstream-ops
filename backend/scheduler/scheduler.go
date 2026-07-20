@@ -4,6 +4,7 @@ package scheduler
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/captcha"
@@ -32,6 +33,7 @@ type Scheduler struct {
 	strategy      strategyService
 	events        eventbus.Publisher
 	eventRecords  *storage.Events
+	healthRunning atomic.Bool
 }
 
 func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
@@ -187,8 +189,13 @@ func (s *Scheduler) runRates() {
 }
 
 func (s *Scheduler) runHealthCollect() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
+	if !s.healthRunning.CompareAndSwap(false, true) {
+		s.log.Debug("health collect skipped because previous run is still active")
+		return
+	}
+	defer s.healthRunning.Store(false)
+
+	ctx := context.Background()
 	if err := s.health.Collect(ctx); err != nil {
 		s.log.Warn("health collect failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "渠道健康采集任务失败", Data: map[string]any{"job": "health_collect", "error": err.Error()}})

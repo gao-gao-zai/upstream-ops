@@ -513,6 +513,41 @@ export type HealthState =
   | "unknown"
   | "manual_off"
 
+export interface HealthThresholdPolicy {
+  evaluation_window_seconds: number
+  unknown: {
+    stale_after_seconds: number
+    minimum_samples: number
+  }
+  open: {
+    availability_enter: number
+    minimum_samples: number
+    consecutive_failures: number
+    consecutive_auth_failures: number
+    consecutive_quota_failures: number
+    enter_for_seconds: number
+  }
+  degraded: {
+    availability_enter: number
+    minimum_samples: number
+    minimum_failures: number
+    ttft_enter_ms: number
+    enter_for_seconds: number
+  }
+  half_open: {
+    open_cooldown_seconds: number
+    consecutive_probe_successes: number
+    observation_seconds: number
+    maximum_failures: number
+  }
+  healthy: {
+    availability_recover: number
+    ttft_recover_ms: number
+    consecutive_successes: number
+    recover_for_seconds: number
+  }
+}
+
 export interface HealthTargetOverrides {
   backfill_delay_seconds?: number | null
   stale_after_seconds?: number | null
@@ -546,6 +581,8 @@ export interface HealthTarget {
   availability_open_override?: number | null
   ttft_degraded_ms_override?: number | null
   poll_interval_seconds_override?: number | null
+  threshold_overrides?: HealthThresholdPolicy | null
+  effective_thresholds: HealthThresholdPolicy
   auto_backfill_enabled: boolean
   backfill_model: string
   backfill_api_format: HealthBackfillAPIFormat | ""
@@ -570,8 +607,35 @@ export interface HealthSettings {
     availability_open: number
     ttft_degraded_ms: number
     poll_interval_seconds: number
+    probe_concurrency: number
+    probe_timeout_seconds: number
+    collect_timeout_seconds: number
+    thresholds: HealthThresholdPolicy
+    policy_version: number
   }
   targets: HealthTarget[]
+}
+
+export interface HealthThresholdPreviewItem {
+  target_id: number
+  channel_id: number
+  name: string
+  before_state: HealthState
+  after_state: HealthState
+  pending_state?: HealthState | ""
+  reason: string
+}
+
+export interface HealthThresholdPreview {
+  changed: number
+  pending: number
+  healthy: number
+  degraded: number
+  open: number
+  half_open: number
+  unknown: number
+  manual_off: number
+  items: HealthThresholdPreviewItem[]
 }
 
 export interface HealthMetrics {
@@ -839,6 +903,10 @@ export interface StrategyGroupChannel {
   share: number
   weight: number
   confidence: string
+  health_state: HealthState
+  health_reason?: string
+  health_weight: number
+  health_max_share?: number
 }
 
 export interface StrategyGroupSummary {
@@ -851,6 +919,7 @@ export interface StrategyGroupSummary {
   current_ratio: number
   proposed_ratio: number
   passed: boolean
+  health_auto_eligible: boolean
   channels: StrategyGroupChannel[]
 }
 
@@ -880,6 +949,15 @@ export interface StrategyPlan {
     executable_count?: number
     blocked_count?: number
     health_signals_used?: boolean
+    health_summary?: {
+      configured: number
+      healthy: number
+      degraded: number
+      half_open: number
+      open: number
+      unknown: number
+      manual_off: number
+    }
   }
   actions: StrategyAction[]
   scenarios: StrategyScenario[]

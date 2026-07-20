@@ -60,9 +60,7 @@ function ChannelRateRow({ channel }: { channel: Channel }) {
           <p className="text-xs text-muted-foreground">{"加载中…"}</p>
         ) : rates.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            {channel.last_error
-              ? channel.last_error
-              : "尚未采集，点渠道卡片的 [同步] 可立即拉取"}
+            {"尚未采集，点渠道卡片的 [同步] 可立即拉取"}
           </p>
         ) : (
           <div className="flex flex-wrap gap-1.5">

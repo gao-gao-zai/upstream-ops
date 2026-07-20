@@ -48,7 +48,7 @@ func fakeStateHash(state downstream.ControlState) string {
 	return digest(string(data))
 }
 
-func openStrategyTestDB(t *testing.T) (*storage.Strategies, *storage.Margins, *storage.Downstreams, *storage.Rates, *storage.Channels) {
+func openStrategyTestDB(t *testing.T) (*storage.Strategies, *storage.Margins, *storage.Downstreams, *storage.Rates, *storage.Channels, *storage.Health) {
 	t.Helper()
 	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "strategy.db")})
 	if err != nil {
@@ -59,11 +59,11 @@ func openStrategyTestDB(t *testing.T) (*storage.Strategies, *storage.Margins, *s
 	}
 	sqlDB, _ := db.DB()
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	return storage.NewStrategies(db), storage.NewMargins(db), storage.NewDownstreams(db), storage.NewRates(db), storage.NewChannels(db)
+	return storage.NewStrategies(db), storage.NewMargins(db), storage.NewDownstreams(db), storage.NewRates(db), storage.NewChannels(db), storage.NewHealth(db)
 }
 
 func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
-	repo, margins, downstreams, rates, channels := openStrategyTestDB(t)
+	repo, margins, downstreams, rates, channels, health := openStrategyTestDB(t)
 	item := &storage.Downstream{Name: "test", Type: "newapi", SiteURL: "https://example.com", UserID: "1", AccessTokenCipher: "x", Enabled: true}
 	if err := downstreams.Create(item); err != nil {
 		t.Fatal(err)
@@ -77,6 +77,24 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 		{ID: 12, Name: "expensive", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
 	}}}
 	now := time.Now()
+	if err := health.SyncTargets(item.ID, []storage.HealthTarget{
+		{DownstreamChannelID: 11, Name: "cheap", RemoteStatus: 1, Enabled: true},
+		{DownstreamChannelID: 12, Name: "expensive", RemoteStatus: 1, Enabled: true},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := health.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		if _, err := health.SaveSnapshot(&storage.HealthSnapshot{
+			TargetID: target.ID, State: storage.HealthStateHealthy, Reason: "test",
+			StateSince: now, WindowStart: now.Add(-time.Hour), WindowEnd: now, EvaluatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	facts := []storage.MarginFact{
 		{BucketStart: now.Add(-30 * time.Minute), BucketEnd: now, DownstreamID: item.ID, DownstreamChannelID: 11, DownstreamChannelName: "cheap", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 1, UpstreamKeyID: 1, Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
 		{BucketStart: now.Add(-30 * time.Minute), BucketEnd: now, DownstreamID: item.ID, DownstreamChannelID: 12, DownstreamChannelName: "expensive", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 2, UpstreamKeyID: 2, Revenue: 100, Cost: 90, ExpectedRevenue: 100, ExpectedCost: 90, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
@@ -84,7 +102,7 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	if err := margins.UpsertFacts(facts); err != nil {
 		t.Fatal(err)
 	}
-	service, err := NewService(repo, margins, downstreams, rates, channels, control, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	service, err := NewService(repo, margins, downstreams, rates, channels, health, control, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +110,8 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Summary["health_signals_used"] != false {
-		t.Fatalf("health signals unexpectedly used: %#v", plan.Summary)
+	if plan.Summary["health_signals_used"] != true {
+		t.Fatalf("health signals were not used: %#v", plan.Summary)
 	}
 	if len(plan.Actions) == 0 {
 		t.Fatal("expected recommendation actions")
@@ -128,7 +146,7 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	withoutHour, _, _, err := service.buildPlan(*policy, state, facts, nil, "test", now)
+	withoutHour, _, _, err := service.buildPlan(*policy, state, facts, nil, nil, healthSummary{used: false}, "test", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,5 +210,197 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	}
 	if completed.Status != "applied" {
 		t.Fatalf("completed plan status = %s", completed.Status)
+	}
+}
+
+func TestCandidatesRespectHealthStates(t *testing.T) {
+	service := &Service{}
+	now := time.Now()
+	channels := []downstream.RemoteChannel{
+		{ID: 11, Name: "healthy", Status: 1, Models: "gpt-4o", Priority: 10, Groups: []string{"default"}},
+		{ID: 12, Name: "degraded", Status: 1, Models: "gpt-4o", Priority: 10, Groups: []string{"default"}},
+		{ID: 13, Name: "open", Status: 1, Models: "gpt-4o", Priority: 10, Groups: []string{"default"}},
+		{ID: 14, Name: "manual-off", Status: 1, Models: "gpt-4o", Priority: 10, Groups: []string{"default"}},
+	}
+	bindings := make([]storage.DownstreamKeyBinding, len(channels))
+	facts := make([]storage.MarginFact, 0, len(channels))
+	for index, channel := range channels {
+		bindings[index] = storage.DownstreamKeyBinding{DownstreamChannelID: channel.ID, UpstreamChannelID: uint(index + 1), UpstreamKeyID: int64(index + 1), UpstreamKeyGroup: "up"}
+		channels[index].Binding = &bindings[index]
+		facts = append(facts, storage.MarginFact{
+			DownstreamChannelID: channel.ID, DownstreamGroup: "default", ModelName: "gpt-4o",
+			Revenue: 100, Cost: float64(60 + index*5), ExpectedRevenue: 100, ExpectedCost: float64(60 + index*5),
+			Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+		})
+	}
+	signals := map[int64]channelHealth{
+		11: {state: storage.HealthStateHealthy, reason: "正常"},
+		12: {state: storage.HealthStateDegraded, reason: "错误率偏高"},
+		13: {state: storage.HealthStateOpen, reason: "不可用"},
+		14: {state: storage.HealthStateManualOff, reason: "手动停用"},
+	}
+	candidates, excluded := service.candidatesForGroup("default", 1, 10, map[string]struct{}{"gpt-4o": {}}, channels, facts, signals)
+	if excluded != 2 {
+		t.Fatalf("health excluded = %d, want 2", excluded)
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("candidate count = %d, want 2", len(candidates))
+	}
+	if candidates[0].channel.ID != 11 || candidates[1].channel.ID != 12 {
+		t.Fatalf("candidates = %#v", candidates)
+	}
+	if candidates[1].healthAuto {
+		t.Fatal("degraded candidate must not be auto eligible")
+	}
+}
+
+func TestUnknownHealthBlocksWhenNoStableCandidateExists(t *testing.T) {
+	now := time.Now()
+	binding := storage.DownstreamKeyBinding{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{{
+			ID: 11, Name: "unknown", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100,
+			Groups: []string{"default"}, Binding: &binding,
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "gpt-4o",
+		Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+	policy := storage.DefaultStrategyPolicy()
+	service := &Service{}
+	plan, actions, _, err := service.buildPlan(policy, state, facts, nil, map[int64]channelHealth{
+		11: {state: storage.HealthStateUnknown, reason: "暂无快照"},
+	}, healthSummary{used: true, configured: 1, unknown: 1}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) != 1 || actions[0].ActionType != "set_group_routing" {
+		t.Fatalf("actions = %#v", actions)
+	}
+	if actions[0].AutoEligible || actions[0].BlockedReason == "" {
+		t.Fatalf("health block action = %#v", actions[0])
+	}
+	if plan.SummaryJSON == "" {
+		t.Fatal("expected summary JSON")
+	}
+}
+
+func TestMissingHealthSignalBlocksAutomaticPrimaryDemotion(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "unmonitored-primary", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "healthy-alternative", Status: 1, Models: "gpt-4o", Priority: 9, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 75, ExpectedRevenue: 100, ExpectedCost: 75, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+
+	_, actions, _, err := (&Service{}).buildPlan(
+		storage.DefaultStrategyPolicy(),
+		state,
+		facts,
+		nil,
+		map[int64]channelHealth{
+			12: {state: storage.HealthStateHealthy, reason: "正常"},
+		},
+		healthSummary{used: true, configured: 1, healthy: 1, unknown: 1},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ActionType != "set_group_routing" {
+			continue
+		}
+		if action.AutoEligible || action.BlockedReason == "" {
+			t.Fatalf("missing-signal primary demotion must require approval: %#v", action)
+		}
+		return
+	}
+	t.Fatalf("expected routing action, got %#v", actions)
+}
+
+func TestDegradedCandidateRequiresApproval(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "healthy", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "degraded", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 80, ExpectedRevenue: 100, ExpectedCost: 80, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	_, actions, _, err := (&Service{}).buildPlan(policy, state, facts, nil, map[int64]channelHealth{
+		11: {state: storage.HealthStateHealthy, reason: "正常"},
+		12: {state: storage.HealthStateDegraded, reason: "错误率偏高"},
+	}, healthSummary{used: true, configured: 2, healthy: 1, degraded: 1}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, action := range actions {
+		if action.ActionType == "set_group_routing" && action.BlockedReason == "" && action.AutoEligible {
+			t.Fatalf("degraded routing action must require approval: %#v", action)
+		}
+		if action.ActionType == "set_group_routing" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected routing action, got %#v", actions)
+	}
+}
+
+func TestAllOpenChannelsProduceHealthNotice(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "open-a", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "open-b", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 75, ExpectedRevenue: 100, ExpectedCost: 75, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	_, actions, _, err := (&Service{}).buildPlan(storage.DefaultStrategyPolicy(), state, facts, nil, map[int64]channelHealth{
+		11: {state: storage.HealthStateOpen, reason: "不可用"},
+		12: {state: storage.HealthStateOpen, reason: "不可用"},
+	}, healthSummary{used: true, configured: 2, open: 2}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) != 1 || actions[0].ActionType != "notify_only" || actions[0].ReasonCode != "no_healthy_candidate" {
+		t.Fatalf("actions = %#v", actions)
 	}
 }

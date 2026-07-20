@@ -168,23 +168,26 @@ export function useHealthOverview(window: string) {
   return useApi<HealthOverview>(`/health/overview?window=${encodeURIComponent(window)}`)
 }
 
-export function useHealthTrend(targetID: number | null, window: string) {
+export function useHealthTrend(targetID: number | null, window: string, enabled = true) {
   return useApi<HealthTrendPoint[]>(
-    targetID == null ? null : `/health/channels/${targetID}/trend?window=${encodeURIComponent(window)}`,
+    !enabled || targetID == null ? null : `/health/channels/${targetID}/trend?window=${encodeURIComponent(window)}`,
+    false,
   )
 }
 
-export function useHealthObservations(targetID: number | null, window: string, page = 1, pageSize = 50) {
+export function useHealthObservations(targetID: number | null, window: string, page = 1, pageSize = 50, enabled = true) {
   return useApi<HealthObservationPage>(
-    targetID == null
+    !enabled || targetID == null
       ? null
       : `/health/channels/${targetID}/observations?window=${encodeURIComponent(window)}&page=${page}&page_size=${pageSize}`,
+    false,
   )
 }
 
-export function useHealthTransitions(targetID: number | null, limit = 100) {
+export function useHealthTransitions(targetID: number | null, limit = 100, enabled = true) {
   return useApi<HealthStateTransition[]>(
-    targetID == null ? null : `/health/channels/${targetID}/transitions?limit=${limit}`,
+    !enabled || targetID == null ? null : `/health/channels/${targetID}/transitions?limit=${limit}`,
+    false,
   )
 }
 

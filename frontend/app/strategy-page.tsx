@@ -39,6 +39,22 @@ const statusText: Record<string, string> = {
   verification_failed: "验证失败",
 }
 
+const healthText: Record<string, string> = {
+  healthy: "健康",
+  degraded: "降级",
+  half_open: "恢复观察",
+  open: "不可用",
+  unknown: "未知",
+  manual_off: "已停用",
+}
+
+function healthClass(state: string) {
+  if (state === "healthy") return "border-success/30 text-success"
+  if (state === "degraded" || state === "half_open") return "border-warning/30 text-warning"
+  if (state === "open" || state === "manual_off") return "border-danger/30 text-danger"
+  return "border-border text-muted-foreground"
+}
+
 function statusClass(status: string) {
   if (status === "applied" || status === "ready" || status === "approved") return "border-success/30 bg-success/10 text-success"
   if (["approval_required", "executing", "running", "partially_applied", "pending"].includes(status)) return "border-warning/30 bg-warning/10 text-warning"
@@ -285,7 +301,7 @@ export default function StrategyPage() {
   return (
     <div className="mx-auto w-full max-w-7xl space-y-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div><div className="flex items-center gap-2"><Route className="size-5" /><h1 className="text-lg font-semibold">策略控制台</h1><StatusBadge status={policy?.mode || "recommend"} /></div><p className="mt-1 text-sm text-muted-foreground">基于已结算利润、模型覆盖和 NewAPI 静态路由生成建议。</p></div>
+        <div><div className="flex items-center gap-2"><Route className="size-5" /><h1 className="text-lg font-semibold">策略控制台</h1><StatusBadge status={policy?.mode || "recommend"} /></div><p className="mt-1 text-sm text-muted-foreground">基于渠道健康、已结算利润、模型覆盖和 NewAPI 静态路由生成建议。</p></div>
         <div className="flex gap-2"><Button variant="outline" onClick={() => setPolicyOpen(true)}><Settings2 />策略配置</Button><Button onClick={evaluate} disabled={evaluating}>{evaluating ? <Loader2 className="animate-spin" /> : <RefreshCw />}立即评估</Button></div>
       </div>
 
@@ -310,7 +326,7 @@ export default function StrategyPage() {
         </TabsContent>
         <TabsContent value="matrix" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[900px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>当前 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
-            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.confidence}</p></TableCell><TableCell>{percent(group.current_margin)}{" -> "}<span className="font-semibold">{percent(group.proposed_margin)}</span></TableCell><TableCell>{formatRatio(group.current_ratio)}{" -> "}{formatRatio(group.proposed_ratio)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{group.channels.map((channel) => <Badge key={channel.id} variant="outline">{channel.name} {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow>)}
+            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.confidence}</p></TableCell><TableCell>{percent(group.current_margin)}{" -> "}<span className="font-semibold">{percent(group.proposed_margin)}</span></TableCell><TableCell>{formatRatio(group.current_ratio)}{" -> "}{formatRatio(group.proposed_ratio)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{group.channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow>)}
           </TableBody></Table></div>
         </TabsContent>
         <TabsContent value="executions" className="mt-3">

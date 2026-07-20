@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/captcha"
@@ -37,9 +38,14 @@ type Service struct {
 	Cipher       *crypto.Cipher
 	Events       eventbus.Publisher
 
-	mu          sync.RWMutex
-	proxyConfig config.ProxyConfig
-	upstream    config.UpstreamConfig
+	mu           sync.RWMutex
+	proxyConfig  config.ProxyConfig
+	upstream     config.UpstreamConfig
+	sessionLocks sync.Map
+	apiKeyCache  sync.Map
+	apiKeyLocks  sync.Map
+	apiKeyEpochs sync.Map
+	apiKeySerial atomic.Uint64
 }
 
 func NewService(
@@ -374,6 +380,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if err := s.Channels.Update(c); err != nil {
 		return nil, err
 	}
+	s.InvalidateAPIKeyCache(c.ID)
 	s.publish(context.Background(), eventbus.Event{
 		Type:          "channel.updated",
 		Source:        "channel",
@@ -495,6 +502,7 @@ func (s *Service) Delete(id uint) error {
 	if err := s.Channels.Delete(id); err != nil {
 		return err
 	}
+	s.InvalidateAPIKeyCache(id)
 	s.publish(context.Background(), eventbus.Event{
 		Type:          "channel.deleted",
 		Source:        "channel",
@@ -524,6 +532,7 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 		if err := s.Channels.Update(c); err != nil {
 			return nil, err
 		}
+		s.InvalidateAPIKeyCache(c.ID)
 		s.publish(context.Background(), eventbus.Event{
 			Type:          "channel.login_info.cleared",
 			Source:        "channel",
@@ -538,6 +547,7 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 	if err := s.Channels.SetLastError(c.ID, ""); err != nil {
 		return nil, err
 	}
+	s.InvalidateAPIKeyCache(c.ID)
 	s.publish(context.Background(), eventbus.Event{
 		Type:          "channel.login_info.cleared",
 		Source:        "channel",
@@ -700,6 +710,24 @@ func (s *Service) EnsureSession(
 	resolved *connector.Channel,
 	conn connector.Connector,
 ) (*connector.AuthSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lock := s.sessionLock(c.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.ensureSession(ctx, c, resolved, conn)
+}
+
+func (s *Service) ensureSession(
+	ctx context.Context,
+	c *storage.Channel,
+	resolved *connector.Channel,
+	conn connector.Connector,
+) (*connector.AuthSession, error) {
 	if c.CredentialMode == storage.CredentialModeToken {
 		progress.Start(ctx, progress.StageSession, "使用用户提供的 token…")
 		session, err := s.buildSessionFromToken(c)
@@ -710,7 +738,13 @@ func (s *Service) EnsureSession(
 		}
 		// 走一次 CheckAuth 确认 token 仍有效。失败时如果有 refresh_token，先尝试刷新并回写。
 		if err := conn.CheckAuth(ctx, resolved, session); err != nil {
+			if contextErr := callerContextError(ctx, err); contextErr != nil {
+				return nil, contextErr
+			}
 			if refreshed, ok, refreshErr := s.refreshProvidedTokenSession(ctx, c, resolved, conn, session); refreshErr != nil {
+				if contextErr := callerContextError(ctx, refreshErr); contextErr != nil {
+					return nil, contextErr
+				}
 				progress.Fail(ctx, progress.StageSession, refreshErr.Error())
 				_ = s.Channels.SetLastError(c.ID, refreshErr.Error())
 				return nil, refreshErr
@@ -742,6 +776,8 @@ func (s *Service) EnsureSession(
 			if err := conn.CheckAuth(ctx, resolved, session); err == nil {
 				progress.OK(ctx, progress.StageSession, "复用现有会话")
 				return session, nil
+			} else if contextErr := callerContextError(ctx, err); contextErr != nil {
+				return nil, contextErr
 			}
 			progress.OK(ctx, progress.StageSession, "会话校验失败，尝试刷新")
 		}
@@ -752,6 +788,21 @@ func (s *Service) EnsureSession(
 		}
 	}
 	return s.login(ctx, c, resolved, conn)
+}
+
+func (s *Service) sessionLock(channelID uint) *sync.Mutex {
+	value, _ := s.sessionLocks.LoadOrStore(channelID, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+
+func callerContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return nil
 }
 
 func (s *Service) refreshStoredSession(
@@ -767,6 +818,9 @@ func (s *Service) refreshStoredSession(
 	progress.Start(ctx, progress.StageSession, "使用 refresh_token 刷新会话…")
 	refreshed, err := refreshSession(ctx, resolved, conn, session)
 	if err != nil {
+		if contextErr := callerContextError(ctx, err); contextErr != nil {
+			return nil, false, contextErr
+		}
 		progress.OK(ctx, progress.StageSession, "刷新失败，重新登录")
 		return nil, false, nil
 	}
@@ -800,9 +854,15 @@ func (s *Service) refreshProvidedTokenSession(
 	progress.Start(ctx, progress.StageSession, "使用 refresh_token 刷新 token…")
 	refreshed, err := refreshSession(ctx, resolved, conn, session)
 	if err != nil {
+		if contextErr := callerContextError(ctx, err); contextErr != nil {
+			return nil, false, contextErr
+		}
 		return nil, false, err
 	}
 	if err := conn.CheckAuth(ctx, resolved, refreshed); err != nil {
+		if contextErr := callerContextError(ctx, err); contextErr != nil {
+			return nil, false, contextErr
+		}
 		return nil, false, fmt.Errorf("刷新后的 token 校验失败：%w", err)
 	}
 	if err := s.persistTokenCredential(c, refreshed); err != nil {
@@ -867,13 +927,23 @@ func (s *Service) login(
 	resolved *connector.Channel,
 	conn connector.Connector,
 ) (*connector.AuthSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := s.prepareTurnstile(ctx, c, resolved, conn); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	progress.Start(ctx, progress.StageLogin, "登录上游…")
 	started := time.Now()
 	session, err := conn.Login(ctx, resolved)
 	finished := time.Now()
+	if contextErr := callerContextError(ctx, err); contextErr != nil {
+		progress.Fail(ctx, progress.StageLogin, contextErr.Error())
+		return nil, contextErr
+	}
 	_ = s.MonitorLogs.Append(&storage.MonitorLog{
 		ChannelID:    c.ID,
 		Job:          storage.MonitorJobLogin,
@@ -1303,6 +1373,7 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 	if err != nil {
 		return nil, err
 	}
+	s.InvalidateAPIKey(c.ID, keyID)
 	_ = s.Channels.SetLastError(c.ID, "")
 	s.publish(ctx, eventbus.Event{
 		Type:          "channel.api_key.updated",
@@ -1324,6 +1395,7 @@ func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64)
 	if err := conn.DeleteAPIKey(ctx, resolved, session, keyID); err != nil {
 		return err
 	}
+	s.InvalidateAPIKey(c.ID, keyID)
 	_ = s.Channels.SetLastError(c.ID, "")
 	s.publish(ctx, eventbus.Event{
 		Type:          "channel.api_key.deleted",
@@ -1342,7 +1414,11 @@ func (s *Service) RevealAPIKey(ctx context.Context, channelID uint, keyID int64)
 	if err != nil {
 		return "", err
 	}
-	key, err := conn.RevealAPIKey(ctx, resolved, session, keyID)
+	cacheID := apiKeyCacheID{ChannelID: channelID, KeyID: keyID}
+	lock := s.apiKeyLock(cacheID)
+	lock.Lock()
+	defer lock.Unlock()
+	key, _, err := s.revealAndCacheAPIKey(ctx, c, resolved, conn, session, cacheID)
 	if err != nil {
 		return "", err
 	}

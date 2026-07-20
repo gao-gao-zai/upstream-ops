@@ -353,6 +353,7 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 		s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
 		return err
 	}
+	s.channelSvc.InvalidateAPIKeyCache(c.ID)
 	keyCountsByID, keyCountsByName, keyMetadata, keyCountsErr := listAPIKeyGroupCounts(ctx, conn, resolved, session)
 	if keyCountsErr == nil {
 		if err := s.rates.SyncKeyBindingMetadata(c.ID, keyMetadata); err != nil {

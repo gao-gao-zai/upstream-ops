@@ -1,6 +1,7 @@
 package api
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -34,5 +35,88 @@ func TestValidateHealthBackfill(t *testing.T) {
 	invalidFormat.BackfillAPIFormat = "unknown"
 	if err := validateHealthBackfill(target, invalidFormat); err == nil {
 		t.Fatal("invalid format should fail")
+	}
+}
+
+func TestBuildHealthSettingsUpdatesMapsLegacyThresholdOverrides(t *testing.T) {
+	defaults := storage.HealthSettings{
+		BackfillDelaySeconds: 90,
+		PollIntervalSeconds:  30,
+		Thresholds:           storage.DefaultHealthThresholdPolicy(),
+	}
+	stale := 420
+	degraded := 0.91
+	open := 0.72
+	ttft := int64(9500)
+	targets := []storage.HealthTarget{{ID: 1, Name: "channel-1"}}
+
+	legacyInput := healthSettingsInput{
+		Defaults: defaults,
+		Channels: []healthSettingsChannelInput{{
+			ID:      1,
+			Enabled: true,
+			Overrides: storage.HealthTargetOverrides{
+				StaleAfterSeconds:    &stale,
+				AvailabilityDegraded: &degraded,
+				AvailabilityOpen:     &open,
+				TTFTDegradedMS:       &ttft,
+			},
+		}},
+	}
+	legacyUpdates, err := buildHealthSettingsUpdates(&legacyInput, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyUpdates[0].ThresholdOverrides == nil {
+		t.Fatal("legacy overrides should produce a structured threshold policy")
+	}
+
+	structuredInput := healthSettingsInput{
+		Defaults: defaults,
+		Channels: []healthSettingsChannelInput{{
+			ID:                 1,
+			Enabled:            true,
+			ThresholdOverrides: legacyUpdates[0].ThresholdOverrides,
+		}},
+	}
+	structuredUpdates, err := buildHealthSettingsUpdates(&structuredInput, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(legacyUpdates[0].ThresholdOverrides, structuredUpdates[0].ThresholdOverrides) {
+		t.Fatalf("legacy policy = %#v, structured policy = %#v",
+			legacyUpdates[0].ThresholdOverrides, structuredUpdates[0].ThresholdOverrides)
+	}
+}
+
+func TestPrepareAndValidateHealthExecutionSettings(t *testing.T) {
+	settings := storage.HealthSettings{
+		BackfillDelaySeconds: 90,
+		PollIntervalSeconds:  30,
+		Thresholds:           storage.DefaultHealthThresholdPolicy(),
+	}
+	prepareHealthSettings(&settings)
+	if settings.ProbeConcurrency != storage.DefaultHealthProbeConcurrency ||
+		settings.ProbeTimeoutSeconds != storage.DefaultHealthProbeTimeout ||
+		settings.CollectTimeoutSeconds != storage.DefaultHealthCollectTimeout {
+		t.Fatalf("execution defaults = %#v", settings)
+	}
+	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err != nil {
+		t.Fatalf("default execution settings: %v", err)
+	}
+
+	settings.ProbeConcurrency = storage.HealthProbeConcurrencyMax + 1
+	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
+		t.Fatal("out-of-range probe concurrency should fail")
+	}
+	settings.ProbeConcurrency = storage.DefaultHealthProbeConcurrency
+	settings.ProbeTimeoutSeconds = storage.HealthProbeTimeoutSecondsMin - 1
+	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
+		t.Fatal("out-of-range probe timeout should fail")
+	}
+	settings.ProbeTimeoutSeconds = storage.DefaultHealthProbeTimeout
+	settings.CollectTimeoutSeconds = storage.HealthCollectTimeoutSecondsMax + 1
+	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
+		t.Fatal("out-of-range collect timeout should fail")
 	}
 }

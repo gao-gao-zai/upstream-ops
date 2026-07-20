@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -25,12 +24,34 @@ type healthTargetUpdateInput struct {
 }
 
 type healthSettingsChannelInput struct {
-	ID                  uint                          `json:"id" binding:"required"`
-	Enabled             bool                          `json:"enabled"`
-	Overrides           storage.HealthTargetOverrides `json:"overrides"`
-	AutoBackfillEnabled bool                          `json:"auto_backfill_enabled"`
-	BackfillModel       string                        `json:"backfill_model"`
-	BackfillAPIFormat   string                        `json:"backfill_api_format"`
+	ID                  uint                           `json:"id" binding:"required"`
+	Enabled             bool                           `json:"enabled"`
+	Overrides           storage.HealthTargetOverrides  `json:"overrides"`
+	ThresholdOverrides  *storage.HealthThresholdPolicy `json:"threshold_overrides"`
+	AutoBackfillEnabled bool                           `json:"auto_backfill_enabled"`
+	BackfillModel       string                         `json:"backfill_model"`
+	BackfillAPIFormat   string                         `json:"backfill_api_format"`
+}
+
+type healthSettingsInput struct {
+	Defaults storage.HealthSettings       `json:"defaults" binding:"required"`
+	Channels []healthSettingsChannelInput `json:"channels"`
+}
+
+func prepareHealthSettings(settings *storage.HealthSettings) {
+	if settings.ProbeConcurrency == 0 {
+		settings.ProbeConcurrency = storage.DefaultHealthProbeConcurrency
+	}
+	if settings.ProbeTimeoutSeconds == 0 {
+		settings.ProbeTimeoutSeconds = storage.DefaultHealthProbeTimeout
+	}
+	if settings.CollectTimeoutSeconds == 0 {
+		settings.CollectTimeoutSeconds = storage.DefaultHealthCollectTimeout
+	}
+	if settings.Thresholds.EvaluationWindowSeconds <= 0 {
+		settings.Thresholds = storage.HealthThresholdPolicyFromLegacy(*settings)
+	}
+	storage.ApplyHealthThresholdPolicyLegacyFields(settings)
 }
 
 func validateHealthSettings(settings storage.HealthSettings, overrides storage.HealthTargetOverrides) error {
@@ -40,9 +61,24 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 	if settings.PollIntervalSeconds < 10 || settings.PollIntervalSeconds > 3600 {
 		return errors.New("轮询间隔必须在 10 秒到 1 小时之间")
 	}
+	if settings.ProbeConcurrency < storage.HealthProbeConcurrencyMin ||
+		settings.ProbeConcurrency > storage.HealthProbeConcurrencyMax {
+		return errors.New("主动探测并发数必须在 1 到 10 之间")
+	}
+	if settings.ProbeTimeoutSeconds < storage.HealthProbeTimeoutSecondsMin ||
+		settings.ProbeTimeoutSeconds > storage.HealthProbeTimeoutSecondsMax {
+		return errors.New("单目标探测超时必须在 5 到 120 秒之间")
+	}
+	if settings.CollectTimeoutSeconds < storage.HealthCollectTimeoutSecondsMin ||
+		settings.CollectTimeoutSeconds > storage.HealthCollectTimeoutSecondsMax {
+		return errors.New("整轮采集超时必须在 60 到 900 秒之间")
+	}
 	if settings.AvailabilityDegraded <= 0 || settings.AvailabilityDegraded > 1 ||
 		settings.AvailabilityOpen <= 0 || settings.AvailabilityOpen >= settings.AvailabilityDegraded {
 		return errors.New("可用率阈值无效")
+	}
+	if err := storage.ValidateHealthThresholdPolicy(settings.Thresholds, settings.PollIntervalSeconds); err != nil {
+		return err
 	}
 	if overrides.BackfillDelaySeconds != nil && *overrides.BackfillDelaySeconds <= 0 ||
 		overrides.StaleAfterSeconds != nil && *overrides.StaleAfterSeconds <= 0 ||
@@ -65,6 +101,57 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 		return errors.New("渠道覆写的可用率阈值无效")
 	}
 	return nil
+}
+
+func buildHealthSettingsUpdates(input *healthSettingsInput, targets []storage.HealthTarget) ([]storage.HealthTargetSettingsUpdate, error) {
+	prepareHealthSettings(&input.Defaults)
+	if err := validateHealthSettings(input.Defaults, storage.HealthTargetOverrides{}); err != nil {
+		return nil, err
+	}
+	targetByID := make(map[uint]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		targetByID[target.ID] = target
+	}
+	updates := make([]storage.HealthTargetSettingsUpdate, 0, len(input.Channels))
+	for _, channel := range input.Channels {
+		if err := validateHealthSettings(input.Defaults, channel.Overrides); err != nil {
+			return nil, err
+		}
+		target, ok := targetByID[channel.ID]
+		if !ok {
+			return nil, gorm.ErrRecordNotFound
+		}
+		thresholdOverrides := channel.ThresholdOverrides
+		if thresholdOverrides == nil {
+			legacyTarget := storage.HealthTarget{
+				StaleAfterSecondsOverride:    channel.Overrides.StaleAfterSeconds,
+				AvailabilityDegradedOverride: channel.Overrides.AvailabilityDegraded,
+				AvailabilityOpenOverride:     channel.Overrides.AvailabilityOpen,
+				TTFTDegradedMSOverride:       channel.Overrides.TTFTDegradedMS,
+			}
+			thresholdOverrides = storage.HealthThresholdPolicyOverrideFromLegacy(legacyTarget, input.Defaults.Thresholds)
+		}
+		if thresholdOverrides != nil {
+			pollInterval := input.Defaults.PollIntervalSeconds
+			if channel.Overrides.PollIntervalSeconds != nil {
+				pollInterval = *channel.Overrides.PollIntervalSeconds
+			}
+			if err := storage.ValidateHealthThresholdPolicy(*thresholdOverrides, pollInterval); err != nil {
+				return nil, storage.FormatHealthThresholdPolicyError(target.Name, err)
+			}
+		}
+		if err := validateHealthBackfill(target, channel); err != nil {
+			return nil, err
+		}
+		updates = append(updates, storage.HealthTargetSettingsUpdate{
+			ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
+			ThresholdOverrides:  thresholdOverrides,
+			AutoBackfillEnabled: channel.AutoBackfillEnabled,
+			BackfillModel:       strings.TrimSpace(channel.BackfillModel),
+			BackfillAPIFormat:   strings.TrimSpace(channel.BackfillAPIFormat),
+		})
+	}
+	return updates, nil
 }
 
 func validateHealthBackfill(target storage.HealthTarget, input healthSettingsChannelInput) error {
@@ -112,49 +199,52 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
 	})
-	h.PUT("/settings", func(c *gin.Context) {
-		var input struct {
-			Defaults storage.HealthSettings       `json:"defaults" binding:"required"`
-			Channels []healthSettingsChannelInput `json:"channels"`
-		}
+	h.POST("/settings/preview", func(c *gin.Context) {
+		var input healthSettingsInput
 		if err := c.ShouldBindJSON(&input); err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		if err := validateHealthSettings(input.Defaults, storage.HealthTargetOverrides{}); err != nil {
-			fail(c, http.StatusBadRequest, err)
-			return
-		}
-		updates := make([]storage.HealthTargetSettingsUpdate, 0, len(input.Channels))
 		targets, err := d.HealthSvc.Targets(true)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
-		targetByID := make(map[uint]storage.HealthTarget, len(targets))
-		for _, target := range targets {
-			targetByID[target.ID] = target
+		updates, err := buildHealthSettingsUpdates(&input, targets)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
+			return
 		}
-		for _, channel := range input.Channels {
-			if err := validateHealthSettings(input.Defaults, channel.Overrides); err != nil {
-				fail(c, http.StatusBadRequest, err)
-				return
+		result, err := d.HealthSvc.PreviewSettings(input.Defaults, updates)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.PUT("/settings", func(c *gin.Context) {
+		var input healthSettingsInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		targets, err := d.HealthSvc.Targets(true)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		updates, err := buildHealthSettingsUpdates(&input, targets)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
 			}
-			target, ok := targetByID[channel.ID]
-			if !ok {
-				fail(c, http.StatusNotFound, gorm.ErrRecordNotFound)
-				return
-			}
-			if err := validateHealthBackfill(target, channel); err != nil {
-				fail(c, http.StatusBadRequest, err)
-				return
-			}
-			updates = append(updates, storage.HealthTargetSettingsUpdate{
-				ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
-				AutoBackfillEnabled: channel.AutoBackfillEnabled,
-				BackfillModel:       strings.TrimSpace(channel.BackfillModel),
-				BackfillAPIFormat:   strings.TrimSpace(channel.BackfillAPIFormat),
-			})
+			fail(c, status, err)
+			return
 		}
 		if err := d.HealthSvc.UpdateSettings(input.Defaults, updates); err != nil {
 			status := http.StatusInternalServerError
@@ -213,9 +303,7 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"updated": len(updates)}})
 	})
 	h.POST("/collect", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
-		defer cancel()
-		if err := d.HealthSvc.CollectNow(ctx); err != nil {
+		if err := d.HealthSvc.CollectNow(c.Request.Context()); err != nil {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}

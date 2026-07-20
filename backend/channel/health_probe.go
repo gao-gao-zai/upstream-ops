@@ -22,15 +22,28 @@ import (
 const healthProbeResponseLimit = 1 << 20
 
 func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
-	_, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
+	channel, err := s.Channels.FindByID(channelID)
 	if err != nil {
 		return nil, err
 	}
-	key, err := conn.RevealAPIKey(ctx, resolved, session, keyID)
+	resolved, err := s.Resolve(ctx, channel)
 	if err != nil {
 		return nil, err
 	}
-	return runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, key, request, s.upstreamConfig())
+	key, version, err := s.cachedAPIKey(ctx, channel, resolved, keyID)
+	if err != nil {
+		return nil, err
+	}
+	result, err := runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, key, request, s.upstreamConfig())
+	if err != nil || result == nil || (result.StatusCode != http.StatusUnauthorized && result.StatusCode != http.StatusForbidden) {
+		return result, err
+	}
+
+	refreshedKey, refreshErr := s.refreshAPIKeyAfterAuthFailure(ctx, channel, resolved, keyID, version)
+	if refreshErr != nil {
+		return result, fmt.Errorf("健康探测认证失败，刷新 API Key 失败: %w", refreshErr)
+	}
+	return runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, refreshedKey, request, s.upstreamConfig())
 }
 
 func runHealthProbe(

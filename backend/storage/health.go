@@ -51,15 +51,22 @@ func normalizeHealthTargetGroups(groups []string) []string {
 }
 
 func defaultHealthSettings() HealthSettings {
-	return HealthSettings{
-		ID:                   1,
-		BackfillDelaySeconds: 90,
-		StaleAfterSeconds:    300,
-		AvailabilityDegraded: 0.95,
-		AvailabilityOpen:     0.80,
-		TTFTDegradedMS:       8000,
-		PollIntervalSeconds:  30,
+	settings := HealthSettings{
+		ID:                    1,
+		BackfillDelaySeconds:  90,
+		StaleAfterSeconds:     300,
+		AvailabilityDegraded:  0.95,
+		AvailabilityOpen:      0.80,
+		TTFTDegradedMS:        8000,
+		PollIntervalSeconds:   30,
+		ProbeConcurrency:      DefaultHealthProbeConcurrency,
+		ProbeTimeoutSeconds:   DefaultHealthProbeTimeout,
+		CollectTimeoutSeconds: DefaultHealthCollectTimeout,
+		Thresholds:            DefaultHealthThresholdPolicy(),
+		PolicyVersion:         1,
 	}
+	settings.ThresholdsJSON = EncodeHealthThresholdPolicy(settings.Thresholds)
+	return settings
 }
 
 func normalizeHealthSettings(settings *HealthSettings) {
@@ -85,6 +92,43 @@ func normalizeHealthSettings(settings *HealthSettings) {
 	if settings.PollIntervalSeconds <= 0 {
 		settings.PollIntervalSeconds = defaults.PollIntervalSeconds
 	}
+	if settings.ProbeConcurrency < HealthProbeConcurrencyMin || settings.ProbeConcurrency > HealthProbeConcurrencyMax {
+		settings.ProbeConcurrency = defaults.ProbeConcurrency
+	}
+	if settings.ProbeTimeoutSeconds < HealthProbeTimeoutSecondsMin || settings.ProbeTimeoutSeconds > HealthProbeTimeoutSecondsMax {
+		settings.ProbeTimeoutSeconds = defaults.ProbeTimeoutSeconds
+	}
+	if settings.CollectTimeoutSeconds < HealthCollectTimeoutSecondsMin || settings.CollectTimeoutSeconds > HealthCollectTimeoutSecondsMax {
+		settings.CollectTimeoutSeconds = defaults.CollectTimeoutSeconds
+	}
+	if settings.Thresholds.EvaluationWindowSeconds > 0 {
+		NormalizeHealthThresholdPolicy(&settings.Thresholds)
+	} else {
+		fallback := HealthThresholdPolicyFromLegacy(*settings)
+		settings.Thresholds = DecodeHealthThresholdPolicy(settings.ThresholdsJSON, fallback)
+	}
+	if settings.PolicyVersion == 0 {
+		settings.PolicyVersion = 1
+	}
+	ApplyHealthThresholdPolicyLegacyFields(settings)
+	settings.ThresholdsJSON = EncodeHealthThresholdPolicy(settings.Thresholds)
+}
+
+func hydrateHealthTarget(target *HealthTarget, settings HealthSettings) {
+	override := HealthThresholdPolicyOverrideFromLegacy(*target, settings.Thresholds)
+	if strings.TrimSpace(target.ThresholdOverridesJSON) != "" {
+		policy := DecodeHealthThresholdPolicy(target.ThresholdOverridesJSON, settings.Thresholds)
+		override = &policy
+	}
+	target.ThresholdOverrides = override
+	target.EffectiveThresholds = settings.Thresholds
+	if override != nil {
+		target.EffectiveThresholds = *override
+		target.ThresholdOverridesJSON = EncodeHealthThresholdPolicy(*override)
+	} else {
+		target.ThresholdOverridesJSON = ""
+	}
+	ApplyHealthTargetThresholdLegacyFields(target)
 }
 
 func (r *Health) Settings() (*HealthSettings, error) {
@@ -142,7 +186,41 @@ func (r *Health) Settings() (*HealthSettings, error) {
 	if err != nil {
 		return nil, err
 	}
+	stored := settings
 	normalizeHealthSettings(&settings)
+	updates := map[string]any{}
+	if stored.ThresholdsJSON != settings.ThresholdsJSON {
+		updates["thresholds_json"] = settings.ThresholdsJSON
+	}
+	if stored.PolicyVersion != settings.PolicyVersion {
+		updates["policy_version"] = settings.PolicyVersion
+	}
+	if stored.StaleAfterSeconds != settings.StaleAfterSeconds {
+		updates["stale_after_seconds"] = settings.StaleAfterSeconds
+	}
+	if stored.AvailabilityDegraded != settings.AvailabilityDegraded {
+		updates["availability_degraded"] = settings.AvailabilityDegraded
+	}
+	if stored.AvailabilityOpen != settings.AvailabilityOpen {
+		updates["availability_open"] = settings.AvailabilityOpen
+	}
+	if stored.TTFTDegradedMS != settings.TTFTDegradedMS {
+		updates["ttft_degraded_ms"] = settings.TTFTDegradedMS
+	}
+	if stored.ProbeConcurrency != settings.ProbeConcurrency {
+		updates["probe_concurrency"] = settings.ProbeConcurrency
+	}
+	if stored.ProbeTimeoutSeconds != settings.ProbeTimeoutSeconds {
+		updates["probe_timeout_seconds"] = settings.ProbeTimeoutSeconds
+	}
+	if stored.CollectTimeoutSeconds != settings.CollectTimeoutSeconds {
+		updates["collect_timeout_seconds"] = settings.CollectTimeoutSeconds
+	}
+	if len(updates) > 0 {
+		if err := r.db.Model(&HealthSettings{}).Where("id = ?", settings.ID).Updates(updates).Error; err != nil {
+			return nil, err
+		}
+	}
 	return &settings, nil
 }
 
@@ -182,6 +260,7 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.AvailabilityOpenOverride = current.AvailabilityOpenOverride
 				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
 				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
+				target.ThresholdOverridesJSON = current.ThresholdOverridesJSON
 				target.AutoBackfillEnabled = current.AutoBackfillEnabled
 				target.BackfillModel = current.BackfillModel
 				target.BackfillAPIFormat = current.BackfillAPIFormat
@@ -225,6 +304,7 @@ func applyHealthTargetDefaults(target *HealthTarget, settings HealthSettings) {
 	if target.PollIntervalSeconds <= 0 {
 		target.PollIntervalSeconds = settings.PollIntervalSeconds
 	}
+	hydrateHealthTarget(target, settings)
 }
 
 func (r *Health) ListTargets(includeRetired bool) ([]HealthTarget, error) {
@@ -236,6 +316,16 @@ func (r *Health) ListTargets(includeRetired bool) ([]HealthTarget, error) {
 	if err := q.Find(&list).Error; err != nil {
 		return nil, err
 	}
+	settings, err := r.Settings()
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		hydrateHealthTarget(&list[i], *settings)
+		if list[i].ThresholdOverrides != nil && strings.TrimSpace(list[i].ThresholdOverridesJSON) == "" {
+			list[i].ThresholdOverridesJSON = EncodeHealthThresholdPolicy(*list[i].ThresholdOverrides)
+		}
+	}
 	return list, nil
 }
 
@@ -243,6 +333,16 @@ func (r *Health) EnabledTargets() ([]HealthTarget, error) {
 	var list []HealthTarget
 	err := r.db.Where("enabled = ? AND remote_status = ? AND retired_at IS NULL", true, 1).
 		Order("id ASC").Find(&list).Error
+	if err != nil {
+		return nil, err
+	}
+	settings, err := r.Settings()
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		hydrateHealthTarget(&list[i], *settings)
+	}
 	return list, err
 }
 
@@ -251,6 +351,11 @@ func (r *Health) FindTarget(id uint) (*HealthTarget, error) {
 	if err := r.db.First(&target, id).Error; err != nil {
 		return nil, err
 	}
+	settings, err := r.Settings()
+	if err != nil {
+		return nil, err
+	}
+	hydrateHealthTarget(&target, *settings)
 	return &target, nil
 }
 
@@ -268,6 +373,7 @@ type HealthTargetSettingsUpdate struct {
 	ID                  uint
 	Enabled             bool
 	Overrides           HealthTargetOverrides
+	ThresholdOverrides  *HealthThresholdPolicy
 	AutoBackfillEnabled bool
 	BackfillModel       string
 	BackfillAPIFormat   string
@@ -304,10 +410,16 @@ func floatOverride(defaultValue float64, override *float64) float64 {
 func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetSettingsUpdate) error {
 	normalizeHealthSettings(&settings)
 	return r.db.Transaction(func(tx *gorm.DB) error {
-		settings.ID = 1
-		if err := tx.Save(&settings).Error; err != nil {
+		var current HealthSettings
+		currentExists := false
+		if err := tx.First(&current, 1).Error; err == nil {
+			normalizeHealthSettings(&current)
+			currentExists = true
+			settings.PolicyVersion = current.PolicyVersion
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
+		policyChanged := currentExists && current.Thresholds != settings.Thresholds
 
 		byID := make(map[uint]HealthTargetSettingsUpdate, len(updates))
 		for _, update := range updates {
@@ -320,6 +432,12 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			return err
 		}
 		for _, target := range targets {
+			before := target
+			if currentExists {
+				hydrateHealthTarget(&before, current)
+			} else {
+				hydrateHealthTarget(&before, settings)
+			}
 			if update, ok := byID[target.ID]; ok {
 				target.Enabled = update.Enabled
 				target.AutoBackfillEnabled = update.AutoBackfillEnabled
@@ -331,13 +449,47 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				target.AvailabilityOpenOverride = update.Overrides.AvailabilityOpen
 				target.TTFTDegradedMSOverride = update.Overrides.TTFTDegradedMS
 				target.PollIntervalSecondsOverride = update.Overrides.PollIntervalSeconds
+				target.ThresholdOverrides = update.ThresholdOverrides
+				if target.ThresholdOverrides == nil {
+					hasLegacyThresholdOverride := update.Overrides.StaleAfterSeconds != nil ||
+						update.Overrides.AvailabilityDegraded != nil ||
+						update.Overrides.AvailabilityOpen != nil ||
+						update.Overrides.TTFTDegradedMS != nil
+					if hasLegacyThresholdOverride {
+						legacyTarget := HealthTarget{
+							StaleAfterSecondsOverride:    update.Overrides.StaleAfterSeconds,
+							AvailabilityDegradedOverride: update.Overrides.AvailabilityDegraded,
+							AvailabilityOpenOverride:     update.Overrides.AvailabilityOpen,
+							TTFTDegradedMSOverride:       update.Overrides.TTFTDegradedMS,
+						}
+						target.ThresholdOverrides = HealthThresholdPolicyOverrideFromLegacy(legacyTarget, settings.Thresholds)
+					}
+				}
+				if target.ThresholdOverrides != nil {
+					NormalizeHealthThresholdPolicy(target.ThresholdOverrides)
+					target.ThresholdOverridesJSON = EncodeHealthThresholdPolicy(*target.ThresholdOverrides)
+					stale := target.ThresholdOverrides.Unknown.StaleAfterSeconds
+					degraded := target.ThresholdOverrides.Degraded.AvailabilityEnter
+					open := target.ThresholdOverrides.Open.AvailabilityEnter
+					ttft := target.ThresholdOverrides.Degraded.TTFTEnterMS
+					target.StaleAfterSecondsOverride = &stale
+					target.AvailabilityDegradedOverride = &degraded
+					target.AvailabilityOpenOverride = &open
+					target.TTFTDegradedMSOverride = &ttft
+				} else {
+					target.ThresholdOverridesJSON = ""
+					target.StaleAfterSecondsOverride = nil
+					target.AvailabilityDegradedOverride = nil
+					target.AvailabilityOpenOverride = nil
+					target.TTFTDegradedMSOverride = nil
+				}
 			}
 			target.BackfillDelaySeconds = intOverride(settings.BackfillDelaySeconds, target.BackfillDelaySecondsOverride)
-			target.StaleAfterSeconds = intOverride(settings.StaleAfterSeconds, target.StaleAfterSecondsOverride)
-			target.AvailabilityDegraded = floatOverride(settings.AvailabilityDegraded, target.AvailabilityDegradedOverride)
-			target.AvailabilityOpen = floatOverride(settings.AvailabilityOpen, target.AvailabilityOpenOverride)
-			target.TTFTDegradedMS = int64Override(settings.TTFTDegradedMS, target.TTFTDegradedMSOverride)
 			target.PollIntervalSeconds = intIntervalOverride(settings.PollIntervalSeconds, target.PollIntervalSecondsOverride)
+			hydrateHealthTarget(&target, settings)
+			if before.EffectiveThresholds != target.EffectiveThresholds {
+				policyChanged = true
+			}
 
 			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
 				"enabled":                         target.Enabled,
@@ -356,12 +508,18 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				"availability_open_override":      target.AvailabilityOpenOverride,
 				"ttft_degraded_ms_override":       target.TTFTDegradedMSOverride,
 				"poll_interval_seconds_override":  target.PollIntervalSecondsOverride,
+				"threshold_overrides_json":        target.ThresholdOverridesJSON,
 			})
 			if result.Error != nil {
 				return result.Error
 			}
 		}
-		return nil
+		if currentExists && policyChanged {
+			settings.PolicyVersion = current.PolicyVersion + 1
+		}
+		settings.ID = 1
+		settings.ThresholdsJSON = EncodeHealthThresholdPolicy(settings.Thresholds)
+		return tx.Save(&settings).Error
 	})
 }
 
@@ -383,6 +541,8 @@ func (r *Health) UpdateTargets(updates []HealthTargetUpdate) error {
 				return err
 			}
 			applyHealthTargetDefaults(&target, *settings)
+			override := target.EffectiveThresholds
+			target.ThresholdOverridesJSON = EncodeHealthThresholdPolicy(override)
 			result := tx.Model(&HealthTarget{}).Where("id = ?", update.ID).Updates(map[string]any{
 				"enabled":                         update.Enabled,
 				"backfill_delay_seconds":          target.BackfillDelaySeconds,
@@ -395,6 +555,7 @@ func (r *Health) UpdateTargets(updates []HealthTargetUpdate) error {
 				"availability_degraded_override":  target.AvailabilityDegraded,
 				"availability_open_override":      target.AvailabilityOpen,
 				"ttft_degraded_ms_override":       target.TTFTDegradedMS,
+				"threshold_overrides_json":        target.ThresholdOverridesJSON,
 			})
 			if result.Error != nil {
 				return result.Error

@@ -2,7 +2,9 @@ package health
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,25 +13,71 @@ import (
 )
 
 type fakeHealthUpstream struct {
+	mu           sync.Mutex
 	usageCalls   int
 	probeCalls   int
 	result       *connector.HealthProbeResult
 	probeResults []*connector.HealthProbeResult
+	probeErr     error
 }
 
 func (f *fakeHealthUpstream) GetMarginUsage(context.Context, uint, connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.usageCalls++
 	return &connector.MarginUsageResult{}, nil
 }
 
 func (f *fakeHealthUpstream) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.probeCalls++
 	if len(f.probeResults) > 0 {
 		result := f.probeResults[0]
 		f.probeResults = f.probeResults[1:]
 		return result, nil
 	}
-	return f.result, nil
+	return f.result, f.probeErr
+}
+
+func (f *fakeHealthUpstream) counts() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.usageCalls, f.probeCalls
+}
+
+type blockingHealthUpstream struct {
+	mu        sync.Mutex
+	active    int
+	maxActive int
+	calls     int
+}
+
+func (f *blockingHealthUpstream) GetMarginUsage(context.Context, uint, connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	return &connector.MarginUsageResult{}, nil
+}
+
+func (f *blockingHealthUpstream) ProbeAPIKey(ctx context.Context, _ uint, _ int64, _ connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	f.mu.Lock()
+	f.calls++
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	f.mu.Unlock()
+
+	<-ctx.Done()
+
+	f.mu.Lock()
+	f.active--
+	f.mu.Unlock()
+	return nil, ctx.Err()
+}
+
+func (f *blockingHealthUpstream) stats() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls, f.maxActive
 }
 
 func openBackfillTestRepo(t *testing.T) *storage.Health {
@@ -82,11 +130,12 @@ func TestBackfillStaleTargetsRequiresExplicitEnableAndHonorsInterval(t *testing.
 	}}
 	service := &Service{repo: repo, upstream: upstream}
 
-	if err := service.backfillStaleTargets(context.Background(), targets, now); err != nil {
+	if err := service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}); err != nil {
 		t.Fatal(err)
 	}
-	if upstream.probeCalls != 1 {
-		t.Fatalf("probe calls = %d, want 1", upstream.probeCalls)
+	_, probeCalls := upstream.counts()
+	if probeCalls != 1 {
+		t.Fatalf("probe calls = %d, want 1", probeCalls)
 	}
 
 	var enabled storage.HealthTarget
@@ -104,11 +153,12 @@ func TestBackfillStaleTargetsRequiresExplicitEnableAndHonorsInterval(t *testing.
 		t.Fatalf("observations = %#v", rows)
 	}
 
-	if err := service.backfillStaleTargets(context.Background(), targets, now.Add(10*time.Second)); err != nil {
+	if err := service.backfillStaleTargets(context.Background(), targets, now.Add(10*time.Second), storage.HealthSettings{}); err != nil {
 		t.Fatal(err)
 	}
-	if upstream.probeCalls != 1 {
-		t.Fatalf("probe calls after interval guard = %d, want 1", upstream.probeCalls)
+	_, probeCalls = upstream.counts()
+	if probeCalls != 1 {
+		t.Fatalf("probe calls after interval guard = %d, want 1", probeCalls)
 	}
 }
 
@@ -137,8 +187,9 @@ func TestReconcilePendingSkipsChannelsWithoutAutoBackfill(t *testing.T) {
 	if err := service.reconcilePending(context.Background(), targets, now); err != nil {
 		t.Fatal(err)
 	}
-	if upstream.usageCalls != 0 {
-		t.Fatalf("usage calls = %d, want 0", upstream.usageCalls)
+	usageCalls, _ := upstream.counts()
+	if usageCalls != 0 {
+		t.Fatalf("usage calls = %d, want 0", usageCalls)
 	}
 }
 
@@ -154,8 +205,9 @@ func TestProbeWithRetryIgnoresOneTransientFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result != second || upstream.probeCalls != 2 {
-		t.Fatalf("result = %#v, probe calls = %d", result, upstream.probeCalls)
+	_, probeCalls := upstream.counts()
+	if result != second || probeCalls != 2 {
+		t.Fatalf("result = %#v, probe calls = %d", result, probeCalls)
 	}
 }
 
@@ -173,8 +225,150 @@ func TestProbeWithRetryStopsAfterThreeTransientFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result == nil || result.StatusCode != 504 || upstream.probeCalls != 3 {
-		t.Fatalf("result = %#v, probe calls = %d", result, upstream.probeCalls)
+	_, probeCalls := upstream.counts()
+	if result == nil || result.StatusCode != 504 || probeCalls != 3 {
+		t.Fatalf("result = %#v, probe calls = %d", result, probeCalls)
+	}
+}
+
+func TestClassifyErrorRecognizesContextDeadline(t *testing.T) {
+	if got := classifyError(200, context.DeadlineExceeded.Error()); got != "timeout" {
+		t.Fatalf("error class = %q, want timeout", got)
+	}
+}
+
+func TestBackfillStaleTargetsPersistsProbeTransportFailure(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Millisecond)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 20, Name: "timeout", RemoteStatus: 1,
+		UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
+		AutoBackfillEnabled: true, BackfillModel: "probe-model",
+		BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		repo: repo,
+		upstream: &fakeHealthUpstream{
+			probeErr: context.DeadlineExceeded,
+		},
+	}
+
+	if err := service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}); err == nil {
+		t.Fatal("expected probe error")
+	}
+	rows, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Second), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Success || rows[0].MatchConfidence != "active_probe" ||
+		rows[0].FailureOrigin != "upstream_probe" {
+		t.Fatalf("observations = %#v", rows)
+	}
+}
+
+func TestBackfillStaleTargetsStopsWhenParentContextIsCanceled(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Millisecond)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 20, Name: "canceled", RemoteStatus: 1,
+		UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
+		AutoBackfillEnabled: true, BackfillModel: "probe-model",
+		BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &fakeHealthUpstream{}
+	service := &Service{repo: repo, upstream: upstream}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := service.backfillStaleTargets(ctx, targets, now, storage.HealthSettings{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("backfill error = %v, want context canceled", err)
+	}
+	_, probeCalls := upstream.counts()
+	if probeCalls != 0 {
+		t.Fatalf("probe calls = %d, want 0", probeCalls)
+	}
+	rows, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Second), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("observations = %#v, want none", rows)
+	}
+}
+
+func TestBackfillStaleTargetsUsesBoundedConcurrencyAndPerTargetTimeout(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Millisecond)
+	targetsToSync := make([]storage.HealthTarget, 0, 4)
+	for i := 0; i < 4; i++ {
+		targetsToSync = append(targetsToSync, storage.HealthTarget{
+			DownstreamChannelID: int64(20 + i), Name: "timeout", RemoteStatus: 1,
+			UpstreamChannelID: 2, UpstreamKeyID: int64(22 + i), PollIntervalSeconds: 30,
+			AutoBackfillEnabled: true, BackfillModel: "probe-model",
+			BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+		})
+	}
+	if err := repo.SyncTargets(1, targetsToSync, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &blockingHealthUpstream{}
+	service := &Service{
+		repo: repo, upstream: upstream,
+		probeTimeout: 20 * time.Millisecond,
+	}
+
+	if err := service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{
+		ProbeConcurrency: 2,
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("backfill error = %v, want deadline exceeded", err)
+	}
+	calls, maxActive := upstream.stats()
+	if calls != 4 {
+		t.Fatalf("probe calls = %d, want 4", calls)
+	}
+	if maxActive != 2 {
+		t.Fatalf("max active probes = %d, want 2", maxActive)
+	}
+	rows, err := repo.Observations(storage.SortedTargetIDs(targets), now.Add(-time.Second), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("observations = %d, want 4", len(rows))
+	}
+}
+
+func TestHealthCollectionExecutionSettingsAreUsed(t *testing.T) {
+	service := &Service{}
+	settings := storage.HealthSettings{
+		ProbeConcurrency:      7,
+		ProbeTimeoutSeconds:   45,
+		CollectTimeoutSeconds: 480,
+	}
+	if got := service.activeProbeConcurrency(settings); got != 7 {
+		t.Fatalf("probe concurrency = %d, want 7", got)
+	}
+	if got := service.activeProbeTimeout(settings); got != 45*time.Second {
+		t.Fatalf("probe timeout = %s, want 45s", got)
+	}
+	if got := service.activeCollectTimeout(settings); got != 8*time.Minute {
+		t.Fatalf("collect timeout = %s, want 8m", got)
 	}
 }
 
