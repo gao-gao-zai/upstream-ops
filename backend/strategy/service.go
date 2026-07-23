@@ -15,11 +15,12 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/optimizer"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 3
+const plannerVersion = 5
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -37,6 +38,7 @@ type Service struct {
 	control     controlClient
 	log         *slog.Logger
 	events      eventbus.Publisher
+	evaluateMu  sync.Mutex
 	executeMu   sync.Mutex
 }
 
@@ -64,22 +66,26 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 }
 
 type PolicyUpdate struct {
-	Enabled            bool    `json:"enabled"`
-	Mode               string  `json:"mode"`
-	TargetMargin       float64 `json:"target_margin"`
-	BandLow            float64 `json:"band_low"`
-	BandHigh           float64 `json:"band_high"`
-	HardFloor          float64 `json:"hard_floor"`
-	MaxPrimaryShare    float64 `json:"max_primary_share"`
-	MinPrimaryChannels int     `json:"min_primary_channels"`
-	MaxRaisePct        float64 `json:"max_raise_pct"`
-	MaxLowerPct        float64 `json:"max_lower_pct"`
-	PriceGain          float64 `json:"price_gain"`
-	AutoWeight         bool    `json:"auto_weight"`
-	AutoPriority       bool    `json:"auto_priority"`
-	AutoRaisePrice     bool    `json:"auto_raise_price"`
-	AutoLowerPrice     bool    `json:"auto_lower_price"`
-	CooldownMinutes    int     `json:"cooldown_minutes"`
+	Enabled            bool     `json:"enabled"`
+	Mode               string   `json:"mode"`
+	TargetMargin       float64  `json:"target_margin"`
+	BandLow            float64  `json:"band_low"`
+	BandHigh           float64  `json:"band_high"`
+	HardFloor          float64  `json:"hard_floor"`
+	MaxPrimaryShare    float64  `json:"max_primary_share"`
+	MinPrimaryChannels int      `json:"min_primary_channels"`
+	MaxRaisePct        float64  `json:"max_raise_pct"`
+	MaxLowerPct        float64  `json:"max_lower_pct"`
+	PriceGain          float64  `json:"price_gain"`
+	RatioPrecision     int      `json:"ratio_precision"`
+	AutoWeight         bool     `json:"auto_weight"`
+	AutoPriority       bool     `json:"auto_priority"`
+	AutoHealthFailover bool     `json:"auto_health_failover"`
+	AutoRaisePrice     bool     `json:"auto_raise_price"`
+	AutoLowerPrice     bool     `json:"auto_lower_price"`
+	CooldownMinutes    int      `json:"cooldown_minutes"`
+	EventTriggers      []string `json:"event_triggers"`
+	EventDebounceSecs  int      `json:"event_debounce_seconds"`
 }
 
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
@@ -97,8 +103,21 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	if input.MaxRaisePct < 0 || input.MaxRaisePct > 0.5 || input.MaxLowerPct < 0 || input.MaxLowerPct > 0.5 || input.PriceGain <= 0 || input.PriceGain > 1 {
 		return nil, errors.New("倍率控制参数无效")
 	}
+	if input.RatioPrecision == 0 {
+		input.RatioPrecision = optimizer.DefaultRatioPrecision
+	}
+	if input.RatioPrecision < optimizer.MinRatioPrecision || input.RatioPrecision > optimizer.MaxRatioPrecision {
+		return nil, errors.New("倍率精度必须在 2 到 6 位之间")
+	}
 	if input.CooldownMinutes < 0 || input.CooldownMinutes > 10080 {
 		return nil, errors.New("冷却时间无效")
+	}
+	eventTriggers, err := normalizeEventTriggers(input.EventTriggers)
+	if err != nil {
+		return nil, err
+	}
+	if input.EventDebounceSecs < 0 || input.EventDebounceSecs > 3600 {
+		return nil, errors.New("事件触发防抖时间必须在 0 到 3600 秒之间")
 	}
 	policy, err := s.repo.Policy()
 	if err != nil {
@@ -108,9 +127,13 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.TargetMargin, policy.BandLow, policy.BandHigh, policy.HardFloor = input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor
 	policy.MaxPrimaryShare, policy.MinPrimaryChannels = input.MaxPrimaryShare, input.MinPrimaryChannels
 	policy.MaxRaisePct, policy.MaxLowerPct, policy.PriceGain = input.MaxRaisePct, input.MaxLowerPct, input.PriceGain
+	policy.RatioPrecision = input.RatioPrecision
 	policy.AutoWeight, policy.AutoPriority = input.AutoWeight, input.AutoPriority
+	policy.AutoHealthFailover = input.AutoHealthFailover
 	policy.AutoRaisePrice, policy.AutoLowerPrice = input.AutoRaisePrice, input.AutoLowerPrice
 	policy.CooldownMinutes = input.CooldownMinutes
+	policy.EventTriggers = eventTriggers
+	policy.EventDebounceSecs = input.EventDebounceSecs
 	policy.Version++
 	if err := s.repo.SavePolicy(policy); err != nil {
 		return nil, err
@@ -119,7 +142,10 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 		Type:    "strategy.policy.updated",
 		Source:  "strategy",
 		Summary: "策略配置已更新",
-		Data:    map[string]any{"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode},
+		Data: map[string]any{
+			"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode,
+			"event_triggers": policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
+		},
 	})
 	return policy, nil
 }
@@ -184,9 +210,9 @@ func (s *Service) ListPlans(limit int) ([]RecommendationPlanSummary, error) {
 		actions, _ := s.repo.Actions(plan.ID)
 		executable, blocked := 0, 0
 		for _, action := range actions {
-			if action.BlockedReason == "" && action.ActionType != "notify_only" && action.Status != "applied" {
+			if action.ActionType != "notify_only" && action.Status != "applied" && (action.BlockedReason == "" || action.ConfirmedAt != nil) {
 				executable++
-			} else if action.BlockedReason != "" || action.ActionType == "notify_only" {
+			} else if (action.BlockedReason != "" && action.ConfirmedAt == nil) || action.ActionType == "notify_only" {
 				blocked++
 			}
 		}
@@ -226,6 +252,9 @@ func (s *Service) Plan(id uint) (*PlanDetail, error) {
 }
 
 func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, error) {
+	s.evaluateMu.Lock()
+	defer s.evaluateMu.Unlock()
+
 	policy, err := s.repo.Policy()
 	if err != nil {
 		return nil, err
@@ -402,6 +431,13 @@ func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, now tim
 func (s *Service) EvaluateScheduled(ctx context.Context) error {
 	_, err := s.Evaluate(ctx, "scheduler")
 	return err
+}
+
+func (s *Service) IsUpstreamChannelBound(upstreamChannelID uint) (bool, error) {
+	if s.downstreams == nil {
+		return false, nil
+	}
+	return s.downstreams.HasKeyBindingForUpstreamChannel(upstreamChannelID)
 }
 
 func allAutoEligible(actions []storage.RecommendationAction) bool {

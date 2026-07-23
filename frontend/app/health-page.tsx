@@ -11,11 +11,13 @@ import {
   HeartPulse,
   Layers3,
   Loader2,
+  Plus,
   RotateCcw,
   RefreshCw,
   Settings2,
   ShieldAlert,
   TimerReset,
+  X,
 } from "lucide-react"
 import {
   CartesianGrid,
@@ -373,10 +375,10 @@ function GroupHealthCard({
           </div>
 
           <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border sm:grid-cols-3">
-            <GroupMetric label="可用率" value={percent(group.metrics.availability)} detail={`${group.metrics.success_count} 成功`} />
+            <GroupMetric label="实际请求可用率" value={percent(group.metrics.availability)} detail={`${group.metrics.success_count} 成功 · 按请求分组统计`} />
             <GroupMetric label="TTFT P95" value={duration(group.metrics.ttft_p95_ms)} detail={`P50 ${duration(group.metrics.ttft_p50_ms)}`} />
             <GroupMetric label="输出 TPS" value={tps(group.metrics.output_tps_p50)} detail={`P95 ${tps(group.metrics.output_tps_p95)}`} />
-            <GroupMetric label="有效请求 / 失败" value={`${group.metrics.request_count} / ${group.metrics.failure_count}`} detail={`${window} · ${group.metrics.client_error_count} 个用户错误`} tone={group.metrics.failure_count > 0 ? "text-danger" : undefined} />
+            <GroupMetric label="有效实际请求 / 失败" value={`${group.metrics.request_count} / ${group.metrics.failure_count}`} detail={`${window} · 忽略 ${group.metrics.ignored_error_count}`} tone={group.metrics.failure_count > 0 ? "text-danger" : undefined} />
             <GroupMetric label="启用渠道" value={`${group.enabled_channel_count} / ${group.channel_count}`} detail={`健康 ${group.healthy} · 降级 ${group.degraded} · 故障 ${group.open}`} />
             <GroupMetric label="采集间隔" value={poll} detail={`最近样本 ${relativeTime(group.observed_at)}`} />
           </div>
@@ -427,7 +429,7 @@ function GroupHealthCard({
                     <TableCell className="text-right tabular-nums">{tps(channel.metrics.output_tps_p50)}</TableCell>
                     <TableCell className="text-right tabular-nums">
                       {channel.metrics.request_count.toLocaleString("en-US")} / <span className={channel.metrics.failure_count > 0 ? "text-danger" : ""}>{channel.metrics.failure_count}</span>
-                      {channel.metrics.client_error_count > 0 ? <p className="text-[10px] text-muted-foreground">{channel.metrics.client_error_count} 个用户错误</p> : null}
+                      {channel.metrics.ignored_error_count > 0 ? <p className="text-[10px] text-muted-foreground">已忽略 {channel.metrics.ignored_error_count} 个错误</p> : null}
                     </TableCell>
                     <TableCell className="whitespace-nowrap" title={dateTime(channel.observed_at)}>
                       {relativeTime(channel.observed_at)}
@@ -505,8 +507,16 @@ function NumberField({
 }
 
 function cloneThresholds(value: HealthThresholdPolicy): HealthThresholdPolicy {
+  const observationFilter = value.observation_filter ?? {
+    ignored_status_codes: [400, 401, 403, 404, 422, 429],
+    ignore_client_cancelled: true,
+  }
   return {
     ...value,
+    observation_filter: {
+      ...observationFilter,
+      ignored_status_codes: [...observationFilter.ignored_status_codes],
+    },
     unknown: { ...value.unknown },
     open: { ...value.open },
     degraded: { ...value.degraded },
@@ -516,6 +526,112 @@ function cloneThresholds(value: HealthThresholdPolicy): HealthThresholdPolicy {
 }
 
 type ThresholdSection = "unknown" | "open" | "degraded" | "half_open" | "healthy"
+
+function StatusCodeFilterEditor({
+  value,
+  onChange,
+}: {
+  value: HealthThresholdPolicy
+  onChange: (value: HealthThresholdPolicy) => void
+}) {
+  const [draft, setDraft] = useState("")
+  const filter = value.observation_filter
+
+  function updateFilter(patch: Partial<HealthThresholdPolicy["observation_filter"]>) {
+    onChange({
+      ...value,
+      observation_filter: { ...filter, ...patch },
+    })
+  }
+
+  function addStatusCodes() {
+    const tokens = draft.split(/[\s,，]+/).filter(Boolean)
+    if (tokens.length === 0) return
+    const parsed = tokens.map((token) => Number(token))
+    const invalid = parsed.find((code) => !Number.isInteger(code) || code < 100 || code > 599)
+    if (invalid != null) {
+      toast.error("状态码必须是 100 到 599 之间的整数")
+      return
+    }
+    const next = Array.from(new Set([...filter.ignored_status_codes, ...parsed])).sort((left, right) => left - right)
+    if (next.length > 64) {
+      toast.error("最多配置 64 个忽略状态码")
+      return
+    }
+    updateFilter({ ignored_status_codes: next })
+    setDraft("")
+  }
+
+  function removeStatusCode(code: number) {
+    updateFilter({ ignored_status_codes: filter.ignored_status_codes.filter((item) => item !== code) })
+  }
+
+  return (
+    <div className="border-t border-border px-3 py-3">
+      <p className="mb-2 text-xs font-medium">错误过滤</p>
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_240px]">
+        <div className="space-y-2">
+          <Label className="text-[11px] text-muted-foreground">忽略的下游状态码</Label>
+          <div className="flex gap-2">
+            <Input
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onBlur={() => {
+                if (draft.trim()) addStatusCodes()
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault()
+                  addStatusCodes()
+                }
+              }}
+              placeholder="400, 404, 429"
+              inputMode="numeric"
+              className="h-8 text-xs"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8 shrink-0"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={addStatusCodes}
+              aria-label="添加状态码"
+              title="添加状态码"
+            >
+              <Plus className="size-4" />
+            </Button>
+          </div>
+          <div className="flex min-h-7 flex-wrap gap-1.5">
+            {filter.ignored_status_codes.length > 0 ? filter.ignored_status_codes.map((code) => (
+              <Badge key={code} variant="outline" className="gap-1 font-mono text-[10px]">
+                {code}
+                <button
+                  type="button"
+                  onClick={() => removeStatusCode(code)}
+                  className="text-muted-foreground hover:text-foreground"
+                  aria-label={`移除状态码 ${code}`}
+                >
+                  <X className="size-3" />
+                </button>
+              </Badge>
+            )) : (
+              <span className="text-[11px] text-muted-foreground">不忽略状态码</span>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-3 border-l-0 border-border lg:border-l lg:pl-4">
+          <Label className="text-xs font-medium">忽略客户端取消</Label>
+          <Switch
+            checked={filter.ignore_client_cancelled}
+            onCheckedChange={(checked) => updateFilter({ ignore_client_cancelled: checked })}
+            aria-label="忽略客户端取消"
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
 
 function ThresholdEditor({
   value,
@@ -542,6 +658,7 @@ function ThresholdEditor({
           onChange={(next) => onChange({ ...value, evaluation_window_seconds: next })}
         />
       </div>
+      <StatusCodeFilterEditor value={value} onChange={onChange} />
       <div className="border-t border-border px-3 py-3">
         <p className="mb-2 text-xs font-medium">未知状态</p>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -845,6 +962,19 @@ function TargetSettingsSheet({
               </div>
               <div className="mt-4">
                 <div className="mb-2">
+                  <h4 className="text-xs font-medium">自动补全动态间隔</h4>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">下游超过补全延迟后，按渠道最新健康状态选择主动探测间隔；状态变化后下一轮自动切换速度。</p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <NumberField label="健康（秒）" value={defaults.backfill_interval_healthy_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_healthy_seconds", value)} />
+                  <NumberField label="降级（秒）" value={defaults.backfill_interval_degraded_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_degraded_seconds", value)} />
+                  <NumberField label="故障（秒）" value={defaults.backfill_interval_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_open_seconds", value)} />
+                  <NumberField label="恢复观察（秒）" value={defaults.backfill_interval_half_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_half_open_seconds", value)} />
+                  <NumberField label="未知（秒）" value={defaults.backfill_interval_unknown_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_unknown_seconds", value)} />
+                </div>
+              </div>
+              <div className="mt-4">
+                <div className="mb-2">
                   <h4 className="text-xs font-medium">采集执行参数</h4>
                   <p className="mt-0.5 text-[11px] text-muted-foreground">保存后从下一轮采集开始生效，定时采集与立即采集共用这些参数。</p>
                 </div>
@@ -975,7 +1105,7 @@ function TargetSettingsSheet({
                                 <Label className="text-xs font-medium">缺失数据自动补全</Label>
                                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                                   {target.upstream_channel_id && target.upstream_key_id
-                                    ? "下游超过补全延迟无数据时，使用绑定 Key 发起流式探测"
+                                    ? "下游超过补全延迟无数据时，按健康状态动态间隔使用绑定 Key 发起流式探测"
                                     : "需先绑定上游渠道和 API Key"}
                                 </p>
                               </div>
@@ -1467,7 +1597,7 @@ export default function HealthPage() {
                     <TableCell className="text-right tabular-nums">{tps(metrics.output_tps_p50)} / {tps(metrics.output_tps_p95)}</TableCell>
                     <TableCell className="text-right tabular-nums">
                       {metrics.request_count.toLocaleString("en-US")} / <span className={metrics.failure_count > 0 ? "text-danger" : ""}>{metrics.failure_count}</span>
-                      {metrics.client_error_count > 0 ? <p className="text-[10px] text-muted-foreground">{metrics.client_error_count} 个用户错误</p> : null}
+                      {metrics.ignored_error_count > 0 ? <p className="text-[10px] text-muted-foreground">已忽略 {metrics.ignored_error_count} 个错误</p> : null}
                       {channel.downstream_failure_matched > 0 ? <p className="text-[10px] text-warning">{channel.downstream_failure_matched} 次上游有记录</p> : null}
                     </TableCell>
                     <TableCell className="text-right tabular-nums">{metrics.downstream_count} / {metrics.upstream_count}</TableCell>

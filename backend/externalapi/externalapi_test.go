@@ -161,6 +161,28 @@ func TestCatalogExportsUnknownEventTypes(t *testing.T) {
 	}
 }
 
+func TestCatalogProjectsStrategyActionConfirmation(t *testing.T) {
+	projected, ok := DefaultCatalog().Project(eventbus.Event{
+		Type: "strategy.action.confirmed",
+		Data: map[string]any{
+			"plan_id": 2, "action_id": 7, "actor": "auditor",
+			"reason": "已核验", "blocked_reason": "健康状态未知",
+			"secret": "must-not-leak",
+		},
+	})
+	if !ok {
+		t.Fatal("confirmation event was not exported")
+	}
+	if projected.Data["plan_id"] != 2 || projected.Data["action_id"] != 7 ||
+		projected.Data["actor"] != "auditor" || projected.Data["reason"] != "已核验" ||
+		projected.Data["blocked_reason"] != "健康状态未知" {
+		t.Fatalf("confirmation projection = %#v", projected.Data)
+	}
+	if _, exists := projected.Data["secret"]; exists {
+		t.Fatalf("confirmation projection leaked secret: %#v", projected.Data)
+	}
+}
+
 func TestWebSocketSubscribesReplaysFiltersAndStreams(t *testing.T) {
 	env := newExternalTestEnv(t)
 	credential, err := env.auth.Create(ClientInput{

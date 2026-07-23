@@ -3,13 +3,16 @@ package strategy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/simulator"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -60,6 +63,167 @@ func openStrategyTestDB(t *testing.T) (*storage.Strategies, *storage.Margins, *s
 	sqlDB, _ := db.DB()
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return storage.NewStrategies(db), storage.NewMargins(db), storage.NewDownstreams(db), storage.NewRates(db), storage.NewChannels(db), storage.NewHealth(db)
+}
+
+func newBlockedExecutionFixture(t *testing.T, validUntil time.Time, baseHash string, manualOverrideAllowed bool) (*Service, *storage.Strategies, *fakeControl, uint, uint, uint) {
+	t.Helper()
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	control := &fakeControl{state: downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "unknown-primary", Status: 1, Priority: 10, Weight: 50, Groups: []string{"default"}},
+			{ID: 12, Name: "healthy-secondary", Status: 1, Priority: 11, Weight: 50, Groups: []string{"default"}},
+		},
+	}}
+	state, err := control.ReadControlState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseHash == "" {
+		baseHash = state.Hash
+	}
+	plan := &storage.RecommendationPlan{
+		PolicyID:       1,
+		Status:         "approval_required",
+		Trigger:        "test",
+		PlannerVersion: 1,
+		ObservationAt:  time.Now(),
+		ValidUntil:     validUntil,
+		BaseStateHash:  baseHash,
+		InputDigest:    fmt.Sprintf("input-%d", time.Now().UnixNano()),
+		PlanDigest:     fmt.Sprintf("plan-%d", time.Now().UnixNano()),
+		Confidence:     "medium",
+		SummaryJSON:    "{}",
+	}
+	actions := []storage.RecommendationAction{
+		{
+			Sequence:              1,
+			ActionType:            "set_weight",
+			Status:                "pending",
+			RiskLevel:             2,
+			ScopeType:             "downstream_channel",
+			ScopeID:               "11",
+			ReasonCode:            "health_unknown",
+			BeforeJSON:            `{"weight":50}`,
+			AfterJSON:             `{"weight":80}`,
+			ImpactJSON:            `{}`,
+			BlockedReason:         "当前主渠道健康状态未知，切换需要人工确认",
+			ManualOverrideAllowed: manualOverrideAllowed,
+		},
+		{
+			Sequence:   2,
+			ActionType: "set_priority",
+			Status:     "pending",
+			RiskLevel:  2,
+			ScopeType:  "downstream_channel",
+			ScopeID:    "12",
+			ReasonCode: "test",
+			BeforeJSON: `{"priority":11}`,
+			AfterJSON:  `{"priority":12}`,
+			ImpactJSON: `{}`,
+		},
+	}
+	if err := repo.CreatePlan(plan, actions, nil); err != nil {
+		t.Fatal(err)
+	}
+	storedActions, err := repo.Actions(plan.ID)
+	if err != nil || len(storedActions) != 2 {
+		t.Fatalf("stored actions = %#v, err = %v", storedActions, err)
+	}
+	service := &Service{repo: repo, control: control}
+	return service, repo, control, plan.ID, storedActions[0].ID, storedActions[1].ID
+}
+
+func TestConfirmAndExecuteActionRequiresExplicitConfirmation(t *testing.T) {
+	service, repo, control, planID, blockedActionID, otherActionID := newBlockedExecutionFixture(t, time.Now().Add(time.Hour), "", true)
+
+	if _, err := service.ExecuteAction(context.Background(), planID, blockedActionID, "operator"); err == nil {
+		t.Fatal("expected blocked action to require manual confirmation")
+	}
+	if control.state.Channels[0].Weight != 50 {
+		t.Fatal("blocked action changed downstream state before confirmation")
+	}
+
+	run, err := service.ConfirmAndExecuteAction(context.Background(), planID, blockedActionID, "auditor", "已人工核验状态，同意调整")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "applied" || len(run.Steps) != 1 {
+		t.Fatalf("execution = %#v", run)
+	}
+	if control.state.Channels[0].Weight != 80 || control.state.Channels[1].Priority != 11 {
+		t.Fatalf("downstream state after confirmation = %#v", control.state)
+	}
+
+	action, err := repo.Action(planID, blockedActionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action.Status != "applied" || action.ExecutedBy != "auditor" || action.ConfirmedBy != "auditor" || action.ConfirmedAt == nil {
+		t.Fatalf("confirmation audit = %#v", action)
+	}
+	if action.ConfirmationReason != "已人工核验状态，同意调整" || action.BlockedReason == "" {
+		t.Fatalf("confirmation details = %#v", action)
+	}
+	other, err := repo.Action(planID, otherActionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.Status == "applied" {
+		t.Fatal("manual confirmation executed another action")
+	}
+}
+
+func TestConfirmAndExecuteActionRejectsNonOverridableGate(t *testing.T) {
+	service, repo, control, planID, actionID, _ := newBlockedExecutionFixture(t, time.Now().Add(time.Hour), "", false)
+
+	if _, err := service.ConfirmAndExecuteAction(context.Background(), planID, actionID, "auditor", "接受风险"); err == nil {
+		t.Fatal("expected non-overridable strategy gate to reject confirmation")
+	}
+	if control.state.Channels[0].Weight != 50 {
+		t.Fatal("non-overridable action changed downstream state")
+	}
+	action, err := repo.Action(planID, actionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action.ConfirmedAt != nil || action.Status == "applied" {
+		t.Fatalf("non-overridable action was confirmed: %#v", action)
+	}
+}
+
+func TestConfirmAndExecuteActionRejectsExpiredOrConflictedPlan(t *testing.T) {
+	t.Run("expired", func(t *testing.T) {
+		service, repo, _, planID, actionID, _ := newBlockedExecutionFixture(t, time.Now().Add(-time.Minute), "", true)
+		if _, err := service.ConfirmAndExecuteAction(context.Background(), planID, actionID, "auditor", "已核验"); err == nil {
+			t.Fatal("expected expired plan to be rejected")
+		}
+		action, err := repo.Action(planID, actionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if action.ConfirmedAt != nil {
+			t.Fatal("expired plan recorded a confirmation")
+		}
+	})
+
+	t.Run("conflicted", func(t *testing.T) {
+		service, repo, _, planID, actionID, _ := newBlockedExecutionFixture(t, time.Now().Add(time.Hour), "stale-hash", true)
+		if _, err := service.ConfirmAndExecuteAction(context.Background(), planID, actionID, "auditor", "已核验"); err == nil {
+			t.Fatal("expected stale downstream state to be rejected")
+		}
+		action, err := repo.Action(planID, actionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if action.ConfirmedAt != nil {
+			t.Fatal("conflicted plan recorded a confirmation")
+		}
+		plan, err := repo.Plan(planID)
+		if err != nil || plan.Status != "conflicted" {
+			t.Fatalf("conflicted plan = %#v, err = %v", plan, err)
+		}
+	})
 }
 
 func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
@@ -281,7 +445,7 @@ func TestUnknownHealthBlocksWhenNoStableCandidateExists(t *testing.T) {
 	if len(actions) != 1 || actions[0].ActionType != "set_group_routing" {
 		t.Fatalf("actions = %#v", actions)
 	}
-	if actions[0].AutoEligible || actions[0].BlockedReason == "" {
+	if actions[0].AutoEligible || actions[0].BlockedReason == "" || !actions[0].ManualOverrideAllowed {
 		t.Fatalf("health block action = %#v", actions[0])
 	}
 	if plan.SummaryJSON == "" {
@@ -327,12 +491,58 @@ func TestMissingHealthSignalBlocksAutomaticPrimaryDemotion(t *testing.T) {
 		if action.ActionType != "set_group_routing" {
 			continue
 		}
-		if action.AutoEligible || action.BlockedReason == "" {
+		if action.AutoEligible || action.BlockedReason == "" || !action.ManualOverrideAllowed {
 			t.Fatalf("missing-signal primary demotion must require approval: %#v", action)
 		}
 		return
 	}
 	t.Fatalf("expected routing action, got %#v", actions)
+}
+
+func TestDegradedPrimaryCanAutomaticallyFailOverToHealthyChannel(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "degraded-primary", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "healthy-secondary", Status: 1, Models: "gpt-4o", Priority: 9, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "gpt-4o", Revenue: 100, Cost: 75, ExpectedRevenue: 100, ExpectedCost: 75, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.Mode = "execute"
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+	policy.AutoHealthFailover = true
+
+	plan, actions, _, err := (&Service{}).buildPlan(policy, state, facts, nil, map[int64]channelHealth{
+		11: {state: storage.HealthStateDegraded, reason: "错误率偏高"},
+		12: {state: storage.HealthStateHealthy, reason: "正常"},
+	}, healthSummary{used: true, configured: 2, healthy: 1, degraded: 1}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Status != "ready" {
+		t.Fatalf("health failover plan status = %s", plan.Status)
+	}
+	for _, action := range actions {
+		if action.ActionType != "set_group_routing" {
+			continue
+		}
+		if !action.AutoEligible || action.RiskLevel != 2 || action.ReasonCode != "health_failover" || action.BlockedReason != "" {
+			t.Fatalf("health failover action = %#v", action)
+		}
+		return
+	}
+	t.Fatalf("expected health failover action, got %#v", actions)
 }
 
 func TestDegradedCandidateRequiresApproval(t *testing.T) {
@@ -402,5 +612,211 @@ func TestAllOpenChannelsProduceHealthNotice(t *testing.T) {
 	}
 	if len(actions) != 1 || actions[0].ActionType != "notify_only" || actions[0].ReasonCode != "no_healthy_candidate" {
 		t.Fatalf("actions = %#v", actions)
+	}
+}
+
+func TestHistoricalOnlyGroupIsSkipped(t *testing.T) {
+	now := time.Now()
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"current": 1, "retired": 1},
+		Channels: []downstream.RemoteChannel{{
+			ID: 11, Name: "current", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100,
+			Groups: []string{"current"},
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 99, DownstreamGroup: "retired", ModelName: "gpt-4o",
+		Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+
+	plan, actions, _, err := (&Service{}).buildPlan(
+		storage.DefaultStrategyPolicy(),
+		state,
+		facts,
+		nil,
+		nil,
+		healthSummary{},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) != 0 {
+		t.Fatalf("historical-only group produced actions = %#v", actions)
+	}
+	if plan.Status != "no_change" {
+		t.Fatalf("historical-only group plan status = %s", plan.Status)
+	}
+}
+
+func TestCurrentGroupWithoutCandidateStillProducesNotice(t *testing.T) {
+	now := time.Now()
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"current": 1},
+		Channels: []downstream.RemoteChannel{{
+			ID: 11, Name: "unbound", Status: 1, Models: "gpt-4o", Priority: 10, Weight: 100,
+			Groups: []string{"current"},
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 11, DownstreamGroup: "current", ModelName: "gpt-4o",
+		Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+
+	_, actions, _, err := (&Service{}).buildPlan(
+		storage.DefaultStrategyPolicy(),
+		state,
+		facts,
+		nil,
+		nil,
+		healthSummary{},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) != 1 || actions[0].ActionType != "notify_only" || actions[0].ReasonCode != "no_cost_candidate" {
+		t.Fatalf("current group notice = %#v", actions)
+	}
+}
+
+func TestRatioPrecisionSelectsPassingGridCandidate(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.04}}
+	ratio, results := selectRatioCandidate(0.0627, 0.06, 0.057, 0.063, 3, routes, 0.33, 1)
+	if ratio != 0.063 {
+		t.Fatalf("selected ratio = %f, want 0.063", ratio)
+	}
+	for _, result := range results {
+		if !result.Passed {
+			t.Fatalf("selected result did not pass: %#v", results)
+		}
+	}
+}
+
+func TestRatioPrecisionKeepsCurrentWhenNoSafeGridValueExists(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.04}}
+	ratio, _ := selectRatioCandidate(0.0627, 0.06, 0.057, 0.063, 2, routes, 0.10, 1)
+	if ratio != 0.06 {
+		t.Fatalf("selected ratio = %f, want current 0.06", ratio)
+	}
+}
+
+func TestRatioPrecisionFindsNextSafeGridValue(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.04}}
+	ratio, results := selectRatioCandidate(0.061, 0.06, 0.057, 0.066, 3, routes, 0.34, 1)
+	if ratio != 0.064 {
+		t.Fatalf("selected ratio = %f, want 0.064", ratio)
+	}
+	if !scenarioResultsPassed(results) {
+		t.Fatalf("selected results did not pass: %#v", results)
+	}
+}
+
+func TestChannelCostRateNormalizesHistoricalRatioChanges(t *testing.T) {
+	binding := storage.DownstreamKeyBinding{
+		DownstreamChannelID: 23,
+		UpstreamChannelID:   1,
+		UpstreamKeyID:       3886,
+		UpstreamKeyGroup:    "plus",
+		UpstreamRatio:       0.04,
+	}
+	channel := downstream.RemoteChannel{ID: 23, Binding: &binding}
+	facts := []storage.MarginFact{{
+		Revenue:          100,
+		Cost:             73.6,
+		ExpectedRevenue:  100,
+		ExpectedCost:     66.6666666667,
+		Quality:          storage.MarginQualityExact,
+		SettlementStatus: "settled",
+	}}
+
+	rate, confidence, ok := (&Service{}).channelCostRate(channel, 0.14, facts)
+	if !ok {
+		t.Fatal("expected normalized cost rate")
+	}
+	wantCostBase := 0.04 * (73.6 / 66.6666666667)
+	if math.Abs(rate*0.14-wantCostBase) > 1e-9 {
+		t.Fatalf("normalized cost base = %f, want %f", rate*0.14, wantCostBase)
+	}
+	if confidence != "high" {
+		t.Fatalf("confidence = %s, want high", confidence)
+	}
+}
+
+func TestHistoricalLowMarginDoesNotRaiseWhenCurrentRouteIsHealthy(t *testing.T) {
+	now := time.Now()
+	binding := storage.DownstreamKeyBinding{
+		DownstreamChannelID: 23,
+		UpstreamChannelID:   1,
+		UpstreamKeyID:       3886,
+		UpstreamKeyGroup:    "plus",
+		UpstreamRatio:       0.04,
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"Plus": 0.14},
+		Channels: []downstream.RemoteChannel{{
+			ID: 23, Name: "XIXI-PLUS", Status: 1, Models: "gpt-5.4-mini",
+			Priority: 1200, Weight: 100, Groups: []string{"Plus"}, Binding: &binding,
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 23, DownstreamGroup: "Plus", ModelName: "gpt-5.4-mini",
+		Revenue: 100, Cost: 73.6, ExpectedRevenue: 100, ExpectedCost: 66.6666666667,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+	policy := storage.DefaultStrategyPolicy()
+	policy.TargetMargin = 0.40
+	policy.BandLow = 0.30
+	policy.BandHigh = 0.50
+	policy.HardFloor = 0.10
+	policy.MaxPrimaryShare = 1
+	policy.MinPrimaryChannels = 1
+	policy.MaxRaisePct = 0.50
+	policy.MaxLowerPct = 0.50
+	policy.RatioPrecision = 2
+
+	plan, actions, _, err := (&Service{}).buildPlan(
+		policy,
+		state,
+		facts,
+		nil,
+		map[int64]channelHealth{23: {state: storage.HealthStateHealthy, reason: "正常"}},
+		healthSummary{used: true, configured: 1, healthy: 1},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ActionType == "set_group_ratio" {
+			t.Fatalf("historical low margin produced ratio action: %#v", action)
+		}
+	}
+	var summary map[string]any
+	if err := json.Unmarshal([]byte(plan.SummaryJSON), &summary); err != nil {
+		t.Fatal(err)
+	}
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group summary = %#v", groups[0])
+	}
+	routeMargin, _ := group["current_route_margin"].(float64)
+	if routeMargin <= policy.BandHigh {
+		t.Fatalf("current route margin = %f, want above %f", routeMargin, policy.BandHigh)
+	}
+	if proposed, _ := group["proposed_ratio"].(float64); math.Abs(proposed-0.14) > 1e-9 {
+		t.Fatalf("proposed ratio = %f, want 0.14", proposed)
 	}
 }

@@ -1,0 +1,144 @@
+package strategy
+
+import (
+	"fmt"
+
+	"github.com/bejix/upstream-ops/backend/storage"
+)
+
+type routingTransitionChannel struct {
+	PriorityBefore *int
+	PriorityAfter  *int
+	WeightBefore   *int
+	WeightAfter    *int
+}
+
+type routingEndpoint struct {
+	ID           int64
+	Name         string
+	HealthState  storage.HealthState
+	HealthReason string
+}
+
+type routingGroupTransition struct {
+	Group           string
+	CurrentPrimary  []routingEndpoint
+	ProposedPrimary []routingEndpoint
+	ScenariosPassed bool
+}
+
+type routingTransition struct {
+	Groups   []routingGroupTransition
+	Channels []routingTransitionChannel
+}
+
+type routingAuthorization struct {
+	autoEligible          bool
+	risk                  int
+	reason                string
+	blockedReason         string
+	manualOverrideAllowed bool
+}
+
+func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routingTransition) routingAuthorization {
+	hasPriorityChange := false
+	hasWeightChange := false
+	hasHealthFailover := false
+	hasUncertainSource := false
+	hasUnsafeTarget := false
+	unknownChannel := ""
+
+	for _, channel := range transition.Channels {
+		priorityChanged := changedInt(channel.PriorityBefore, channel.PriorityAfter)
+		weightChanged := changedInt(channel.WeightBefore, channel.WeightAfter)
+		hasPriorityChange = hasPriorityChange || priorityChanged
+		hasWeightChange = hasWeightChange || weightChanged
+	}
+
+	for _, group := range transition.Groups {
+		if !group.ScenariosPassed {
+			return routingAuthorization{
+				risk:          3,
+				reason:        "scenario_failed",
+				blockedReason: "关联分组的基础压力场景未通过",
+			}
+		}
+		proposedIDs := make(map[int64]struct{}, len(group.ProposedPrimary))
+		for _, channel := range group.ProposedPrimary {
+			proposedIDs[channel.ID] = struct{}{}
+			if channel.HealthState != storage.HealthStateHealthy {
+				hasUnsafeTarget = true
+				if channel.HealthState == storage.HealthStateUnknown && unknownChannel == "" {
+					unknownChannel = channel.Name
+				}
+			}
+		}
+		for _, channel := range group.CurrentPrimary {
+			if _, remainsPrimary := proposedIDs[channel.ID]; remainsPrimary {
+				continue
+			}
+			switch channel.HealthState {
+			case storage.HealthStateDegraded, storage.HealthStateOpen, storage.HealthStateManualOff:
+				hasHealthFailover = true
+			case storage.HealthStateHalfOpen, storage.HealthStateUnknown:
+				hasUncertainSource = true
+				if channel.HealthState == storage.HealthStateUnknown && unknownChannel == "" {
+					unknownChannel = channel.Name
+				}
+			}
+		}
+	}
+
+	if hasUnsafeTarget {
+		blockedReason := unknownHealthBlockedReason(unknownChannel)
+		return routingAuthorization{
+			risk:                  3,
+			reason:                "unsafe_health_transition",
+			blockedReason:         blockedReason,
+			manualOverrideAllowed: blockedReason != "",
+		}
+	}
+	if hasUncertainSource {
+		blockedReason := unknownHealthBlockedReason(unknownChannel)
+		return routingAuthorization{
+			risk:                  3,
+			reason:                "uncertain_health_transition",
+			blockedReason:         blockedReason,
+			manualOverrideAllowed: blockedReason != "",
+		}
+	}
+	if hasHealthFailover {
+		return routingAuthorization{
+			autoEligible: policy.AutoHealthFailover,
+			risk:         2,
+			reason:       "health_failover",
+		}
+	}
+	if hasPriorityChange {
+		auto := policy.AutoPriority
+		if hasWeightChange {
+			auto = auto && policy.AutoWeight
+		}
+		return routingAuthorization{
+			autoEligible: auto,
+			risk:         2,
+			reason:       "route_cost_optimization",
+		}
+	}
+	return routingAuthorization{
+		autoEligible: hasWeightChange && policy.AutoWeight,
+		risk:         1,
+		reason:       "route_weight_optimization",
+	}
+}
+
+func changedInt(before, after *int) bool {
+	return before != nil && after != nil && *before != *after
+}
+
+func unknownHealthBlockedReason(channel string) string {
+	if channel == "" {
+		return ""
+	}
+	return fmt.Sprintf("渠道 %s 健康状态未知，路由切换需要人工确认", channel)
+}

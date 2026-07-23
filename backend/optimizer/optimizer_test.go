@@ -42,3 +42,25 @@ func TestProposeRatioHonorsAsymmetricLimits(t *testing.T) {
 		t.Fatalf("lowered ratio = %f", lowered)
 	}
 }
+
+func TestProposeRatioUsesConfiguredPrecision(t *testing.T) {
+	ratio := ProposeRatio(PriceInput{
+		CurrentRatio: 0.06, CurrentMargin: 0.10, WeightedCost: 0.053295,
+		TargetMargin: 0.15, BandLow: 0.13, BandHigh: 0.17, Gain: 1,
+		MaxRaisePct: 0.10, MaxLowerPct: 0.02, RatioPrecision: 3,
+	})
+	if ratio != 0.063 {
+		t.Fatalf("ratio = %f, want 0.063", ratio)
+	}
+}
+
+func TestRatioGridCandidatesRespectBoundsAndDirection(t *testing.T) {
+	values := RatioGridCandidates(1.049, 1, 0.98, 1.05, 2)
+	if len(values) != 2 || values[0] != 1.05 || values[1] != 1.04 {
+		t.Fatalf("raise candidates = %#v", values)
+	}
+	values = RatioGridCandidates(0.972, 1, 0.98, 1.05, 2)
+	if len(values) != 1 || values[0] != 0.98 {
+		t.Fatalf("lower candidates = %#v", values)
+	}
+}

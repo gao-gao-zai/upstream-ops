@@ -16,8 +16,18 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+type recordingEventPublisher struct {
+	events []eventbus.Event
+}
+
+func (p *recordingEventPublisher) Publish(_ context.Context, event eventbus.Event) error {
+	p.events = append(p.events, event)
+	return nil
+}
 
 type fakeHTTPConfigConnector struct {
 	cfg connector.HTTPConfig
@@ -159,6 +169,49 @@ func TestApplyHTTPConfigUsesDefaults(t *testing.T) {
 	}
 	if conn.cfg.UserAgent != config.DefaultUpstreamUserAgent {
 		t.Fatalf("user agent = %q", conn.cfg.UserAgent)
+	}
+}
+
+func TestUpdatePublishesRechargeMultiplierChangeOnlyWhenEffectiveValueChanges(t *testing.T) {
+	svc, cipher := testService(t)
+	encrypted, err := cipher.Encrypt("secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := &storage.Channel{
+		Name: "upstream", Type: storage.ChannelTypeNewAPI, SiteURL: "https://example.com",
+		Username: "user", PasswordCipher: encrypted, CredentialMode: storage.CredentialModePassword,
+		MonitorEnabled: true, RechargeMultiplierMode: connector.RechargeMultiplierModeDivide,
+	}
+	if err := svc.Channels.Create(channel); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &recordingEventPublisher{}
+	svc.SetEventPublisher(publisher)
+
+	multiplier := 0.8
+	mode := connector.RechargeMultiplierModeMultiply
+	if _, err := svc.Update(channel.ID, UpdateInput{
+		RechargeMultiplier: &multiplier, RechargeMultiplierMode: &mode,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.events) != 2 || publisher.events[0].Type != "channel.updated" ||
+		publisher.events[1].Type != "channel.recharge_multiplier_changed" {
+		t.Fatalf("events = %#v", publisher.events)
+	}
+	if publisher.events[1].Data["channel_id"] != channel.ID ||
+		publisher.events[1].Data["mode"] != connector.RechargeMultiplierModeMultiply {
+		t.Fatalf("recharge event = %#v", publisher.events[1])
+	}
+
+	publisher.events = nil
+	name := "renamed"
+	if _, err := svc.Update(channel.ID, UpdateInput{Name: &name}); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.events) != 1 || publisher.events[0].Type != "channel.updated" {
+		t.Fatalf("unchanged recharge events = %#v", publisher.events)
 	}
 }
 

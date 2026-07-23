@@ -1,0 +1,115 @@
+package strategy
+
+import (
+	"testing"
+
+	"github.com/bejix/upstream-ops/backend/storage"
+)
+
+func TestAuthorizeRoutingTransition(t *testing.T) {
+	healthy := storage.HealthStateHealthy
+	degraded := storage.HealthStateDegraded
+	unknown := storage.HealthStateUnknown
+	halfOpen := storage.HealthStateHalfOpen
+	priority9, priority10 := 9, 10
+
+	tests := []struct {
+		name          string
+		policy        storage.StrategyPolicy
+		current       []routingEndpoint
+		proposed      []routingEndpoint
+		wantAuto      bool
+		wantRisk      int
+		wantReason    string
+		wantBlocked   bool
+		wantManual    bool
+		scenariosPass bool
+	}{
+		{
+			name:     "health failover enabled",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
+			current:  []routingEndpoint{{ID: 1, Name: "degraded-source", HealthState: degraded}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantAuto: true, wantRisk: 2, wantReason: "health_failover", scenariosPass: true,
+		},
+		{
+			name:     "health failover disabled",
+			policy:   storage.StrategyPolicy{},
+			current:  []routingEndpoint{{ID: 1, Name: "degraded-source", HealthState: degraded}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk: 2, wantReason: "health_failover", scenariosPass: true,
+		},
+		{
+			name:     "unknown source requires confirmation",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
+			current:  []routingEndpoint{{ID: 1, Name: "unknown-source", HealthState: unknown}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk: 3, wantReason: "uncertain_health_transition", wantBlocked: true, wantManual: true, scenariosPass: true,
+		},
+		{
+			name:     "half open source stays manual",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
+			current:  []routingEndpoint{{ID: 1, Name: "half-open-source", HealthState: halfOpen}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk: 3, wantReason: "uncertain_health_transition", scenariosPass: true,
+		},
+		{
+			name:     "unhealthy target is not automatic",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
+			current:  []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
+			proposed: []routingEndpoint{{ID: 2, Name: "degraded-target", HealthState: degraded}},
+			wantRisk: 3, wantReason: "unsafe_health_transition", scenariosPass: true,
+		},
+		{
+			name:   "unchanged unhealthy primary prevents automatic failover",
+			policy: storage.StrategyPolicy{AutoHealthFailover: true},
+			current: []routingEndpoint{
+				{ID: 1, Name: "degraded-primary", HealthState: degraded},
+				{ID: 2, Name: "healthy-primary", HealthState: healthy},
+			},
+			proposed: []routingEndpoint{
+				{ID: 1, Name: "degraded-primary", HealthState: degraded},
+				{ID: 3, Name: "healthy-target", HealthState: healthy},
+			},
+			wantRisk: 3, wantReason: "unsafe_health_transition", scenariosPass: true,
+		},
+		{
+			name:     "healthy cost optimization uses priority permission",
+			policy:   storage.StrategyPolicy{AutoPriority: true},
+			current:  []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantAuto: true, wantRisk: 2, wantReason: "route_cost_optimization", scenariosPass: true,
+		},
+		{
+			name:     "failed scenarios block transition",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
+			current:  []routingEndpoint{{ID: 1, Name: "degraded-source", HealthState: degraded}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk: 3, wantReason: "scenario_failed", wantBlocked: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := authorizeRoutingTransition(test.policy, routingTransition{
+				Groups: []routingGroupTransition{{
+					Group: "default", CurrentPrimary: test.current,
+					ProposedPrimary: test.proposed, ScenariosPassed: test.scenariosPass,
+				}},
+				Channels: []routingTransitionChannel{
+					{PriorityBefore: &priority9, PriorityAfter: &priority10},
+					{PriorityBefore: &priority10, PriorityAfter: &priority9},
+				},
+			})
+			if got.autoEligible != test.wantAuto || got.risk != test.wantRisk || got.reason != test.wantReason {
+				t.Fatalf("authorization = %#v", got)
+			}
+			if (got.blockedReason != "") != test.wantBlocked {
+				t.Fatalf("blocked reason = %q", got.blockedReason)
+			}
+			if got.manualOverrideAllowed != test.wantManual {
+				t.Fatalf("manual override allowed = %v, want %v", got.manualOverrideAllowed, test.wantManual)
+			}
+		})
+	}
+}

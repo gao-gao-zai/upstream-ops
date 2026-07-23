@@ -333,31 +333,43 @@ const (
 )
 
 const (
-	HealthProbeConcurrencyMin      = 1
-	HealthProbeConcurrencyMax      = 10
-	DefaultHealthProbeConcurrency  = 3
-	HealthProbeTimeoutSecondsMin   = 5
-	HealthProbeTimeoutSecondsMax   = 120
-	DefaultHealthProbeTimeout      = 30
-	HealthCollectTimeoutSecondsMin = 60
-	HealthCollectTimeoutSecondsMax = 900
-	DefaultHealthCollectTimeout    = 300
+	HealthProbeConcurrencyMin       = 1
+	HealthProbeConcurrencyMax       = 10
+	DefaultHealthProbeConcurrency   = 3
+	HealthProbeTimeoutSecondsMin    = 5
+	HealthProbeTimeoutSecondsMax    = 120
+	DefaultHealthProbeTimeout       = 30
+	HealthCollectTimeoutSecondsMin  = 60
+	HealthCollectTimeoutSecondsMax  = 900
+	DefaultHealthCollectTimeout     = 300
+	HealthBackfillIntervalMin       = 10
+	HealthBackfillIntervalMax       = 3600
+	DefaultBackfillHealthyInterval  = 120
+	DefaultBackfillDegradedInterval = 30
+	DefaultBackfillOpenInterval     = 60
+	DefaultBackfillHalfOpenInterval = 15
+	DefaultBackfillUnknownInterval  = 30
 )
 
 type HealthSettings struct {
-	ID                    uint                  `gorm:"primaryKey" json:"id"`
-	BackfillDelaySeconds  int                   `gorm:"not null;default:90" json:"backfill_delay_seconds"`
-	StaleAfterSeconds     int                   `gorm:"not null;default:300" json:"stale_after_seconds"`
-	AvailabilityDegraded  float64               `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen      float64               `gorm:"not null;default:0.80" json:"availability_open"`
-	TTFTDegradedMS        int64                 `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
-	PollIntervalSeconds   int                   `gorm:"not null;default:30" json:"poll_interval_seconds"`
-	ProbeConcurrency      int                   `gorm:"not null;default:3" json:"probe_concurrency"`
-	ProbeTimeoutSeconds   int                   `gorm:"not null;default:30" json:"probe_timeout_seconds"`
-	CollectTimeoutSeconds int                   `gorm:"not null;default:300" json:"collect_timeout_seconds"`
-	ThresholdsJSON        string                `gorm:"type:text;not null;default:''" json:"-"`
-	Thresholds            HealthThresholdPolicy `gorm:"-" json:"thresholds"`
-	PolicyVersion         uint                  `gorm:"not null;default:1" json:"policy_version"`
+	ID                              uint                  `gorm:"primaryKey" json:"id"`
+	BackfillDelaySeconds            int                   `gorm:"not null;default:90" json:"backfill_delay_seconds"`
+	BackfillIntervalHealthySeconds  int                   `gorm:"not null;default:120" json:"backfill_interval_healthy_seconds"`
+	BackfillIntervalDegradedSeconds int                   `gorm:"not null;default:30" json:"backfill_interval_degraded_seconds"`
+	BackfillIntervalOpenSeconds     int                   `gorm:"not null;default:60" json:"backfill_interval_open_seconds"`
+	BackfillIntervalHalfOpenSeconds int                   `gorm:"not null;default:15" json:"backfill_interval_half_open_seconds"`
+	BackfillIntervalUnknownSeconds  int                   `gorm:"not null;default:30" json:"backfill_interval_unknown_seconds"`
+	StaleAfterSeconds               int                   `gorm:"not null;default:300" json:"stale_after_seconds"`
+	AvailabilityDegraded            float64               `gorm:"not null;default:0.95" json:"availability_degraded"`
+	AvailabilityOpen                float64               `gorm:"not null;default:0.80" json:"availability_open"`
+	TTFTDegradedMS                  int64                 `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
+	PollIntervalSeconds             int                   `gorm:"not null;default:30" json:"poll_interval_seconds"`
+	ProbeConcurrency                int                   `gorm:"not null;default:3" json:"probe_concurrency"`
+	ProbeTimeoutSeconds             int                   `gorm:"not null;default:30" json:"probe_timeout_seconds"`
+	CollectTimeoutSeconds           int                   `gorm:"not null;default:300" json:"collect_timeout_seconds"`
+	ThresholdsJSON                  string                `gorm:"type:text;not null;default:''" json:"-"`
+	Thresholds                      HealthThresholdPolicy `gorm:"-" json:"thresholds"`
+	PolicyVersion                   uint                  `gorm:"not null;default:1" json:"policy_version"`
 }
 
 func (HealthSettings) TableName() string { return "health_settings" }
@@ -420,6 +432,7 @@ type HealthObservation struct {
 	SourceRecordID      string     `gorm:"size:128;not null;uniqueIndex:idx_health_observation_source" json:"source_record_id"`
 	RequestID           string     `gorm:"size:128;index" json:"request_id,omitempty"`
 	DownstreamChannelID int64      `gorm:"not null;index" json:"downstream_channel_id"`
+	DownstreamGroup     string     `gorm:"size:256;index" json:"downstream_group,omitempty"`
 	UpstreamChannelID   uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
 	UpstreamKeyID       int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
 	UpstreamRecordID    int64      `gorm:"not null;default:0;index" json:"upstream_record_id,omitempty"`
@@ -508,11 +521,16 @@ type StrategyPolicy struct {
 	MaxRaisePct        float64   `gorm:"not null;default:0.05" json:"max_raise_pct"`
 	MaxLowerPct        float64   `gorm:"not null;default:0.02" json:"max_lower_pct"`
 	PriceGain          float64   `gorm:"not null;default:0.40" json:"price_gain"`
+	RatioPrecision     int       `gorm:"not null;default:4" json:"ratio_precision"`
 	AutoWeight         bool      `gorm:"not null;default:true" json:"auto_weight"`
 	AutoPriority       bool      `gorm:"not null;default:false" json:"auto_priority"`
+	AutoHealthFailover bool      `gorm:"not null;default:false" json:"auto_health_failover"`
 	AutoRaisePrice     bool      `gorm:"not null;default:false" json:"auto_raise_price"`
 	AutoLowerPrice     bool      `gorm:"not null;default:false" json:"auto_lower_price"`
 	CooldownMinutes    int       `gorm:"not null;default:30" json:"cooldown_minutes"`
+	EventTriggersJSON  string    `gorm:"type:text;not null;default:'[]'" json:"-"`
+	EventTriggers      []string  `gorm:"-" json:"event_triggers"`
+	EventDebounceSecs  int       `gorm:"not null;default:30" json:"event_debounce_seconds"`
 	Version            int       `gorm:"not null;default:1" json:"version"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
@@ -546,24 +564,28 @@ type RecommendationPlan struct {
 func (RecommendationPlan) TableName() string { return "recommendation_plans" }
 
 type RecommendationAction struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
-	PlanID         uint       `gorm:"not null;index:idx_plan_action_sequence" json:"plan_id"`
-	Sequence       int        `gorm:"not null;index:idx_plan_action_sequence" json:"sequence"`
-	ActionType     string     `gorm:"size:32;not null;index" json:"action_type"`
-	Status         string     `gorm:"size:32;not null;default:'pending';index" json:"status"`
-	RiskLevel      int        `gorm:"not null" json:"risk_level"`
-	ScopeType      string     `gorm:"size:32;not null" json:"scope_type"`
-	ScopeID        string     `gorm:"size:128;not null" json:"scope_id"`
-	ReasonCode     string     `gorm:"size:64;not null" json:"reason_code"`
-	BeforeJSON     string     `gorm:"type:text;not null" json:"-"`
-	AfterJSON      string     `gorm:"type:text;not null" json:"-"`
-	ImpactJSON     string     `gorm:"type:text;not null" json:"-"`
-	AutoEligible   bool       `gorm:"not null" json:"auto_eligible"`
-	BlockedReason  string     `gorm:"type:text" json:"blocked_reason,omitempty"`
-	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
-	ExecutedBy     string     `gorm:"size:128" json:"executed_by,omitempty"`
-	ExecutionRunID *uint      `json:"execution_run_id,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
+	ID                    uint       `gorm:"primaryKey" json:"id"`
+	PlanID                uint       `gorm:"not null;index:idx_plan_action_sequence" json:"plan_id"`
+	Sequence              int        `gorm:"not null;index:idx_plan_action_sequence" json:"sequence"`
+	ActionType            string     `gorm:"size:32;not null;index" json:"action_type"`
+	Status                string     `gorm:"size:32;not null;default:'pending';index" json:"status"`
+	RiskLevel             int        `gorm:"not null" json:"risk_level"`
+	ScopeType             string     `gorm:"size:32;not null" json:"scope_type"`
+	ScopeID               string     `gorm:"size:128;not null" json:"scope_id"`
+	ReasonCode            string     `gorm:"size:64;not null" json:"reason_code"`
+	BeforeJSON            string     `gorm:"type:text;not null" json:"-"`
+	AfterJSON             string     `gorm:"type:text;not null" json:"-"`
+	ImpactJSON            string     `gorm:"type:text;not null" json:"-"`
+	AutoEligible          bool       `gorm:"not null" json:"auto_eligible"`
+	BlockedReason         string     `gorm:"type:text" json:"blocked_reason,omitempty"`
+	ManualOverrideAllowed bool       `gorm:"not null;default:false" json:"manual_override_allowed"`
+	ConfirmedAt           *time.Time `json:"confirmed_at,omitempty"`
+	ConfirmedBy           string     `gorm:"size:128" json:"confirmed_by,omitempty"`
+	ConfirmationReason    string     `gorm:"type:text" json:"confirmation_reason,omitempty"`
+	ExecutedAt            *time.Time `json:"executed_at,omitempty"`
+	ExecutedBy            string     `gorm:"size:128" json:"executed_by,omitempty"`
+	ExecutionRunID        *uint      `json:"execution_run_id,omitempty"`
+	CreatedAt             time.Time  `json:"created_at"`
 }
 
 func (RecommendationAction) TableName() string { return "recommendation_actions" }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -100,6 +101,20 @@ func openBackfillTestRepo(t *testing.T) *storage.Health {
 	return storage.NewHealth(db)
 }
 
+func TestObservationFromDownstreamPreservesActualRequestGroup(t *testing.T) {
+	now := time.Now()
+	observation := observationFromDownstream(storage.HealthTarget{
+		ID: 7, DownstreamChannelID: 11, Name: "channel",
+	}, downstream.HealthLog{
+		ID: 19, Type: 2, ChannelID: 11, GroupName: " Plus ",
+		CreatedAt: now, PromptTokens: 1, CompletionTokens: 1,
+	}, now)
+
+	if observation.DownstreamGroup != "Plus" {
+		t.Fatalf("downstream group = %q, want Plus", observation.DownstreamGroup)
+	}
+}
+
 func TestBackfillStaleTargetsRequiresExplicitEnableAndHonorsInterval(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now().Truncate(time.Millisecond)
@@ -159,6 +174,64 @@ func TestBackfillStaleTargetsRequiresExplicitEnableAndHonorsInterval(t *testing.
 	_, probeCalls = upstream.counts()
 	if probeCalls != 1 {
 		t.Fatalf("probe calls after interval guard = %d, want 1", probeCalls)
+	}
+}
+
+func TestDueBackfillTargetsUsesHealthStateIntervals(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Millisecond)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{
+		{
+			DownstreamChannelID: 10, Name: "healthy", RemoteStatus: 1,
+			UpstreamChannelID: 1, UpstreamKeyID: 11,
+			AutoBackfillEnabled: true, BackfillModel: "probe-model",
+			BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+		},
+		{
+			DownstreamChannelID: 20, Name: "half-open", RemoteStatus: 1,
+			UpstreamChannelID: 2, UpstreamKeyID: 22,
+			AutoBackfillEnabled: true, BackfillModel: "probe-model",
+			BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+		},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		state := storage.HealthStateHealthy
+		if target.Name == "half-open" {
+			state = storage.HealthStateHalfOpen
+		}
+		if _, err := repo.SaveSnapshot(&storage.HealthSnapshot{
+			TargetID: target.ID, State: state, Reason: "test",
+			StateSince: now.Add(-time.Minute), WindowStart: now.Add(-time.Minute),
+			WindowEnd: now, EvaluatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SaveObservation(&storage.HealthObservation{
+			TargetID: target.ID, Source: "upstream", SourceRecordID: "previous",
+			DownstreamChannelID: target.DownstreamChannelID, ChannelName: target.Name,
+			Success: true, StartedAt: now.Add(-30 * time.Second),
+			ReconcileStatus: "complete", CollectedAt: now.Add(-30 * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	service := &Service{repo: repo}
+	due, err := service.dueBackfillTargets(context.Background(), targets, now, storage.HealthSettings{
+		BackfillIntervalHealthySeconds:  120,
+		BackfillIntervalHalfOpenSeconds: 15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].Name != "half-open" {
+		t.Fatalf("due targets = %#v, want half-open only", due)
 	}
 }
 

@@ -4,15 +4,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 )
+
+const HealthIgnoredStatusCodesMax = 64
 
 type HealthThresholdPolicy struct {
 	EvaluationWindowSeconds int                      `json:"evaluation_window_seconds"`
+	ObservationFilter       *HealthObservationFilter `json:"observation_filter"`
 	Unknown                 HealthUnknownThresholds  `json:"unknown"`
 	Open                    HealthOpenThresholds     `json:"open"`
 	Degraded                HealthDegradedThresholds `json:"degraded"`
 	HalfOpen                HealthHalfOpenThresholds `json:"half_open"`
 	Healthy                 HealthHealthyThresholds  `json:"healthy"`
+}
+
+type HealthObservationFilter struct {
+	IgnoredStatusCodes    []int `json:"ignored_status_codes"`
+	IgnoreClientCancelled bool  `json:"ignore_client_cancelled"`
 }
 
 type HealthUnknownThresholds struct {
@@ -54,6 +63,10 @@ type HealthHealthyThresholds struct {
 func DefaultHealthThresholdPolicy() HealthThresholdPolicy {
 	return HealthThresholdPolicy{
 		EvaluationWindowSeconds: 300,
+		ObservationFilter: &HealthObservationFilter{
+			IgnoredStatusCodes:    []int{400, 401, 403, 404, 422, 429},
+			IgnoreClientCancelled: true,
+		},
 		Unknown: HealthUnknownThresholds{
 			StaleAfterSeconds: 300,
 			MinimumSamples:    1,
@@ -90,6 +103,25 @@ func NormalizeHealthThresholdPolicy(policy *HealthThresholdPolicy) {
 	defaults := DefaultHealthThresholdPolicy()
 	if policy.EvaluationWindowSeconds <= 0 {
 		policy.EvaluationWindowSeconds = defaults.EvaluationWindowSeconds
+	}
+	if policy.ObservationFilter == nil {
+		policy.ObservationFilter = defaults.ObservationFilter
+	} else {
+		filter := *policy.ObservationFilter
+		if filter.IgnoredStatusCodes == nil {
+			filter.IgnoredStatusCodes = append([]int(nil), defaults.ObservationFilter.IgnoredStatusCodes...)
+		} else {
+			codes := make([]int, len(filter.IgnoredStatusCodes))
+			copy(codes, filter.IgnoredStatusCodes)
+			sort.Ints(codes)
+			filter.IgnoredStatusCodes = make([]int, 0, len(codes))
+			for _, code := range codes {
+				if len(filter.IgnoredStatusCodes) == 0 || filter.IgnoredStatusCodes[len(filter.IgnoredStatusCodes)-1] != code {
+					filter.IgnoredStatusCodes = append(filter.IgnoredStatusCodes, code)
+				}
+			}
+		}
+		policy.ObservationFilter = &filter
 	}
 	if policy.Unknown.StaleAfterSeconds <= 0 {
 		policy.Unknown.StaleAfterSeconds = defaults.Unknown.StaleAfterSeconds
@@ -157,8 +189,17 @@ func NormalizeHealthThresholdPolicy(policy *HealthThresholdPolicy) {
 }
 
 func ValidateHealthThresholdPolicy(policy HealthThresholdPolicy, pollIntervalSeconds int) error {
+	NormalizeHealthThresholdPolicy(&policy)
 	if policy.EvaluationWindowSeconds < 30 || policy.EvaluationWindowSeconds > 86400 {
 		return errors.New("健康评估窗口必须在 30 秒到 24 小时之间")
+	}
+	if len(policy.ObservationFilter.IgnoredStatusCodes) > HealthIgnoredStatusCodesMax {
+		return fmt.Errorf("忽略状态码最多允许 %d 个", HealthIgnoredStatusCodesMax)
+	}
+	for _, code := range policy.ObservationFilter.IgnoredStatusCodes {
+		if code < 100 || code > 599 {
+			return fmt.Errorf("忽略状态码 %d 必须在 100 到 599 之间", code)
+		}
 	}
 	if policy.Unknown.StaleAfterSeconds <= 0 || policy.Unknown.MinimumSamples <= 0 {
 		return errors.New("未知状态的数据过期时间和最小样本数必须大于 0")
@@ -197,18 +238,31 @@ func ValidateHealthThresholdPolicy(policy HealthThresholdPolicy, pollIntervalSec
 }
 
 func EncodeHealthThresholdPolicy(policy HealthThresholdPolicy) string {
+	NormalizeHealthThresholdPolicy(&policy)
 	data, _ := json.Marshal(policy)
 	return string(data)
 }
 
 func DecodeHealthThresholdPolicy(raw string, fallback HealthThresholdPolicy) HealthThresholdPolicy {
-	policy := fallback
+	policy := cloneHealthThresholdPolicy(fallback)
 	if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &policy); err != nil {
-			policy = fallback
+			policy = cloneHealthThresholdPolicy(fallback)
 		}
 	}
 	NormalizeHealthThresholdPolicy(&policy)
+	return policy
+}
+
+func cloneHealthThresholdPolicy(policy HealthThresholdPolicy) HealthThresholdPolicy {
+	if policy.ObservationFilter == nil {
+		return policy
+	}
+	filter := *policy.ObservationFilter
+	if filter.IgnoredStatusCodes != nil {
+		filter.IgnoredStatusCodes = append([]int{}, filter.IgnoredStatusCodes...)
+	}
+	policy.ObservationFilter = &filter
 	return policy
 }
 

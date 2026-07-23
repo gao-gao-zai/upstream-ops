@@ -121,6 +121,37 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 		}
 		c.JSON(http.StatusOK, gin.H{"data": value})
 	})
+	g.POST("/strategy/plans/:id/actions/:action_id/confirm-execute", func(c *gin.Context) {
+		id, ok := strategyID(c)
+		if !ok {
+			return
+		}
+		actionValue, err := strconv.ParseUint(c.Param("action_id"), 10, 64)
+		if err != nil || actionValue == 0 {
+			fail(c, http.StatusBadRequest, errors.New("动作 ID 无效"))
+			return
+		}
+		var input struct {
+			Actor  string `json:"actor"`
+			Reason string `json:"reason"`
+		}
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		value, err := d.StrategySvc.ConfirmAndExecuteAction(
+			c.Request.Context(),
+			id,
+			uint(actionValue),
+			strings.TrimSpace(input.Actor),
+			strings.TrimSpace(input.Reason),
+		)
+		if err != nil {
+			fail(c, http.StatusConflict, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": value})
+	})
 	g.GET("/strategy/executions", func(c *gin.Context) {
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 		value, err := d.StrategySvc.ListExecutions(limit)

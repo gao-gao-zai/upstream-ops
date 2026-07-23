@@ -273,6 +273,8 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if err != nil {
 		return nil, err
 	}
+	previousRechargeMultiplier := cloneFloat64(c.RechargeMultiplier)
+	previousRechargeMode := connector.NormalizeRechargeMultiplierMode(c.RechargeMultiplierMode)
 	if in.Name != nil {
 		c.Name = *in.Name
 	}
@@ -393,7 +395,37 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 			"type":       c.Type,
 		},
 	})
+	if !equalOptionalFloat64(previousRechargeMultiplier, c.RechargeMultiplier) ||
+		previousRechargeMode != connector.NormalizeRechargeMultiplierMode(c.RechargeMultiplierMode) {
+		s.publish(context.Background(), eventbus.Event{
+			Type:          "channel.recharge_multiplier_changed",
+			Source:        "channel",
+			AggregateType: "channel",
+			AggregateID:   fmt.Sprint(c.ID),
+			Summary:       "上游渠道充值倍率已更新",
+			Data: map[string]any{
+				"channel_id":          c.ID,
+				"recharge_multiplier": c.RechargeMultiplier,
+				"mode":                connector.NormalizeRechargeMultiplierMode(c.RechargeMultiplierMode),
+			},
+		})
+	}
 	return c, nil
+}
+
+func cloneFloat64(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
+func equalOptionalFloat64(left, right *float64) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
 }
 
 func normalizeRechargeMultiplier(v *float64) *float64 {

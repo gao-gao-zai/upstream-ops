@@ -515,6 +515,10 @@ export type HealthState =
 
 export interface HealthThresholdPolicy {
   evaluation_window_seconds: number
+  observation_filter: {
+    ignored_status_codes: number[]
+    ignore_client_cancelled: boolean
+  }
   unknown: {
     stale_after_seconds: number
     minimum_samples: number
@@ -602,6 +606,11 @@ export interface HealthSettings {
   defaults: {
     id: number
     backfill_delay_seconds: number
+    backfill_interval_healthy_seconds: number
+    backfill_interval_degraded_seconds: number
+    backfill_interval_open_seconds: number
+    backfill_interval_half_open_seconds: number
+    backfill_interval_unknown_seconds: number
     stale_after_seconds: number
     availability_degraded: number
     availability_open: number
@@ -643,6 +652,7 @@ export interface HealthMetrics {
   success_count: number
   failure_count: number
   client_error_count: number
+  ignored_error_count: number
   availability?: number | null
   conservative_availability?: number | null
   ttft_p50_ms?: number | null
@@ -721,6 +731,7 @@ export interface HealthObservation {
   source_record_id: string
   request_id?: string
   downstream_channel_id: number
+  downstream_group?: string
   upstream_channel_id: number
   upstream_key_id: number
   upstream_record_id?: number
@@ -853,11 +864,15 @@ export interface StrategyPolicy {
   max_raise_pct: number
   max_lower_pct: number
   price_gain: number
+  ratio_precision: number
   auto_weight: boolean
   auto_priority: boolean
+  auto_health_failover: boolean
   auto_raise_price: boolean
   auto_lower_price: boolean
   cooldown_minutes: number
+  event_triggers: string[]
+  event_debounce_seconds: number
   version: number
   created_at: string
   updated_at: string
@@ -878,6 +893,10 @@ export interface StrategyAction {
   impact: Record<string, unknown>
   auto_eligible: boolean
   blocked_reason?: string
+  manual_override_allowed: boolean
+  confirmed_at?: string
+  confirmed_by?: string
+  confirmation_reason?: string
   executed_at?: string
   executed_by?: string
   execution_run_id?: number
@@ -914,10 +933,17 @@ export interface StrategyGroupSummary {
   confidence: string
   current_margin: number
   hour_margin: number | null
+  current_route_margin?: number | null
+  raw_proposed_margin?: number | null
   proposed_margin: number | null
   worst_margin: number | null
   current_ratio: number
+  raw_proposed_ratio?: number
   proposed_ratio: number
+  ratio_precision?: number
+  ratio_rounding_delta?: number
+  ratio_margin_delta?: number | null
+  ratio_quantization_blocked?: boolean
   passed: boolean
   health_auto_eligible: boolean
   channels: StrategyGroupChannel[]

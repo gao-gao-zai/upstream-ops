@@ -11,8 +11,18 @@ import (
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+type recordingEventPublisher struct {
+	events []eventbus.Event
+}
+
+func (p *recordingEventPublisher) Publish(_ context.Context, event eventbus.Event) error {
+	p.events = append(p.events, event)
+	return nil
+}
 
 func TestSaveAndProbeSingletonDownstream(t *testing.T) {
 	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "test.db")})
@@ -112,6 +122,66 @@ func TestSaveAndProbeSingletonDownstream(t *testing.T) {
 	plain, err := cipher.Decrypt(updated.AccessTokenCipher)
 	if err != nil || plain != "root-token" {
 		t.Fatalf("token was not preserved: plain=%q err=%v", plain, err)
+	}
+}
+
+func TestSetBindingRatioOverridePublishesCostChangeEvent(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{
+		Driver: storage.DBDriverSQLite,
+		Path:   filepath.Join(t.TempDir(), "test.db"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	cipher, err := crypto.NewCipher("test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := storage.NewDownstreams(db)
+	svc := NewService(repo, cipher)
+	item, err := svc.Save(SaveInput{
+		Name: "downstream", SiteURL: "https://example.com", UserID: "1",
+		AccessToken: "token", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpsertKeyBinding(&storage.DownstreamKeyBinding{
+		DownstreamID: item.ID, DownstreamChannelID: 11, DownstreamChannelName: "downstream-channel",
+		UpstreamChannelID: 9, UpstreamChannelName: "upstream", UpstreamKeyID: 7,
+		UpstreamKeyName: "key", UpstreamKeyStatus: "active", UpstreamRatio: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &recordingEventPublisher{}
+	svc.SetEventPublisher(publisher)
+
+	override := 0.75
+	if _, err := svc.SetBindingRatioOverride(11, &override, "always", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetBindingRatioOverride(11, nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(publisher.events) != 2 {
+		t.Fatalf("events = %#v", publisher.events)
+	}
+	for _, event := range publisher.events {
+		if event.Type != "downstream.binding.ratio_override_changed" ||
+			event.Data["upstream_channel_id"] != uint(9) {
+			t.Fatalf("event = %#v", event)
+		}
+	}
+	if publisher.events[0].Data["ratio"] == nil || publisher.events[1].Data["ratio"] != nil {
+		t.Fatalf("override event values = %#v", publisher.events)
 	}
 }
 

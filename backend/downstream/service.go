@@ -715,17 +715,41 @@ func (s *Service) SetBindingRatioOverride(downstreamChannelID int64, ratio *floa
 	if err != nil {
 		return nil, err
 	}
+	var binding *storage.DownstreamKeyBinding
 	if ratio == nil {
-		return s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, nil, "", nil)
+		binding, err = s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, nil, "", nil)
+	} else {
+		if *ratio <= 0 || currentRatio <= 0 {
+			return nil, errors.New("覆写倍率和当前上游倍率必须大于 0")
+		}
+		if mode != "until_change" && mode != "always" {
+			return nil, errors.New("覆写模式无效")
+		}
+		base := currentRatio
+		binding, err = s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, ratio, mode, &base)
 	}
-	if *ratio <= 0 || currentRatio <= 0 {
-		return nil, errors.New("覆写倍率和当前上游倍率必须大于 0")
+	if err != nil {
+		return nil, err
 	}
-	if mode != "until_change" && mode != "always" {
-		return nil, errors.New("覆写模式无效")
+	var ratioValue any
+	if binding.UpstreamRatioOverride != nil {
+		ratioValue = *binding.UpstreamRatioOverride
 	}
-	base := currentRatio
-	return s.items.SetKeyBindingRatioOverride(item.ID, downstreamChannelID, ratio, mode, &base)
+	s.publish(context.Background(), eventbus.Event{
+		Type:          "downstream.binding.ratio_override_changed",
+		Source:        "downstream",
+		AggregateType: "downstream_channel",
+		AggregateID:   fmt.Sprint(downstreamChannelID),
+		Summary:       "绑定上游倍率覆写已更新",
+		Data: map[string]any{
+			"downstream_id":         item.ID,
+			"downstream_channel_id": downstreamChannelID,
+			"upstream_channel_id":   binding.UpstreamChannelID,
+			"ratio":                 ratioValue,
+			"mode":                  binding.UpstreamRatioOverrideMode,
+		},
+	})
+	return binding, nil
 }
 
 func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) error {

@@ -98,7 +98,12 @@ func TestPrepareAndValidateHealthExecutionSettings(t *testing.T) {
 	prepareHealthSettings(&settings)
 	if settings.ProbeConcurrency != storage.DefaultHealthProbeConcurrency ||
 		settings.ProbeTimeoutSeconds != storage.DefaultHealthProbeTimeout ||
-		settings.CollectTimeoutSeconds != storage.DefaultHealthCollectTimeout {
+		settings.CollectTimeoutSeconds != storage.DefaultHealthCollectTimeout ||
+		settings.BackfillIntervalHealthySeconds != storage.DefaultBackfillHealthyInterval ||
+		settings.BackfillIntervalDegradedSeconds != storage.DefaultBackfillDegradedInterval ||
+		settings.BackfillIntervalOpenSeconds != storage.DefaultBackfillOpenInterval ||
+		settings.BackfillIntervalHalfOpenSeconds != storage.DefaultBackfillHalfOpenInterval ||
+		settings.BackfillIntervalUnknownSeconds != storage.DefaultBackfillUnknownInterval {
 		t.Fatalf("execution defaults = %#v", settings)
 	}
 	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err != nil {
@@ -118,5 +123,10 @@ func TestPrepareAndValidateHealthExecutionSettings(t *testing.T) {
 	settings.CollectTimeoutSeconds = storage.HealthCollectTimeoutSecondsMax + 1
 	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
 		t.Fatal("out-of-range collect timeout should fail")
+	}
+	settings.CollectTimeoutSeconds = storage.DefaultHealthCollectTimeout
+	settings.BackfillIntervalHalfOpenSeconds = storage.HealthBackfillIntervalMin - 1
+	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
+		t.Fatal("out-of-range state backfill interval should fail")
 	}
 }

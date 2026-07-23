@@ -147,6 +147,12 @@ func main() {
 		os.Exit(1)
 	}
 	strategySvc.SetEventPublisher(events)
+	strategyEventTriggers := strategyservice.NewEventTriggerManager(strategySvc, events, log)
+	cancelStrategyEventTriggers := events.Subscribe("strategy-event-triggers", strategyEventTriggers.HandleEvent)
+	defer func() {
+		cancelStrategyEventTriggers()
+		strategyEventTriggers.Close()
+	}()
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
 		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, healthSvc, strategySvc, log)

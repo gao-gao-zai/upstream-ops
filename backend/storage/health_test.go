@@ -174,6 +174,7 @@ func TestHealthUpsertObservationsBackfillsMissingOutputTPS(t *testing.T) {
 	totalLatency, outputDuration := int64(68000), int64(68000)
 	outputTPS := 51.0
 	backfilled := base
+	backfilled.DownstreamGroup = "Plus"
 	backfilled.TotalLatencyMS = &totalLatency
 	backfilled.OutputDurationMS = &outputDuration
 	backfilled.OutputTPS = &outputTPS
@@ -186,7 +187,8 @@ func TestHealthUpsertObservationsBackfillsMissingOutputTPS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(observations) != 1 || observations[0].OutputTPS == nil || *observations[0].OutputTPS != outputTPS {
+	if len(observations) != 1 || observations[0].OutputTPS == nil || *observations[0].OutputTPS != outputTPS ||
+		observations[0].DownstreamGroup != "Plus" {
 		t.Fatalf("observations = %#v", observations)
 	}
 
@@ -199,6 +201,9 @@ func TestHealthUpsertObservationsBackfillsMissingOutputTPS(t *testing.T) {
 	}
 	if observations[0].OutputTPS == nil || *observations[0].OutputTPS != outputTPS {
 		t.Fatalf("output TPS was overwritten: %#v", observations[0])
+	}
+	if observations[0].DownstreamGroup != "Plus" {
+		t.Fatalf("downstream group was overwritten: %#v", observations[0])
 	}
 }
 

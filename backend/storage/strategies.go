@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -17,7 +18,13 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		TargetMargin: 0.15, BandLow: 0.13, BandHigh: 0.17, HardFloor: 0.10,
 		MaxPrimaryShare: 0.70, MinPrimaryChannels: 2,
 		MaxRaisePct: 0.05, MaxLowerPct: 0.02, PriceGain: 0.40,
-		AutoWeight: true, CooldownMinutes: 30, Version: 1,
+		RatioPrecision: 4,
+		AutoWeight:     true, AutoHealthFailover: false,
+		CooldownMinutes:   30,
+		EventTriggersJSON: "[]",
+		EventTriggers:     []string{},
+		EventDebounceSecs: 30,
+		Version:           1,
 	}
 }
 
@@ -30,6 +37,9 @@ func (r *Strategies) EnsureDefaultPolicy() (*StrategyPolicy, error) {
 		return nil, err
 	}
 	item := DefaultStrategyPolicy()
+	if err := encodeStrategyEventTriggers(&item); err != nil {
+		return nil, err
+	}
 	if err := r.db.Create(&item).Error; err != nil {
 		return nil, err
 	}
@@ -39,11 +49,37 @@ func (r *Strategies) EnsureDefaultPolicy() (*StrategyPolicy, error) {
 func (r *Strategies) Policy() (*StrategyPolicy, error) {
 	var item StrategyPolicy
 	err := r.db.Order("id ASC").First(&item).Error
+	if err == nil {
+		err = decodeStrategyEventTriggers(&item)
+	}
 	return &item, err
 }
 
 func (r *Strategies) SavePolicy(policy *StrategyPolicy) error {
+	if err := encodeStrategyEventTriggers(policy); err != nil {
+		return err
+	}
 	return r.db.Save(policy).Error
+}
+
+func decodeStrategyEventTriggers(policy *StrategyPolicy) error {
+	policy.EventTriggers = []string{}
+	if policy.EventTriggersJSON == "" {
+		return nil
+	}
+	return json.Unmarshal([]byte(policy.EventTriggersJSON), &policy.EventTriggers)
+}
+
+func encodeStrategyEventTriggers(policy *StrategyPolicy) error {
+	if policy.EventTriggers == nil {
+		policy.EventTriggers = []string{}
+	}
+	value, err := json.Marshal(policy.EventTriggers)
+	if err != nil {
+		return err
+	}
+	policy.EventTriggersJSON = string(value)
+	return nil
 }
 
 func (r *Strategies) CreatePlan(plan *RecommendationPlan, actions []RecommendationAction, scenarios []StrategyScenarioResult) error {
@@ -107,6 +143,14 @@ func (r *Strategies) Action(planID, actionID uint) (*RecommendationAction, error
 func (r *Strategies) UpdateActionExecution(id uint, status, actor string, runID *uint, at *time.Time) error {
 	values := map[string]any{"status": status, "executed_by": actor, "execution_run_id": runID, "executed_at": at}
 	return r.db.Model(&RecommendationAction{}).Where("id = ?", id).Updates(values).Error
+}
+
+func (r *Strategies) ConfirmAction(id uint, actor, reason string, at time.Time) error {
+	return r.db.Model(&RecommendationAction{}).Where("id = ?", id).Updates(map[string]any{
+		"confirmed_at":        at,
+		"confirmed_by":        actor,
+		"confirmation_reason": reason,
+	}).Error
 }
 
 func (r *Strategies) Scenarios(planID uint) ([]StrategyScenarioResult, error) {

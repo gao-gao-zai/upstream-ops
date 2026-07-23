@@ -1,8 +1,18 @@
 "use client"
 
 import { useEffect, useState, type ChangeEvent } from "react"
-import { AlertTriangle, Check, Loader2, Play, RefreshCw, Route, Settings2, ShieldAlert, X } from "lucide-react"
+import { Activity, AlertTriangle, BarChart3, Check, Link2, Loader2, Play, RefreshCw, Route, Settings2, ShieldAlert, ShieldCheck, X } from "lucide-react"
 import { toast } from "sonner"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { useConfirm } from "@/components/ui/confirm-dialog"
@@ -13,10 +23,11 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Textarea } from "@/components/ui/textarea"
 import { apiFetch } from "@/lib/api"
 import type { StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
 import { useStrategyExecutions, useStrategyOverview, useStrategyPlans } from "@/lib/queries"
-import { dateTime, formatRatio, percent, relativeTime } from "@/lib/format"
+import { dateTime, percent, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const statusText: Record<string, string> = {
@@ -62,8 +73,32 @@ function statusClass(status: string) {
   return "border-border bg-muted text-muted-foreground"
 }
 
+const eventTriggerOptions = [
+  { value: "upstream_rate_changed", label: "绑定上游倍率变化", hint: "仅绑定到下游渠道的上游倍率或倍率结构变化", icon: BarChart3 },
+  { value: "channel_health_changed", label: "渠道健康状态切换", hint: "健康、降级、故障或恢复观察状态发生切换", icon: Activity },
+  { value: "channel_binding_changed", label: "上下游绑定变化", hint: "新增、替换或解除下游渠道的上游绑定", icon: Link2 },
+  { value: "margin_data_updated", label: "利润数据更新", hint: "利润结算、补算或对账完成后触发", icon: BarChart3 },
+] as const
+
+function planTriggerLabel(trigger: string) {
+  if (trigger === "scheduler") return "定时评估"
+  if (trigger === "manual" || trigger === "test") return "人工评估"
+  if (trigger === "event:multiple") return "多个业务事件"
+  if (trigger === "event:upstream_rate") return "绑定上游倍率变化"
+  if (trigger === "event:channel_health") return "渠道健康状态切换"
+  if (trigger === "event:channel_binding") return "上下游绑定变化"
+  if (trigger === "event:margin_data") return "利润数据更新"
+  return trigger
+}
+
 function StatusBadge({ status }: { status: string }) {
   return <Badge variant="outline" className={statusClass(status)}>{statusText[status] || status}</Badge>
+}
+
+function strategyRatio(value: number | null | undefined, precision = 4) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  const digits = Math.min(6, Math.max(2, precision))
+  return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 
 function Metric({ label, value, detail, tone }: { label: string; value: string; detail: string; tone?: string }) {
@@ -101,7 +136,10 @@ function actionChange(action: StrategyAction) {
   }
   if (action.action_type === "set_priority") return `${String(action.before.priority ?? "-")} -> ${String(action.after.priority ?? "-")}`
   if (action.action_type === "set_weight") return `${String(action.before.weight ?? "-")} -> ${String(action.after.weight ?? "-")}`
-  if (action.action_type === "set_group_ratio") return `${formatRatio(Number(action.before.ratio))} -> ${formatRatio(Number(action.after.ratio))}`
+  if (action.action_type === "set_group_ratio") {
+    const precision = Number(action.impact.ratio_precision) || 4
+    return `${strategyRatio(Number(action.before.ratio), precision)} -> ${strategyRatio(Number(action.after.ratio), precision)}`
+  }
   return action.blocked_reason || "需要人工关注"
 }
 
@@ -123,6 +161,14 @@ function canExecuteAction(plan: StrategyPlan, action: StrategyAction) {
   return ["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(plan.status)
     && action.action_type !== "notify_only"
     && !action.blocked_reason
+    && action.status !== "applied"
+}
+
+function canConfirmAction(plan: StrategyPlan, action: StrategyAction) {
+  return ["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(plan.status)
+    && action.action_type !== "notify_only"
+    && Boolean(action.blocked_reason)
+    && action.manual_override_allowed
     && action.status !== "applied"
 }
 
@@ -150,6 +196,13 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
     const value = Number(event.target.value) / multiplier
     setForm((current) => current ? { ...current, [key]: value } : current)
   }
+  const eventTriggers = form.event_triggers ?? []
+  const toggleEventTrigger = (value: string, enabled: boolean) => {
+    const next = enabled
+      ? [...new Set([...eventTriggers, value])]
+      : eventTriggers.filter((item) => item !== value)
+    setForm({ ...form, event_triggers: next })
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -161,7 +214,7 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
         <div className="space-y-5 px-4 pb-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-1.5"><Label>模式</Label><Select value={form.mode} onValueChange={(mode) => setForm({ ...form, mode: mode as StrategyPolicy["mode"] })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="observe">仅观察</SelectItem><SelectItem value="recommend">生成建议</SelectItem><SelectItem value="execute">允许自动执行</SelectItem></SelectContent></Select></div>
-            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2"><div><Label>启用策略</Label><p className="text-xs text-muted-foreground">关闭后定时评估不运行</p></div><Switch checked={form.enabled} onCheckedChange={(enabled) => setForm({ ...form, enabled })} /></div>
+            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2"><div><Label>启用策略</Label><p className="text-xs text-muted-foreground">关闭后定时和事件评估均不运行</p></div><Switch checked={form.enabled} onCheckedChange={(enabled) => setForm({ ...form, enabled })} /></div>
           </div>
 
           <div className="border-t border-border pt-4">
@@ -182,7 +235,28 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
               <div className="space-y-1.5"><Label>单次最大涨价 (%)</Label><Input type="number" step="0.1" value={(form.max_raise_pct * 100).toString()} onChange={numberField("max_raise_pct", 100)} /></div>
               <div className="space-y-1.5"><Label>单次最大降价 (%)</Label><Input type="number" step="0.1" value={(form.max_lower_pct * 100).toString()} onChange={numberField("max_lower_pct", 100)} /></div>
               <div className="space-y-1.5"><Label>价格控制增益</Label><Input type="number" step="0.05" value={form.price_gain.toString()} onChange={numberField("price_gain")} /></div>
+              <div className="space-y-1.5"><Label>倍率小数位数</Label><Select value={String(form.ratio_precision || 4)} onValueChange={(value) => setForm({ ...form, ratio_precision: Number(value) })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{[2, 3, 4, 5, 6].map((value) => <SelectItem key={value} value={String(value)}>{value} 位（步长 0.{String(1).padStart(value - 1, "0")}1）</SelectItem>)}</SelectContent></Select></div>
               <div className="space-y-1.5"><Label>冷却时间 (分钟)</Label><Input type="number" value={form.cooldown_minutes.toString()} onChange={numberField("cooldown_minutes")} /></div>
+            </div>
+          </div>
+
+          <div className="border-t border-border pt-4">
+            <p className="mb-3 text-sm font-semibold">事件触发</p>
+            <div className="space-y-2">
+              {eventTriggerOptions.map(({ value, label, hint, icon: Icon }) => (
+                <div key={value} className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2.5">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <Icon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0"><p className="text-sm font-medium">{label}</p><p className="text-xs text-muted-foreground">{hint}</p></div>
+                  </div>
+                  <Switch checked={eventTriggers.includes(value)} onCheckedChange={(checked) => toggleEventTrigger(value, checked)} />
+                </div>
+              ))}
+            </div>
+            <div className="mt-3 space-y-1.5">
+              <Label>事件合并等待 (秒)</Label>
+              <Input type="number" min="0" max="3600" value={String(form.event_debounce_seconds ?? 30)} onChange={numberField("event_debounce_seconds")} />
+              <p className="text-xs text-muted-foreground">同一时间窗口内的多个事件只生成一次策略评估。</p>
             </div>
           </div>
 
@@ -192,6 +266,7 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
               {[
                 ["auto_weight", "Weight 小幅调整", "低风险"],
                 ["auto_priority", "Priority 调整", "中风险"],
+                ["auto_health_failover", "健康故障转移", "从降级或不可用主渠道切换到健康渠道"],
                 ["auto_raise_price", "止损涨价", "中风险"],
                 ["auto_lower_price", "自动降价", "高风险"],
               ].map(([key, label, hint]) => <div key={key} className="flex items-center justify-between gap-3 px-3 py-2.5"><div><p className="text-sm font-medium">{label}</p><p className="text-xs text-muted-foreground">{hint}</p></div><Switch checked={Boolean(form[key as keyof StrategyPolicy])} onCheckedChange={(checked) => setForm({ ...form, [key]: checked })} /></div>)}
@@ -213,6 +288,8 @@ export default function StrategyPage() {
   const [selected, setSelected] = useState<StrategyPlan | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [executingActionId, setExecutingActionId] = useState<number | null>(null)
+  const [confirmationAction, setConfirmationAction] = useState<StrategyAction | null>(null)
+  const [confirmationReason, setConfirmationReason] = useState("")
   const [policyOpen, setPolicyOpen] = useState(false)
   const { confirm, dialog } = useConfirm()
   const policy = overview.data?.policy ?? null
@@ -282,6 +359,37 @@ export default function StrategyPage() {
     }
   }
 
+  function openActionConfirmation(action: StrategyAction) {
+    setConfirmationAction(action)
+    setConfirmationReason(action.confirmation_reason || "已人工核验当前主渠道和候选渠道状态，同意承担本次调整风险")
+  }
+
+  async function confirmAndExecuteAction() {
+    if (!selected || !confirmationAction) return
+    const reason = confirmationReason.trim()
+    if (!reason) {
+      toast.error("请填写人工确认理由")
+      return
+    }
+    const planID = selected.id
+    const actionID = confirmationAction.id
+    setExecutingActionId(actionID)
+    try {
+      await apiFetch(`/strategy/plans/${planID}/actions/${actionID}/confirm-execute`, {
+        method: "POST",
+        body: JSON.stringify({ actor: "operator", reason }),
+      })
+      toast.success("动作已人工确认并执行")
+      setConfirmationAction(null)
+      setSelected(await apiFetch<StrategyPlan>(`/strategy/plans/${planID}`))
+      refreshAll()
+    } catch (error) {
+      toast.error((error as Error).message || "人工确认执行失败")
+    } finally {
+      setExecutingActionId(null)
+    }
+  }
+
   async function reject(plan: StrategyPlan) {
     const ok = await confirm({ title: "拒绝该计划", description: "该计划将不再允许执行。", confirmLabel: "拒绝", destructive: true })
     if (!ok) return
@@ -320,13 +428,13 @@ export default function StrategyPage() {
         <TabsContent value="plans" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border">
             <Table className="min-w-[850px]"><TableHeader><TableRow><TableHead>计划</TableHead><TableHead>状态</TableHead><TableHead>预期 / 最差毛利</TableHead><TableHead>动作</TableHead><TableHead>可信度</TableHead><TableHead>生成时间</TableHead></TableRow></TableHeader><TableBody>
-              {plans.loading ? <TableRow><TableCell colSpan={6} className="h-28 text-center"><Loader2 className="mx-auto animate-spin" /></TableCell></TableRow> : planRows.length === 0 ? <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">尚未生成推荐计划</TableCell></TableRow> : planRows.map((plan) => <TableRow key={plan.id} className="cursor-pointer" onClick={() => void openPlan(plan)}><TableCell><p className="font-medium">#{plan.id}</p><p className="text-xs text-muted-foreground">{plan.trigger === "scheduler" ? "定时评估" : "人工评估"}</p></TableCell><TableCell><StatusBadge status={plan.status} /></TableCell><TableCell className="tabular-nums">{percent(plan.expected_margin)} / <span className={(plan.worst_margin ?? 1) < (policy?.hard_floor ?? 0) ? "text-danger" : "text-muted-foreground"}>{percent(plan.worst_margin)}</span></TableCell><TableCell>{plan.executable_count} 可执行{plan.blocked_count ? ` · ${plan.blocked_count} 阻断` : ""}</TableCell><TableCell>{plan.confidence}</TableCell><TableCell>{dateTime(plan.created_at)}</TableCell></TableRow>)}
+              {plans.loading ? <TableRow><TableCell colSpan={6} className="h-28 text-center"><Loader2 className="mx-auto animate-spin" /></TableCell></TableRow> : planRows.length === 0 ? <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">尚未生成推荐计划</TableCell></TableRow> : planRows.map((plan) => <TableRow key={plan.id} className="cursor-pointer" onClick={() => void openPlan(plan)}><TableCell><p className="font-medium">#{plan.id}</p><p className="text-xs text-muted-foreground">{planTriggerLabel(plan.trigger)}</p></TableCell><TableCell><StatusBadge status={plan.status} /></TableCell><TableCell className="tabular-nums">{percent(plan.expected_margin)} / <span className={(plan.worst_margin ?? 1) < (policy?.hard_floor ?? 0) ? "text-danger" : "text-muted-foreground"}>{percent(plan.worst_margin)}</span></TableCell><TableCell>{plan.executable_count} 可执行{plan.blocked_count ? ` · ${plan.blocked_count} 阻断` : ""}</TableCell><TableCell>{plan.confidence}</TableCell><TableCell>{dateTime(plan.created_at)}</TableCell></TableRow>)}
             </TableBody></Table>
           </div>
         </TabsContent>
         <TabsContent value="matrix" className="mt-3">
-          <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[900px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>当前 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
-            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.confidence}</p></TableCell><TableCell>{percent(group.current_margin)}{" -> "}<span className="font-semibold">{percent(group.proposed_margin)}</span></TableCell><TableCell>{formatRatio(group.current_ratio)}{" -> "}{formatRatio(group.proposed_ratio)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{group.channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow>)}
+          <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[980px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>历史实绩 / 当前路由 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
+            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{group.channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
           </TableBody></Table></div>
         </TabsContent>
         <TabsContent value="executions" className="mt-3">
@@ -358,11 +466,17 @@ export default function StrategyPage() {
                       <p className="mt-1 text-sm tabular-nums">{actionChange(action)}</p>
                       {routingChangeDetails(action).length > 0 ? <div className="mt-2 space-y-1 border-l-2 border-border pl-2">{routingChangeDetails(action).map((change) => <p key={change.id} className="text-xs"><span className="text-muted-foreground">{change.name}</span><span className="ml-2 font-mono tabular-nums">{change.changes}</span></p>)}</div> : null}
                       {action.blocked_reason ? <p className="mt-1 text-xs text-danger">{action.blocked_reason}</p> : null}
+                      {action.confirmed_at ? <p className="mt-1 text-xs text-muted-foreground">已由 {action.confirmed_by || "operator"} 于 {dateTime(action.confirmed_at)} 确认{action.confirmation_reason ? `：${action.confirmation_reason}` : ""}</p> : null}
                     </div>
                     {canExecuteAction(selected, action) ? (
                       <Button size="sm" variant="outline" disabled={executingActionId !== null} onClick={() => void executeAction(selected, action)}>
                         {executingActionId === action.id ? <Loader2 className="animate-spin" /> : <Play />}
                         执行
+                      </Button>
+                    ) : canConfirmAction(selected, action) ? (
+                      <Button size="sm" variant="outline" disabled={executingActionId !== null} onClick={() => openActionConfirmation(action)}>
+                        {executingActionId === action.id ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
+                        人工确认并执行
                       </Button>
                     ) : action.blocked_reason ? <ShieldAlert className="size-4 shrink-0 text-danger" /> : <Check className="size-4 shrink-0 text-success" />}
                   </div>
@@ -374,6 +488,45 @@ export default function StrategyPage() {
           {selected ? <SheetFooter className="border-t border-border"><div className="flex flex-wrap justify-end gap-2">{["ready", "approval_required"].includes(selected.status) ? <Button variant="outline" onClick={() => void approve(selected)}><Check />批准</Button> : null}{["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(selected.status) && selected.actions.some((action) => canExecuteAction(selected, action)) ? <Button onClick={() => void execute(selected)}><Play />执行全部剩余动作</Button> : null}{!["applied", "executing", "rejected", "partially_applied"].includes(selected.status) ? <Button variant="ghost" className="text-danger" onClick={() => void reject(selected)}><X />拒绝</Button> : null}</div></SheetFooter> : null}
         </SheetContent>
       </Sheet>
+      <AlertDialog open={Boolean(confirmationAction)} onOpenChange={(open) => { if (!open && executingActionId === null) setConfirmationAction(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>人工确认并执行</AlertDialogTitle>
+            <AlertDialogDescription>
+              该动作被健康门禁阻断。确认只放行当前动作，系统仍会校验计划有效期、下游配置版本并在写入后读回验证。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {confirmationAction ? <div className="space-y-3 text-sm">
+            <div className="rounded-md border border-danger/30 bg-danger/5 p-3">
+              <p className="font-medium text-danger">{confirmationAction.blocked_reason}</p>
+              <p className="mt-1 text-muted-foreground">{actionLabel(confirmationAction)}：{actionChange(confirmationAction)}</p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="strategy-confirmation-reason">确认理由</Label>
+              <Textarea
+                id="strategy-confirmation-reason"
+                value={confirmationReason}
+                onChange={(event) => setConfirmationReason(event.target.value)}
+                placeholder="说明已核验的状态和接受该风险的原因"
+                disabled={executingActionId !== null}
+              />
+            </div>
+          </div> : null}
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={executingActionId !== null}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={executingActionId !== null || !confirmationReason.trim()}
+              onClick={(event) => {
+                event.preventDefault()
+                void confirmAndExecuteAction()
+              }}
+            >
+              {executingActionId === confirmationAction?.id ? <Loader2 className="animate-spin" /> : <ShieldCheck />}
+              确认风险并执行
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <PolicySheet policy={policy} open={policyOpen} onOpenChange={setPolicyOpen} onSaved={refreshAll} />
       {dialog}
     </div>

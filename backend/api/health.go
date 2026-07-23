@@ -39,6 +39,7 @@ type healthSettingsInput struct {
 }
 
 func prepareHealthSettings(settings *storage.HealthSettings) {
+	storage.NormalizeHealthBackfillIntervals(settings)
 	if settings.ProbeConcurrency == 0 {
 		settings.ProbeConcurrency = storage.DefaultHealthProbeConcurrency
 	}
@@ -60,6 +61,18 @@ func validateHealthSettings(settings storage.HealthSettings, overrides storage.H
 	}
 	if settings.PollIntervalSeconds < 10 || settings.PollIntervalSeconds > 3600 {
 		return errors.New("轮询间隔必须在 10 秒到 1 小时之间")
+	}
+	backfillIntervals := []int{
+		settings.BackfillIntervalHealthySeconds,
+		settings.BackfillIntervalDegradedSeconds,
+		settings.BackfillIntervalOpenSeconds,
+		settings.BackfillIntervalHalfOpenSeconds,
+		settings.BackfillIntervalUnknownSeconds,
+	}
+	for _, interval := range backfillIntervals {
+		if interval < storage.HealthBackfillIntervalMin || interval > storage.HealthBackfillIntervalMax {
+			return errors.New("自动补全间隔必须在 10 秒到 1 小时之间")
+		}
 	}
 	if settings.ProbeConcurrency < storage.HealthProbeConcurrencyMin ||
 		settings.ProbeConcurrency > storage.HealthProbeConcurrencyMax {

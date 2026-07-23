@@ -89,6 +89,7 @@ type strategyService interface {
 	Reject(planID uint, reason string) error
 	Execute(ctx context.Context, planID uint, actor string) (*strategyservice.ExecutionDetail, error)
 	ExecuteAction(ctx context.Context, planID, actionID uint, actor string) (*strategyservice.ExecutionDetail, error)
+	ConfirmAndExecuteAction(ctx context.Context, planID, actionID uint, actor, reason string) (*strategyservice.ExecutionDetail, error)
 	ListExecutions(limit int) ([]storage.StrategyExecutionRun, error)
 	Execution(id uint) (*strategyservice.ExecutionDetail, error)
 }

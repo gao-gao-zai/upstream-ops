@@ -52,18 +52,23 @@ func normalizeHealthTargetGroups(groups []string) []string {
 
 func defaultHealthSettings() HealthSettings {
 	settings := HealthSettings{
-		ID:                    1,
-		BackfillDelaySeconds:  90,
-		StaleAfterSeconds:     300,
-		AvailabilityDegraded:  0.95,
-		AvailabilityOpen:      0.80,
-		TTFTDegradedMS:        8000,
-		PollIntervalSeconds:   30,
-		ProbeConcurrency:      DefaultHealthProbeConcurrency,
-		ProbeTimeoutSeconds:   DefaultHealthProbeTimeout,
-		CollectTimeoutSeconds: DefaultHealthCollectTimeout,
-		Thresholds:            DefaultHealthThresholdPolicy(),
-		PolicyVersion:         1,
+		ID:                              1,
+		BackfillDelaySeconds:            90,
+		BackfillIntervalHealthySeconds:  DefaultBackfillHealthyInterval,
+		BackfillIntervalDegradedSeconds: DefaultBackfillDegradedInterval,
+		BackfillIntervalOpenSeconds:     DefaultBackfillOpenInterval,
+		BackfillIntervalHalfOpenSeconds: DefaultBackfillHalfOpenInterval,
+		BackfillIntervalUnknownSeconds:  DefaultBackfillUnknownInterval,
+		StaleAfterSeconds:               300,
+		AvailabilityDegraded:            0.95,
+		AvailabilityOpen:                0.80,
+		TTFTDegradedMS:                  8000,
+		PollIntervalSeconds:             30,
+		ProbeConcurrency:                DefaultHealthProbeConcurrency,
+		ProbeTimeoutSeconds:             DefaultHealthProbeTimeout,
+		CollectTimeoutSeconds:           DefaultHealthCollectTimeout,
+		Thresholds:                      DefaultHealthThresholdPolicy(),
+		PolicyVersion:                   1,
 	}
 	settings.ThresholdsJSON = EncodeHealthThresholdPolicy(settings.Thresholds)
 	return settings
@@ -77,6 +82,7 @@ func normalizeHealthSettings(settings *HealthSettings) {
 	if settings.BackfillDelaySeconds <= 0 {
 		settings.BackfillDelaySeconds = defaults.BackfillDelaySeconds
 	}
+	NormalizeHealthBackfillIntervals(settings)
 	if settings.StaleAfterSeconds <= 0 {
 		settings.StaleAfterSeconds = defaults.StaleAfterSeconds
 	}
@@ -192,6 +198,21 @@ func (r *Health) Settings() (*HealthSettings, error) {
 	if stored.ThresholdsJSON != settings.ThresholdsJSON {
 		updates["thresholds_json"] = settings.ThresholdsJSON
 	}
+	if stored.BackfillIntervalHealthySeconds != settings.BackfillIntervalHealthySeconds {
+		updates["backfill_interval_healthy_seconds"] = settings.BackfillIntervalHealthySeconds
+	}
+	if stored.BackfillIntervalDegradedSeconds != settings.BackfillIntervalDegradedSeconds {
+		updates["backfill_interval_degraded_seconds"] = settings.BackfillIntervalDegradedSeconds
+	}
+	if stored.BackfillIntervalOpenSeconds != settings.BackfillIntervalOpenSeconds {
+		updates["backfill_interval_open_seconds"] = settings.BackfillIntervalOpenSeconds
+	}
+	if stored.BackfillIntervalHalfOpenSeconds != settings.BackfillIntervalHalfOpenSeconds {
+		updates["backfill_interval_half_open_seconds"] = settings.BackfillIntervalHalfOpenSeconds
+	}
+	if stored.BackfillIntervalUnknownSeconds != settings.BackfillIntervalUnknownSeconds {
+		updates["backfill_interval_unknown_seconds"] = settings.BackfillIntervalUnknownSeconds
+	}
 	if stored.PolicyVersion != settings.PolicyVersion {
 		updates["policy_version"] = settings.PolicyVersion
 	}
@@ -222,6 +243,40 @@ func (r *Health) Settings() (*HealthSettings, error) {
 		}
 	}
 	return &settings, nil
+}
+
+func NormalizeHealthBackfillIntervals(settings *HealthSettings) {
+	if settings.BackfillIntervalHealthySeconds <= 0 {
+		settings.BackfillIntervalHealthySeconds = DefaultBackfillHealthyInterval
+	}
+	if settings.BackfillIntervalDegradedSeconds <= 0 {
+		settings.BackfillIntervalDegradedSeconds = DefaultBackfillDegradedInterval
+	}
+	if settings.BackfillIntervalOpenSeconds <= 0 {
+		settings.BackfillIntervalOpenSeconds = DefaultBackfillOpenInterval
+	}
+	if settings.BackfillIntervalHalfOpenSeconds <= 0 {
+		settings.BackfillIntervalHalfOpenSeconds = DefaultBackfillHalfOpenInterval
+	}
+	if settings.BackfillIntervalUnknownSeconds <= 0 {
+		settings.BackfillIntervalUnknownSeconds = DefaultBackfillUnknownInterval
+	}
+}
+
+func HealthBackfillIntervalSeconds(settings HealthSettings, state HealthState) int {
+	NormalizeHealthBackfillIntervals(&settings)
+	switch state {
+	case HealthStateHealthy:
+		return settings.BackfillIntervalHealthySeconds
+	case HealthStateDegraded:
+		return settings.BackfillIntervalDegradedSeconds
+	case HealthStateOpen:
+		return settings.BackfillIntervalOpenSeconds
+	case HealthStateHalfOpen:
+		return settings.BackfillIntervalHalfOpenSeconds
+	default:
+		return settings.BackfillIntervalUnknownSeconds
+	}
 }
 
 func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time.Time) error {
@@ -419,7 +474,8 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		policyChanged := currentExists && current.Thresholds != settings.Thresholds
+		policyChanged := currentExists &&
+			EncodeHealthThresholdPolicy(current.Thresholds) != EncodeHealthThresholdPolicy(settings.Thresholds)
 
 		byID := make(map[uint]HealthTargetSettingsUpdate, len(updates))
 		for _, update := range updates {
@@ -487,7 +543,7 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			target.BackfillDelaySeconds = intOverride(settings.BackfillDelaySeconds, target.BackfillDelaySecondsOverride)
 			target.PollIntervalSeconds = intIntervalOverride(settings.PollIntervalSeconds, target.PollIntervalSecondsOverride)
 			hydrateHealthTarget(&target, settings)
-			if before.EffectiveThresholds != target.EffectiveThresholds {
+			if EncodeHealthThresholdPolicy(before.EffectiveThresholds) != EncodeHealthThresholdPolicy(target.EffectiveThresholds) {
 				policyChanged = true
 			}
 
@@ -597,12 +653,13 @@ func (r *Health) UpsertObservations(observations []HealthObservation) (int64, er
 	if len(observations) == 0 {
 		return 0, nil
 	}
+	conflictColumns := []clause.Column{
+		{Name: "target_id"},
+		{Name: "source"},
+		{Name: "source_record_id"},
+	}
 	result := r.db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{
-			{Name: "target_id"},
-			{Name: "source"},
-			{Name: "source_record_id"},
-		},
+		Columns: conflictColumns,
 		DoUpdates: clause.AssignmentColumns([]string{
 			"total_latency_ms",
 			"output_duration_ms",
@@ -613,7 +670,24 @@ func (r *Health) UpsertObservations(observations []HealthObservation) (int64, er
 			clause.Expr{SQL: "health_observations.output_tps IS NULL AND excluded.output_tps IS NOT NULL"},
 		}},
 	}).CreateInBatches(observations, 200)
-	return result.RowsAffected, result.Error
+	if result.Error != nil {
+		return result.RowsAffected, result.Error
+	}
+
+	groupBackfills := make([]HealthObservation, 0, len(observations))
+	for _, observation := range observations {
+		if observation.Source == "downstream" && strings.TrimSpace(observation.DownstreamGroup) != "" {
+			groupBackfills = append(groupBackfills, observation)
+		}
+	}
+	if len(groupBackfills) == 0 {
+		return result.RowsAffected, nil
+	}
+	groupResult := r.db.Clauses(clause.OnConflict{
+		Columns:   conflictColumns,
+		DoUpdates: clause.AssignmentColumns([]string{"downstream_group"}),
+	}).CreateInBatches(groupBackfills, 200)
+	return result.RowsAffected, groupResult.Error
 }
 
 func (r *Health) SaveObservation(observation *HealthObservation) error {

@@ -165,19 +165,24 @@ func integerWeights(shares map[int64]float64) (map[int64]int, float64) {
 }
 
 type PriceInput struct {
-	CurrentRatio  float64
-	CurrentMargin float64
-	WeightedCost  float64 // cost per unit before applying the downstream ratio
-	TargetMargin  float64
-	BandLow       float64
-	BandHigh      float64
-	Gain          float64
-	MaxRaisePct   float64
-	MaxLowerPct   float64
-	AllowLower    bool
+	CurrentRatio   float64
+	CurrentMargin  float64
+	WeightedCost   float64 // cost per unit before applying the downstream ratio
+	TargetMargin   float64
+	BandLow        float64
+	BandHigh       float64
+	Gain           float64
+	MaxRaisePct    float64
+	MaxLowerPct    float64
+	AllowLower     bool
+	RatioPrecision int
 }
 
 func ProposeRatio(input PriceInput) float64 {
+	return RoundRatio(ProposeRatioRaw(input), input.RatioPrecision)
+}
+
+func ProposeRatioRaw(input PriceInput) float64 {
 	if input.CurrentRatio <= 0 || input.WeightedCost <= 0 || input.TargetMargin >= 1 {
 		return input.CurrentRatio
 	}
@@ -205,7 +210,71 @@ func ProposeRatio(input PriceInput) float64 {
 	if needsLower && proposed > input.CurrentRatio {
 		return input.CurrentRatio
 	}
-	return math.Round(proposed*10000) / 10000
+	return proposed
+}
+
+const (
+	DefaultRatioPrecision = 4
+	MinRatioPrecision     = 2
+	MaxRatioPrecision     = 6
+)
+
+func NormalizeRatioPrecision(precision int) int {
+	if precision < MinRatioPrecision || precision > MaxRatioPrecision {
+		return DefaultRatioPrecision
+	}
+	return precision
+}
+
+func RoundRatio(value float64, precision int) float64 {
+	precision = NormalizeRatioPrecision(precision)
+	scale := math.Pow10(precision)
+	return math.Round(value*scale) / scale
+}
+
+// RatioGridCandidates returns the representable values immediately around a
+// raw proposal while respecting the configured one-step change interval.
+func RatioGridCandidates(raw, current, minimum, maximum float64, precision int) []float64 {
+	if raw <= 0 || current <= 0 || minimum > maximum {
+		return nil
+	}
+	precision = NormalizeRatioPrecision(precision)
+	scale := math.Pow10(precision)
+	lowerGrid := math.Ceil((minimum*scale)-1e-9) / scale
+	upperGrid := math.Floor((maximum*scale)+1e-9) / scale
+	if lowerGrid > upperGrid {
+		return nil
+	}
+
+	values := make([]float64, 0, 2)
+	add := func(value float64) {
+		if value < lowerGrid-1e-9 || value > upperGrid+1e-9 {
+			return
+		}
+		if raw > current && value <= current+1e-9 {
+			return
+		}
+		if raw < current && value >= current-1e-9 {
+			return
+		}
+		for _, existing := range values {
+			if math.Abs(existing-value) < 1e-9 {
+				return
+			}
+		}
+		values = append(values, value)
+	}
+	add(math.Floor(raw*scale+1e-9) / scale)
+	add(math.Ceil(raw*scale-1e-9) / scale)
+	sort.Slice(values, func(i, j int) bool {
+		left := math.Abs(values[i] - raw)
+		right := math.Abs(values[j] - raw)
+		if math.Abs(left-right) < 1e-12 {
+			return values[i] > values[j]
+		}
+		return left < right
+	})
+	return values
 }
 
 func Cheapest(candidates []Candidate, limit int) []Candidate {

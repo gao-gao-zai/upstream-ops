@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/optimizer"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -73,17 +75,28 @@ func (s *Service) Reject(planID uint, reason string) error {
 }
 
 func (s *Service) Execute(ctx context.Context, planID uint, actor string) (*ExecutionDetail, error) {
-	return s.execute(ctx, planID, 0, actor)
+	return s.execute(ctx, planID, 0, actor, false, "")
 }
 
 func (s *Service) ExecuteAction(ctx context.Context, planID, actionID uint, actor string) (*ExecutionDetail, error) {
 	if actionID == 0 {
 		return nil, errors.New("动作 ID 无效")
 	}
-	return s.execute(ctx, planID, actionID, actor)
+	return s.execute(ctx, planID, actionID, actor, false, "")
 }
 
-func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string) (*ExecutionDetail, error) {
+func (s *Service) ConfirmAndExecuteAction(ctx context.Context, planID, actionID uint, actor, reason string) (*ExecutionDetail, error) {
+	if actionID == 0 {
+		return nil, errors.New("动作 ID 无效")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, errors.New("请填写人工确认理由")
+	}
+	return s.execute(ctx, planID, actionID, actor, true, reason)
+}
+
+func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string, confirmBlocked bool, confirmationReason string) (*ExecutionDetail, error) {
 	s.executeMu.Lock()
 	defer s.executeMu.Unlock()
 
@@ -106,12 +119,41 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 	if err != nil {
 		return nil, err
 	}
+	if actor == "" {
+		actor = "operator"
+	}
+	var confirmationAction *storage.RecommendationAction
+	if confirmBlocked {
+		for index := range actions {
+			if actions[index].ID != actionID {
+				continue
+			}
+			confirmationAction = &actions[index]
+			break
+		}
+		if confirmationAction == nil {
+			return nil, errors.New("动作不存在")
+		}
+		if confirmationAction.ActionType == "notify_only" {
+			return nil, errors.New("仅告警动作不能执行")
+		}
+		if confirmationAction.Status == "applied" {
+			return nil, errors.New("该动作已经执行")
+		}
+		if confirmationAction.BlockedReason == "" {
+			return nil, errors.New("该动作没有阻断，无需人工确认")
+		}
+		if !confirmationAction.ManualOverrideAllowed {
+			return nil, errors.New("该动作触发不可覆盖的策略门禁，不能人工确认执行")
+		}
+	}
 	executable := make([]storage.RecommendationAction, 0, len(actions))
 	for _, action := range actions {
 		if actionID != 0 && action.ID != actionID {
 			continue
 		}
-		if action.ActionType != "notify_only" && action.BlockedReason == "" && action.Status != "applied" {
+		allowedBlockedAction := confirmBlocked && action.ID == actionID && action.ManualOverrideAllowed
+		if action.ActionType != "notify_only" && (action.BlockedReason == "" || allowedBlockedAction) && action.Status != "applied" {
 			executable = append(executable, action)
 		}
 	}
@@ -121,13 +163,15 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 				return nil, actionErr
 			} else if action.Status == "applied" {
 				return nil, errors.New("该动作已经执行")
+			} else if action.BlockedReason != "" {
+				if action.ManualOverrideAllowed {
+					return nil, errors.New("该动作被健康门禁阻断，需要人工确认后执行")
+				}
+				return nil, fmt.Errorf("该动作被不可覆盖的策略门禁阻断：%s", action.BlockedReason)
 			}
 			return nil, errors.New("该动作不可执行")
 		}
 		return nil, errors.New("计划没有可执行动作")
-	}
-	if actor == "" {
-		actor = "operator"
 	}
 	state, err := s.control.ReadControlState(ctx)
 	if err != nil {
@@ -140,6 +184,25 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 	if state.Hash != expectedHash {
 		_ = s.repo.UpdatePlanStatus(planID, "conflicted", "下游配置已变化")
 		return nil, errors.New("下游配置已变化，请重新生成建议")
+	}
+	if confirmationAction != nil {
+		confirmedAt := time.Now()
+		if err := s.repo.ConfirmAction(confirmationAction.ID, actor, confirmationReason, confirmedAt); err != nil {
+			return nil, err
+		}
+		s.publish(ctx, eventbus.Event{
+			Type:          "strategy.action.confirmed",
+			Source:        "strategy",
+			AggregateType: "strategy_action",
+			AggregateID:   fmt.Sprint(confirmationAction.ID),
+			CorrelationID: fmt.Sprintf("strategy-plan-%d", planID),
+			Severity:      eventbus.SeverityWarning,
+			Summary:       "策略动作已人工确认",
+			Data: map[string]any{
+				"plan_id": planID, "action_id": confirmationAction.ID, "actor": actor,
+				"reason": confirmationReason, "blocked_reason": confirmationAction.BlockedReason,
+			},
+		})
 	}
 
 	run := &storage.StrategyExecutionRun{PlanID: planID, Status: "running", StartedAt: time.Now(), InitialStateHash: state.Hash}
@@ -263,7 +326,7 @@ func (s *Service) syncPlanStatus(planID uint, fallback string, at time.Time) {
 	}
 	executable, applied := 0, 0
 	for _, action := range actions {
-		if action.ActionType == "notify_only" || action.BlockedReason != "" {
+		if action.ActionType == "notify_only" || (action.BlockedReason != "" && action.ConfirmedAt == nil && action.Status != "applied") {
 			continue
 		}
 		executable++
@@ -413,7 +476,11 @@ func verifyActionValues(action storage.RecommendationAction, state *downstream.C
 		return errors.New("下游渠道不存在")
 	case "set_group_ratio":
 		expected, _ := numberFloat(values["ratio"])
-		if !almostEqual(state.GroupRatios[action.ScopeID], expected) {
+		precision := optimizer.DefaultRatioPrecision
+		if configured, ok := numberInt(decodeMap(action.ImpactJSON)["ratio_precision"]); ok {
+			precision = configured
+		}
+		if !ratioEqualAtPrecision(state.GroupRatios[action.ScopeID], expected, precision) {
 			return errors.New("分组倍率读回验证失败")
 		}
 	}

@@ -36,6 +36,18 @@ func (r *Downstreams) ListKeyBindings(downstreamID uint) ([]DownstreamKeyBinding
 	return list, err
 }
 
+func (r *Downstreams) HasKeyBindingForUpstreamChannel(upstreamChannelID uint) (bool, error) {
+	if upstreamChannelID == 0 {
+		return false, nil
+	}
+	var count int64
+	err := r.db.Model(&DownstreamKeyBinding{}).
+		Where("upstream_channel_id = ?", upstreamChannelID).
+		Limit(1).
+		Count(&count).Error
+	return count > 0, err
+}
+
 func (r *Downstreams) FindKeyBindingConflict(downstreamID uint, downstreamChannelID int64, upstreamChannelID uint, upstreamKeyID int64) (*DownstreamKeyBinding, error) {
 	var item DownstreamKeyBinding
 	err := r.db.Where("downstream_id = ? AND upstream_channel_id = ? AND upstream_key_id = ? AND downstream_channel_id <> ?",

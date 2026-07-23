@@ -1,13 +1,12 @@
 package health
 
 import (
-	"errors"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/storage"
-	"gorm.io/gorm"
 )
 
 type Metrics struct {
@@ -15,6 +14,7 @@ type Metrics struct {
 	SuccessCount             int      `json:"success_count"`
 	FailureCount             int      `json:"failure_count"`
 	ClientErrorCount         int      `json:"client_error_count"`
+	IgnoredErrorCount        int      `json:"ignored_error_count"`
 	Availability             *float64 `json:"availability,omitempty"`
 	ConservativeAvailability *float64 `json:"conservative_availability,omitempty"`
 	TTFTP50MS                *int64   `json:"ttft_p50_ms,omitempty"`
@@ -31,18 +31,23 @@ type Metrics struct {
 }
 
 func summarize(observations []storage.HealthObservation) Metrics {
+	return summarizeWithPolicy(observations, storage.DefaultHealthThresholdPolicy())
+}
+
+func summarizeWithPolicy(observations []storage.HealthObservation, policy storage.HealthThresholdPolicy) Metrics {
+	relevant, ignored, clientErrors := partitionHealthObservations(observations, policy)
+	metrics := summarizeRelevant(relevant)
+	metrics.IgnoredErrorCount = ignored
+	metrics.ClientErrorCount = clientErrors
+	return metrics
+}
+
+func summarizeRelevant(observations []storage.HealthObservation) Metrics {
 	metrics := Metrics{}
 	ttft := make([]int64, 0, len(observations))
 	latency := make([]int64, 0, len(observations))
 	outputTPS := make([]float64, 0, len(observations))
 	for _, observation := range observations {
-		if !healthRelevantObservation(observation) {
-			if observation.Source == "downstream" && !observation.Success &&
-				observationFailureOrigin(observation) == "downstream_client" {
-				metrics.ClientErrorCount++
-			}
-			continue
-		}
 		metrics.RequestCount++
 		if observation.Success {
 			metrics.SuccessCount++
@@ -85,6 +90,28 @@ func summarize(observations []storage.HealthObservation) Metrics {
 	metrics.OutputTPSP50 = percentileFloat64(outputTPS, 0.50)
 	metrics.OutputTPSP95 = percentileFloat64(outputTPS, 0.95)
 	return metrics
+}
+
+func partitionHealthObservations(
+	observations []storage.HealthObservation,
+	policy storage.HealthThresholdPolicy,
+) ([]storage.HealthObservation, int, int) {
+	storage.NormalizeHealthThresholdPolicy(&policy)
+	relevant := make([]storage.HealthObservation, 0, len(observations))
+	ignored := 0
+	clientErrors := 0
+	for _, observation := range observations {
+		if healthRelevantObservation(observation, policy) {
+			relevant = append(relevant, observation)
+			continue
+		}
+		ignored++
+		if observation.Source == "downstream" && !observation.Success &&
+			observationFailureOrigin(observation) == "downstream_client" {
+			clientErrors++
+		}
+	}
+	return relevant, ignored, clientErrors
 }
 
 func applyMetrics(snapshot *storage.HealthSnapshot, metrics Metrics) {
@@ -244,10 +271,17 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	result := &Overview{Start: start, End: end}
 	groupRows := make(map[string]*GroupOverview)
 	groupObservations := make(map[string][]storage.HealthObservation)
+	groupIgnoredErrors := make(map[string]int)
+	groupClientErrors := make(map[string]int)
 	overall := make([]storage.HealthObservation, 0, len(observations))
+	overallIgnoredErrors := 0
+	overallClientErrors := 0
 	for _, target := range targets {
-		rows := preferredObservations(byTarget[target.ID])
-		metrics := summarize(rows)
+		policy := target.EffectiveThresholds
+		storage.NormalizeHealthThresholdPolicy(&policy)
+		rows := preferredObservations(byTarget[target.ID], policy)
+		metrics := summarizeWithPolicy(rows, policy)
+		relevantRows, ignoredErrors, clientErrors := partitionHealthObservations(rows, policy)
 		channel := ChannelOverview{
 			Target: target, DownstreamGroups: healthGroupNames(target),
 			Metrics: metrics, State: storage.HealthStateUnknown,
@@ -301,16 +335,36 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 				}
 				if target.Enabled {
 					group.EnabledChannelCount++
-					groupObservations[key] = append(groupObservations[key], rows...)
-					if channel.ObservedAt != nil && (group.ObservedAt == nil || group.ObservedAt.Before(*channel.ObservedAt)) {
-						observedAt := *channel.ObservedAt
-						group.ObservedAt = &observedAt
-					}
 				}
 			}
 		}
 		if target.RetiredAt == nil && target.Enabled {
-			overall = append(overall, rows...)
+			for _, row := range byTarget[target.ID] {
+				groupName := strings.TrimSpace(row.DownstreamGroup)
+				if row.Source != "downstream" {
+					continue
+				}
+				groupNames := []string{groupName}
+				if groupName == "" {
+					// Rows collected before downstream_group was added cannot be
+					// attributed more precisely. Preserve legacy aggregation.
+					groupNames = healthGroupNames(target)
+				}
+				for _, name := range groupNames {
+					key := healthGroupKey(name)
+					if healthRelevantObservation(row, policy) {
+						groupObservations[key] = append(groupObservations[key], row)
+					} else {
+						groupIgnoredErrors[key]++
+						if observationFailureOrigin(row) == "downstream_client" {
+							groupClientErrors[key]++
+						}
+					}
+				}
+			}
+			overall = append(overall, relevantRows...)
+			overallIgnoredErrors += ignoredErrors
+			overallClientErrors += clientErrors
 			switch channel.State {
 			case storage.HealthStateHealthy:
 				result.Summary.Healthy++
@@ -328,15 +382,26 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		}
 	}
 	for key, group := range groupRows {
-		group.Metrics = summarize(groupObservations[key])
-		group.Trend = buildTrend(groupObservations[key], start, end)
+		rows := groupObservations[key]
+		group.Metrics = summarizeRelevant(rows)
+		group.Metrics.IgnoredErrorCount = groupIgnoredErrors[key]
+		group.Metrics.ClientErrorCount = groupClientErrors[key]
+		group.Trend = buildTrend(rows, start, end)
+		for _, row := range rows {
+			if group.ObservedAt == nil || group.ObservedAt.Before(row.StartedAt) {
+				observedAt := row.StartedAt
+				group.ObservedAt = &observedAt
+			}
+		}
 		group.State, group.Reason = aggregateGroupState(group)
 		result.Groups = append(result.Groups, *group)
 	}
 	sort.Slice(result.Groups, func(i, j int) bool {
 		return result.Groups[i].Name < result.Groups[j].Name
 	})
-	overallMetrics := summarize(overall)
+	overallMetrics := summarizeRelevant(overall)
+	overallMetrics.IgnoredErrorCount = overallIgnoredErrors
+	overallMetrics.ClientErrorCount = overallClientErrors
 	result.Summary.RequestCount = overallMetrics.RequestCount
 	result.Summary.Availability = overallMetrics.Availability
 	result.Trend = buildTrend(overall, start, end)
@@ -371,15 +436,19 @@ func aggregateGroupState(group *GroupOverview) (storage.HealthState, string) {
 	return storage.HealthStateHealthy, "组内渠道均健康"
 }
 
-func preferredObservations(rows []storage.HealthObservation) []storage.HealthObservation {
+func preferredObservations(
+	rows []storage.HealthObservation,
+	policy storage.HealthThresholdPolicy,
+) []storage.HealthObservation {
 	downstreamRows := filterSource(rows, "downstream")
 	for _, row := range downstreamRows {
-		if healthRelevantObservation(row) {
+		if healthRelevantObservation(row, policy) {
 			return downstreamRows
 		}
 	}
-	if len(filterSource(rows, "upstream")) > 0 {
-		return filterSource(rows, "upstream")
+	upstreamRows := filterSource(rows, "upstream")
+	if len(upstreamRows) > 0 {
+		return append(downstreamRows, upstreamRows...)
 	}
 	if len(downstreamRows) > 0 {
 		return downstreamRows
@@ -412,7 +481,7 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 	sort.Slice(keys, func(i, j int) bool { return keys[i].Before(keys[j]) })
 	out := make([]TrendPoint, 0, len(keys))
 	for _, key := range keys {
-		metrics := summarize(buckets[key])
+		metrics := summarizeRelevant(buckets[key])
 		out = append(out, TrendPoint{
 			Time: key, Availability: metrics.Availability, TTFTP95MS: metrics.TTFTP95MS,
 			OutputTPSP50: metrics.OutputTPSP50, RequestCount: metrics.RequestCount,
@@ -422,11 +491,17 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 }
 
 func (s *Service) TargetTrend(targetID uint, start, end time.Time) ([]TrendPoint, error) {
+	target, err := s.repo.FindTarget(targetID)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.repo.Observations([]uint{targetID}, start, end)
 	if err != nil {
 		return nil, err
 	}
-	return buildTrend(preferredObservations(rows), start, end), nil
+	preferred := preferredObservations(rows, target.EffectiveThresholds)
+	relevant, _, _ := partitionHealthObservations(preferred, target.EffectiveThresholds)
+	return buildTrend(relevant, start, end), nil
 }
 
 func (s *Service) Targets(includeRetired bool) ([]storage.HealthTarget, error) {
@@ -469,7 +544,7 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	for _, update := range updates {
 		updatesByID[update.ID] = update
 	}
-	maxWindow := settings.Thresholds.EvaluationWindowSeconds
+	maxWindow := int(healthEvidenceWindow(settings.Thresholds) / time.Second)
 	for _, target := range targets {
 		policy := settings.Thresholds
 		if update, ok := updatesByID[target.ID]; ok {
@@ -479,12 +554,21 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 		} else if target.ThresholdOverrides != nil {
 			policy = *target.ThresholdOverrides
 		}
-		if policy.EvaluationWindowSeconds > maxWindow {
-			maxWindow = policy.EvaluationWindowSeconds
+		window := int(healthEvidenceWindow(policy) / time.Second)
+		if window > maxWindow {
+			maxWindow = window
 		}
 	}
 	now := time.Now()
 	queryStart := now.Add(-time.Duration(maxWindow) * time.Second)
+	snapshotList, err := s.repo.ListSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	previousByTarget := make(map[uint]*storage.HealthSnapshot, len(snapshotList))
+	for index := range snapshotList {
+		previousByTarget[snapshotList[index].TargetID] = &snapshotList[index]
+	}
 	rows, err := s.repo.Observations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
 	if err != nil {
 		return nil, err
@@ -492,6 +576,9 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	byTarget := make(map[uint][]storage.HealthObservation)
 	for _, row := range rows {
 		byTarget[row.TargetID] = append(byTarget[row.TargetID], row)
+	}
+	if err := s.supplementRecoveryHistory(targets, previousByTarget, byTarget, queryStart); err != nil {
+		return nil, err
 	}
 	result := &ThresholdPreview{}
 	for _, current := range targets {
@@ -508,20 +595,17 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 		storage.NormalizeHealthThresholdPolicy(&policy)
 		proposed.EffectiveThresholds = policy
 		start := now.Add(-time.Duration(policy.EvaluationWindowSeconds) * time.Second)
-		observations := observationsSince(byTarget[current.ID], start)
-		previous, previousErr := s.repo.Snapshot(current.ID)
+		previous := previousByTarget[current.ID]
 		before := storage.HealthStateUnknown
-		if previousErr == nil {
+		if previous != nil {
 			before = previous.State
 			copy := *previous
 			copy.PendingState = ""
 			copy.PendingSince = nil
 			copy.PendingReason = ""
 			previous = &copy
-		} else if !errors.Is(previousErr, gorm.ErrRecordNotFound) {
-			return nil, previousErr
 		}
-		after := evaluateTargetWithPolicy(proposed, observations, previous, start, now, policy)
+		after := evaluateTargetWithPolicy(proposed, byTarget[current.ID], previous, start, now, policy)
 		if after.State != before {
 			result.Changed++
 		}

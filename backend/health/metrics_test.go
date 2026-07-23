@@ -1,6 +1,7 @@
 package health
 
 import (
+	"context"
 	"math"
 	"testing"
 	"time"
@@ -57,6 +58,220 @@ func TestDueTargetsHonorsGlobalAndChannelPollingIntervals(t *testing.T) {
 	}
 }
 
+func TestResolveCollectionStartCapsStaleTargets(t *testing.T) {
+	now := time.Date(2026, time.July, 22, 22, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+	stale := now.Add(-72 * time.Hour)
+
+	got := resolveCollectionStart(now.Add(-5*time.Minute), []storage.HealthTarget{
+		{ID: 1, LastCollectedAt: &stale},
+	}, now, false)
+
+	want := now.Add(-maxCollectLookback)
+	if !got.Equal(want) {
+		t.Fatalf("collection start = %v, want %v", got, want)
+	}
+}
+
+func TestResolveCollectionStartForceIgnoresStaleTargets(t *testing.T) {
+	now := time.Date(2026, time.July, 22, 22, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+	stale := now.Add(-72 * time.Hour)
+
+	got := resolveCollectionStart(now.Add(-5*time.Minute), []storage.HealthTarget{
+		{ID: 1, LastCollectedAt: &stale},
+	}, now, true)
+
+	want := now.Add(-initialLookback)
+	if !got.Equal(want) {
+		t.Fatalf("forced collection start = %v, want %v", got, want)
+	}
+}
+
+func TestResolveCollectionStartUsesInitialLookbackForNewTarget(t *testing.T) {
+	now := time.Date(2026, time.July, 22, 22, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+
+	got := resolveCollectionStart(now.Add(-5*time.Minute), []storage.HealthTarget{
+		{ID: 1},
+	}, now, false)
+
+	want := now.Add(-initialLookback)
+	if !got.Equal(want) {
+		t.Fatalf("new target collection start = %v, want %v", got, want)
+	}
+}
+
+func TestOverviewAggregatesGroupsFromActualRequestGroup(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{
+		{
+			DownstreamChannelID: 10, Name: "multi-group", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus", "Other"}),
+		},
+		{
+			DownstreamChannelID: 20, Name: "plus-only", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus"}),
+		},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetByChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		targetByChannel[target.DownstreamChannelID] = target
+	}
+	rows := []storage.HealthObservation{
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "plus-success",
+			DownstreamChannelID: 10, DownstreamGroup: "Plus", Success: true,
+			StartedAt: now.Add(-3 * time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "other-success",
+			DownstreamChannelID: 10, DownstreamGroup: "Other", Success: true,
+			StartedAt: now.Add(-2 * time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[20].ID, Source: "downstream", SourceRecordID: "plus-failure",
+			DownstreamChannelID: 20, DownstreamGroup: "Plus", Success: false,
+			StartedAt: now.Add(-time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[20].ID, Source: "upstream", SourceRecordID: "probe-success",
+			DownstreamChannelID: 20, Success: true, MatchConfidence: "active_probe",
+			StartedAt: now.Add(-30 * time.Second), CollectedAt: now,
+		},
+	}
+	for index := range rows {
+		if err := repo.SaveObservation(&rows[index]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overview, err := NewService(repo, nil, nil, nil).Overview(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupByName := make(map[string]GroupOverview, len(overview.Groups))
+	for _, group := range overview.Groups {
+		groupByName[group.Name] = group
+	}
+	plus := groupByName["Plus"]
+	if plus.Metrics.RequestCount != 2 || plus.Metrics.SuccessCount != 1 || plus.Metrics.FailureCount != 1 ||
+		plus.Metrics.Availability == nil || math.Abs(*plus.Metrics.Availability-0.5) > 0.0001 {
+		t.Fatalf("Plus metrics = %#v", plus.Metrics)
+	}
+	other := groupByName["Other"]
+	if other.Metrics.RequestCount != 1 || other.Metrics.SuccessCount != 1 ||
+		other.Metrics.Availability == nil || *other.Metrics.Availability != 1 {
+		t.Fatalf("Other metrics = %#v", other.Metrics)
+	}
+}
+
+func TestOverviewPreservesLegacyObservationsWithoutRequestGroup(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 10, Name: "legacy", RemoteStatus: 1, Enabled: true,
+		DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus", "Other"}),
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SaveObservation(&storage.HealthObservation{
+		TargetID: targets[0].ID, Source: "downstream", SourceRecordID: "legacy-no-group",
+		DownstreamChannelID: 10, Success: true,
+		StartedAt: now.Add(-time.Minute), CollectedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	overview, err := NewService(repo, nil, nil, nil).Overview(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overview.Groups) != 2 {
+		t.Fatalf("groups = %#v, want two configured groups", overview.Groups)
+	}
+	for _, group := range overview.Groups {
+		if group.Metrics.RequestCount != 1 || group.Metrics.SuccessCount != 1 {
+			t.Fatalf("%s metrics = %#v", group.Name, group.Metrics)
+		}
+	}
+}
+
+func TestOverviewAppliesPerTargetIgnoredStatusCodesBeforeGroupAggregation(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{
+		{
+			DownstreamChannelID: 10, Name: "default-filter", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus"}),
+		},
+		{
+			DownstreamChannelID: 20, Name: "count-400", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus"}),
+		},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetByChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		targetByChannel[target.DownstreamChannelID] = target
+	}
+	settings, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := settings.Thresholds
+	overrideFilter := *override.ObservationFilter
+	overrideFilter.IgnoredStatusCodes = []int{}
+	override.ObservationFilter = &overrideFilter
+	if err := repo.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{
+		ID: targetByChannel[20].ID, Enabled: true, ThresholdOverrides: &override,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []storage.HealthObservation{
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "ignored-400",
+			DownstreamChannelID: 10, DownstreamGroup: "Plus", Success: false, StatusCode: 400,
+			StartedAt: now.Add(-2 * time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[20].ID, Source: "downstream", SourceRecordID: "counted-400",
+			DownstreamChannelID: 20, DownstreamGroup: "Plus", Success: false, StatusCode: 400,
+			StartedAt: now.Add(-time.Minute), CollectedAt: now,
+		},
+	}
+	for index := range rows {
+		if err := repo.SaveObservation(&rows[index]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overview, err := NewService(repo, nil, nil, nil).Overview(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overview.Groups) != 1 {
+		t.Fatalf("groups = %#v, want one group", overview.Groups)
+	}
+	metrics := overview.Groups[0].Metrics
+	if metrics.RequestCount != 1 || metrics.FailureCount != 1 || metrics.IgnoredErrorCount != 1 {
+		t.Fatalf("group metrics = %#v, want one counted failure and one ignored error", metrics)
+	}
+}
+
 func TestEvaluateTargetUsesSuccessfulActiveProbe(t *testing.T) {
 	now := time.Now()
 	target := storage.HealthTarget{
@@ -74,6 +289,46 @@ func TestEvaluateTargetUsesSuccessfulActiveProbe(t *testing.T) {
 	}
 	if got.Reason != "主动探测表现正常" {
 		t.Fatalf("reason = %q", got.Reason)
+	}
+}
+
+func TestEvaluateTargetKeepsPreviousStateUntilProbeBecomesStale(t *testing.T) {
+	now := time.Now()
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.EvaluationWindowSeconds = 200
+	policy.Unknown.StaleAfterSeconds = 300
+	target := storage.HealthTarget{
+		ID: 1, Enabled: true, RemoteStatus: 1, EffectiveThresholds: policy,
+	}
+	probeAt := now.Add(-250 * time.Second)
+	rows := []storage.HealthObservation{{
+		TargetID: 1, Source: "upstream", Success: true, StartedAt: probeAt,
+		MatchConfidence: "active_probe",
+	}}
+	previous := &storage.HealthSnapshot{
+		TargetID: 1, State: storage.HealthStateHealthy, Reason: "主动探测表现正常",
+		StateSince: now.Add(-time.Hour),
+	}
+
+	got := evaluateTargetWithPolicy(target, rows, previous, now.Add(-200*time.Second), now, policy)
+	if got.State != storage.HealthStateHealthy {
+		t.Fatalf("state = %s, want healthy", got.State)
+	}
+	if got.RequestCount != 0 {
+		t.Fatalf("request count = %d, want evaluation-window metrics only", got.RequestCount)
+	}
+	if got.ObservedAt == nil || !got.ObservedAt.Equal(probeAt) {
+		t.Fatalf("observed at = %v, want %s", got.ObservedAt, probeAt)
+	}
+}
+
+func TestHealthEvidenceWindowIncludesUnknownStaleGrace(t *testing.T) {
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.EvaluationWindowSeconds = 200
+	policy.Unknown.StaleAfterSeconds = 300
+
+	if got := healthEvidenceWindow(policy); got != 300*time.Second {
+		t.Fatalf("evidence window = %s, want 300s", got)
 	}
 }
 
@@ -151,6 +406,37 @@ func TestSummarizeClassifiesLegacyDownstreamClientErrors(t *testing.T) {
 	}})
 	if got.RequestCount != 0 || got.ClientErrorCount != 1 {
 		t.Fatalf("metrics = %#v, want no health sample and one client error", got)
+	}
+}
+
+func TestSummarizeUsesConfiguredIgnoredStatusCodes(t *testing.T) {
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.ObservationFilter = &storage.HealthObservationFilter{
+		IgnoredStatusCodes:    []int{500},
+		IgnoreClientCancelled: false,
+	}
+	got := summarizeWithPolicy([]storage.HealthObservation{
+		{Source: "downstream", Success: false, StatusCode: 500},
+		{Source: "downstream", Success: false, StatusCode: 400},
+	}, policy)
+
+	if got.RequestCount != 1 || got.FailureCount != 1 || got.IgnoredErrorCount != 1 {
+		t.Fatalf("metrics = %#v, want one failure and one ignored error", got)
+	}
+}
+
+func TestSummarizeDoesNotIgnoreActiveProbeStatusCodes(t *testing.T) {
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.ObservationFilter = &storage.HealthObservationFilter{
+		IgnoredStatusCodes:    []int{500},
+		IgnoreClientCancelled: true,
+	}
+	got := summarizeWithPolicy([]storage.HealthObservation{{
+		Source: "upstream", Success: false, StatusCode: 500, MatchConfidence: "active_probe",
+	}}, policy)
+
+	if got.RequestCount != 1 || got.FailureCount != 1 || got.IgnoredErrorCount != 0 {
+		t.Fatalf("metrics = %#v, active probe must remain health relevant", got)
 	}
 }
 
@@ -269,6 +555,102 @@ func TestEvaluateTargetRecoversThroughHalfOpenUsingProbes(t *testing.T) {
 	recovered := evaluateTargetWithPolicy(target, probes, &halfOpen, now.Add(-15*time.Minute), now, policy)
 	if recovered.State != storage.HealthStateHealthy {
 		t.Fatalf("state = %s, want healthy", recovered.State)
+	}
+}
+
+func TestEvaluateTargetReopensAtMaximumHalfOpenFailures(t *testing.T) {
+	now := time.Now()
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.HalfOpen.MaximumFailures = 5
+	target := storage.HealthTarget{ID: 1, Enabled: true, RemoteStatus: 1, EffectiveThresholds: policy}
+	probes := make([]storage.HealthObservation, 0, policy.HalfOpen.MaximumFailures+1)
+	for index := 0; index < policy.HalfOpen.MaximumFailures; index++ {
+		probes = append(probes, storage.HealthObservation{
+			TargetID: 1, Source: "upstream", MatchConfidence: "active_probe",
+			Success: false, StartedAt: now.Add(-time.Duration(5-index) * time.Second),
+		})
+	}
+	probes = append(probes, storage.HealthObservation{
+		TargetID: 1, Source: "upstream", MatchConfidence: "active_probe",
+		Success: true, StartedAt: now.Add(-time.Second),
+	})
+	previous := &storage.HealthSnapshot{
+		TargetID: 1, State: storage.HealthStateHalfOpen, StateSince: now.Add(-time.Minute),
+	}
+
+	got := evaluateTargetWithPolicy(target, probes, previous, now.Add(-5*time.Minute), now, policy)
+	if got.State != storage.HealthStateOpen {
+		t.Fatalf("state = %s, want open", got.State)
+	}
+	if got.Reason != "恢复观察期间再次失败" {
+		t.Fatalf("reason = %q", got.Reason)
+	}
+}
+
+func TestRefreshSnapshotsLoadsRecoveryHistorySinceStateChange(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 10, Name: "recovering", RemoteStatus: 1, Enabled: true,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := targets[0]
+
+	settings, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.Thresholds.EvaluationWindowSeconds = 200
+	settings.Thresholds.Unknown.StaleAfterSeconds = 300
+	settings.Thresholds.HalfOpen.ObservationSeconds = 300
+	settings.Thresholds.HalfOpen.MaximumFailures = 5
+	if err := repo.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{
+		ID: target.ID, Enabled: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	stateSince := now.Add(-10 * time.Minute)
+	if _, err := repo.SaveSnapshot(&storage.HealthSnapshot{
+		TargetID: target.ID, State: storage.HealthStateHalfOpen,
+		Reason: "恢复观察中", StateSince: stateSince, EvaluatedAt: stateSince,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < settings.Thresholds.HalfOpen.MaximumFailures; index++ {
+		if err := repo.SaveObservation(&storage.HealthObservation{
+			TargetID: target.ID, Source: "upstream",
+			SourceRecordID:  "old-failure-" + time.Duration(index).String(),
+			MatchConfidence: "active_probe", Success: false,
+			StartedAt: stateSince.Add(time.Duration(index+1) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.SaveObservation(&storage.HealthObservation{
+		TargetID: target.ID, Source: "upstream", SourceRecordID: "recent-success",
+		MatchConfidence: "active_probe", Success: true, StartedAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := NewService(repo, nil, nil, nil).refreshSnapshots(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Snapshot(target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != storage.HealthStateOpen {
+		t.Fatalf("state = %s, want open", got.State)
+	}
+	if got.Reason != "恢复观察期间再次失败" {
+		t.Fatalf("reason = %q", got.Reason)
 	}
 }
 
