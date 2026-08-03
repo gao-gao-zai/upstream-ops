@@ -252,7 +252,7 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		return nil, err
 	}
 	ids := storage.SortedTargetIDs(targets)
-	observations, err := s.repo.Observations(ids, start, end)
+	observations, err := s.repo.OverviewObservations(ids, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +495,7 @@ func (s *Service) TargetTrend(targetID uint, start, end time.Time) ([]TrendPoint
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.repo.Observations([]uint{targetID}, start, end)
+	rows, err := s.repo.MetricObservations([]uint{targetID}, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +569,7 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	for index := range snapshotList {
 		previousByTarget[snapshotList[index].TargetID] = &snapshotList[index]
 	}
-	rows, err := s.repo.Observations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
+	rows, err := s.repo.MetricObservations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
 	if err != nil {
 		return nil, err
 	}

@@ -1,11 +1,14 @@
 package api
 
 import (
+	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/gin-gonic/gin"
 )
 
 func TestValidateHealthBackfill(t *testing.T) {
@@ -128,5 +131,23 @@ func TestPrepareAndValidateHealthExecutionSettings(t *testing.T) {
 	settings.BackfillIntervalHalfOpenSeconds = storage.HealthBackfillIntervalMin - 1
 	if err := validateHealthSettings(settings, storage.HealthTargetOverrides{}); err == nil {
 		t.Fatal("out-of-range state backfill interval should fail")
+	}
+}
+
+func TestHealthOverviewCacheKeySeparatesWindowsAndExplicitRanges(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	start := time.Unix(100, 0)
+	end := time.Unix(200, 0)
+
+	windowContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	windowContext.Request = httptest.NewRequest("GET", "/api/health/overview?window=6h", nil)
+	if got := healthOverviewCacheKey(windowContext, start, end); got != "window:6h" {
+		t.Fatalf("window cache key = %q", got)
+	}
+
+	rangeContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+	rangeContext.Request = httptest.NewRequest("GET", "/api/health/overview?start=100&end=200", nil)
+	if got := healthOverviewCacheKey(rangeContext, start, end); got != "range:100:200" {
+		t.Fatalf("range cache key = %q", got)
 	}
 }

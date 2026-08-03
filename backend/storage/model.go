@@ -428,7 +428,7 @@ func (HealthTarget) TableName() string { return "health_targets" }
 type HealthObservation struct {
 	ID                  uint       `gorm:"primaryKey" json:"id"`
 	TargetID            uint       `gorm:"not null;index;index:idx_health_observation_target_started,priority:1;index:idx_health_observation_target_source_started,priority:1;uniqueIndex:idx_health_observation_source" json:"target_id"`
-	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;uniqueIndex:idx_health_observation_source" json:"source"`
+	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;index:idx_health_observation_source_started,priority:1;uniqueIndex:idx_health_observation_source" json:"source"`
 	SourceRecordID      string     `gorm:"size:128;not null;uniqueIndex:idx_health_observation_source" json:"source_record_id"`
 	RequestID           string     `gorm:"size:128;index" json:"request_id,omitempty"`
 	DownstreamChannelID int64      `gorm:"not null;index" json:"downstream_channel_id"`
@@ -443,7 +443,7 @@ type HealthObservation struct {
 	ErrorClass          string     `gorm:"size:64;index" json:"error_class,omitempty"`
 	FailureOrigin       string     `gorm:"size:32;index" json:"failure_origin,omitempty"`
 	ErrorMessage        string     `gorm:"type:text" json:"error_message,omitempty"`
-	StartedAt           time.Time  `gorm:"not null;index;index:idx_health_observation_target_started,priority:2;index:idx_health_observation_target_source_started,priority:3;index:idx_health_observation_pending,priority:3" json:"started_at"`
+	StartedAt           time.Time  `gorm:"not null;index;index:idx_health_observation_target_started,priority:2;index:idx_health_observation_target_source_started,priority:3;index:idx_health_observation_pending,priority:3;index:idx_health_observation_source_started,priority:2" json:"started_at"`
 	FirstTokenMS        *int64     `json:"first_token_ms,omitempty"`
 	TotalLatencyMS      *int64     `json:"total_latency_ms,omitempty"`
 	OutputDurationMS    *int64     `json:"output_duration_ms,omitempty"`

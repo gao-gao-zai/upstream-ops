@@ -34,6 +34,7 @@ func TestHealthAutoMigrateCreatesDetailQueryIndexes(t *testing.T) {
 		"idx_health_observation_target_started",
 		"idx_health_observation_target_source_started",
 		"idx_health_observation_pending",
+		"idx_health_observation_source_started",
 	} {
 		if !repo.db.Migrator().HasIndex(&HealthObservation{}, index) {
 			t.Fatalf("missing health observation index %s", index)

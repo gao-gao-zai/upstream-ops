@@ -3,13 +3,24 @@ package api
 import (
 	"net/http"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
+const dashboardSummaryCacheTTL = 3 * time.Second
+
+type dashboardSummaryCache struct {
+	mu        sync.Mutex
+	expiresAt time.Time
+	payload   any
+}
+
 // registerDashboard 提供首页所需聚合视图。
 func registerDashboard(g *gin.RouterGroup, d *Deps) {
-	g.GET("/dashboard/summary", func(c *gin.Context) { dashboardSummary(c, d) })
+	cache := &dashboardSummaryCache{}
+	g.GET("/dashboard/summary", func(c *gin.Context) { dashboardSummary(c, d, cache) })
 	g.GET("/dashboard/balance-trend", func(c *gin.Context) { dashboardBalanceTrend(c, d) })
 	g.GET("/dashboard/cost-trend", func(c *gin.Context) { dashboardCostTrend(c, d) })
 }
@@ -31,7 +42,15 @@ type dashboardChannelStat struct {
 	LastError      string   `json:"last_error,omitempty"`
 }
 
-func dashboardSummary(c *gin.Context, d *Deps) {
+func dashboardSummary(c *gin.Context, d *Deps, cache *dashboardSummaryCache) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	if cache.payload != nil && time.Now().Before(cache.expiresAt) {
+		c.JSON(http.StatusOK, cache.payload)
+		return
+	}
+
 	channels, err := d.Channels.List()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
@@ -83,7 +102,7 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	cache.payload = gin.H{
 		"data": gin.H{
 			"total_channels":      len(channels),
 			"active_channels":     activeCount,
@@ -95,7 +114,9 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 			"channels":            stats,
 			"recent_rate_changes": recentChanges,
 		},
-	})
+	}
+	cache.expiresAt = time.Now().Add(dashboardSummaryCacheTTL)
+	c.JSON(http.StatusOK, cache.payload)
 }
 
 func dashboardBalanceTrend(c *gin.Context, d *Deps) {

@@ -778,7 +778,7 @@ func (s *Service) refreshSnapshots(ctx context.Context, now time.Time) error {
 		}
 	}
 	queryStart := now.Add(-maxWindow)
-	observations, err := s.repo.Observations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
+	observations, err := s.repo.MetricObservations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
 	if err != nil {
 		return err
 	}
@@ -835,7 +835,7 @@ func (s *Service) supplementRecoveryHistory(
 			previous.StateSince.IsZero() || !previous.StateSince.Before(queryStart) {
 			continue
 		}
-		rows, err := s.repo.Observations([]uint{target.ID}, previous.StateSince, queryStart)
+		rows, err := s.repo.MetricObservations([]uint{target.ID}, previous.StateSince, queryStart)
 		if err != nil {
 			return err
 		}

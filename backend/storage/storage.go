@@ -20,6 +20,8 @@ type DBDriver string
 const (
 	DBDriverSQLite DBDriver = "sqlite"
 	DBDriverMySQL  DBDriver = "mysql"
+
+	sqliteMaxOpenConns = 4
 )
 
 type DBConfig struct {
@@ -104,8 +106,8 @@ func Open(cfg DBConfig) (*gorm.DB, error) {
 		if err := db.Exec("PRAGMA busy_timeout=5000").Error; err != nil {
 			return nil, fmt.Errorf("set sqlite busy timeout: %w", err)
 		}
-		sqlDB.SetMaxOpenConns(1)
-		sqlDB.SetMaxIdleConns(1)
+		sqlDB.SetMaxOpenConns(sqliteMaxOpenConns)
+		sqlDB.SetMaxIdleConns(sqliteMaxOpenConns)
 	default:
 		sqlDB.SetMaxOpenConns(cfg.MaxOpenConns)
 		sqlDB.SetMaxIdleConns(cfg.MaxIdleConns)

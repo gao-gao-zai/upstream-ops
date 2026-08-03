@@ -633,17 +633,18 @@ func (r *Health) MarkTargetsCollected(targetIDs []uint, at time.Time) error {
 
 func (r *Health) CollectionStart(downstreamID uint, fallback time.Time) (time.Time, error) {
 	var latest HealthObservation
-	err := r.db.
+	result := r.db.
 		Joins("JOIN health_targets ON health_targets.id = health_observations.target_id").
 		Where("health_targets.downstream_id = ? AND health_observations.source = ?", downstreamID, "downstream").
 		Order("health_observations.started_at DESC").
 		Select("health_observations.started_at").
-		First(&latest).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return fallback, nil
+		Limit(1).
+		Find(&latest)
+	if result.Error != nil {
+		return fallback, result.Error
 	}
-	if err != nil {
-		return fallback, err
+	if result.RowsAffected == 0 {
+		return fallback, nil
 	}
 	// Re-read a short overlap so delayed downstream records are not skipped.
 	return latest.StartedAt.Add(-2 * time.Minute), nil
@@ -712,6 +713,57 @@ func (r *Health) Observations(targetIDs []uint, start, end time.Time) ([]HealthO
 	var list []HealthObservation
 	err := r.db.Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
 		Order("started_at ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Health) OverviewObservations(targetIDs []uint, start, end time.Time) ([]HealthObservation, error) {
+	if len(targetIDs) == 0 {
+		return nil, nil
+	}
+	var list []HealthObservation
+	err := r.db.Select([]string{
+		"target_id",
+		"source",
+		"downstream_group",
+		"success",
+		"status_code",
+		"error_class",
+		"failure_origin",
+		"upstream_record_id",
+		"started_at",
+		"first_token_ms",
+		"total_latency_ms",
+		"prompt_tokens",
+		"completion_tokens",
+		"cache_tokens",
+		"output_tps",
+	}).Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
+		Find(&list).Error
+	return list, err
+}
+
+func (r *Health) MetricObservations(targetIDs []uint, start, end time.Time) ([]HealthObservation, error) {
+	if len(targetIDs) == 0 {
+		return nil, nil
+	}
+	var list []HealthObservation
+	err := r.db.Select([]string{
+		"target_id",
+		"source",
+		"success",
+		"status_code",
+		"error_class",
+		"failure_origin",
+		"started_at",
+		"first_token_ms",
+		"total_latency_ms",
+		"prompt_tokens",
+		"completion_tokens",
+		"cache_tokens",
+		"output_tps",
+		"match_confidence",
+	}).Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
+		Find(&list).Error
 	return list, err
 }
 

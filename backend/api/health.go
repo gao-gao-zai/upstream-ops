@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -12,6 +13,18 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+const healthOverviewCacheTTL = 5 * time.Second
+
+type healthOverviewCacheEntry struct {
+	expiresAt time.Time
+	payload   any
+}
+
+type healthOverviewCache struct {
+	mu      sync.Mutex
+	entries map[string]healthOverviewCacheEntry
+}
 
 type healthTargetUpdateInput struct {
 	ID                   uint    `json:"id" binding:"required"`
@@ -185,10 +198,18 @@ func validateHealthBackfill(target storage.HealthTarget, input healthSettingsCha
 
 func registerHealth(g *gin.RouterGroup, d *Deps) {
 	h := g.Group("/health")
+	overviewCache := &healthOverviewCache{entries: make(map[string]healthOverviewCacheEntry)}
 	h.GET("/overview", func(c *gin.Context) {
 		start, end, err := healthRange(c)
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		cacheKey := healthOverviewCacheKey(c, start, end)
+		overviewCache.mu.Lock()
+		defer overviewCache.mu.Unlock()
+		if entry, ok := overviewCache.entries[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			c.JSON(http.StatusOK, entry.payload)
 			return
 		}
 		result, err := d.HealthSvc.Overview(start, end)
@@ -196,7 +217,18 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": result})
+		payload := gin.H{"data": result}
+		now := time.Now()
+		for key, entry := range overviewCache.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(overviewCache.entries, key)
+			}
+		}
+		overviewCache.entries[cacheKey] = healthOverviewCacheEntry{
+			expiresAt: now.Add(healthOverviewCacheTTL),
+			payload:   payload,
+		}
+		c.JSON(http.StatusOK, payload)
 	})
 	h.GET("/settings", func(c *gin.Context) {
 		if c.DefaultQuery("sync", "false") == "true" {
@@ -380,6 +412,13 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 		}
 		c.JSON(http.StatusOK, gin.H{"data": items})
 	})
+}
+
+func healthOverviewCacheKey(c *gin.Context, start, end time.Time) string {
+	if c.Query("start") == "" && c.Query("end") == "" {
+		return "window:" + c.DefaultQuery("window", "1h")
+	}
+	return "range:" + strconv.FormatInt(start.Unix(), 10) + ":" + strconv.FormatInt(end.Unix(), 10)
 }
 
 func healthRange(c *gin.Context) (time.Time, time.Time, error) {

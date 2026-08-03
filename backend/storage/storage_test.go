@@ -36,6 +36,17 @@ func openTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func TestSQLiteUsesBoundedConcurrentConnectionPool(t *testing.T) {
+	db := openTestDB(t)
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sqlDB.Stats().MaxOpenConnections; got != sqliteMaxOpenConns {
+		t.Fatalf("max open connections = %d, want %d", got, sqliteMaxOpenConns)
+	}
+}
+
 func TestAggregateBalanceTrend(t *testing.T) {
 	db := openTestDB(t)
 	rates := NewRates(db)

@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -800,8 +801,8 @@ type DailyCostAggregate struct {
 
 // AggregateBalanceTrend 取最近 N 天的"日内最后一次余额"按渠道之和，作为总余额趋势。
 //
-// 实现：对每个 (channel_id, day) 取该天最后一次 BalanceSnapshot 的余额，再按 day 求和，
-// 然后补齐窗口内缺失的日期。窗口内完全没有采样时返回空数组。
+// 每个渠道每天只返回最后一条采样，由数据库完成去重和聚合，避免把窗口内的全部
+// 快照加载到 Go 内存。然后补齐窗口内缺失的日期。窗口内完全没有采样时返回空数组。
 func (r *Rates) AggregateBalanceTrend(days int) ([]DailyAggregate, error) {
 	if days <= 0 {
 		days = 7
@@ -809,39 +810,36 @@ func (r *Rates) AggregateBalanceTrend(days int) ([]DailyAggregate, error) {
 	today := dayStart(trendNow())
 	since := today.AddDate(0, 0, -(days - 1))
 
-	var snapshots []BalanceSnapshot
-	if err := r.db.
-		Where("sampled_at >= ?", since).
-		Order("sampled_at ASC").
-		Find(&snapshots).Error; err != nil {
+	dayExpr := trendDaySQL(r.db, "sampled_at")
+	query := fmt.Sprintf(`
+		SELECT day, COALESCE(SUM(balance), 0) AS balance
+		FROM (
+			SELECT channel_id, balance, %s AS day,
+				ROW_NUMBER() OVER (
+					PARTITION BY channel_id, %s
+					ORDER BY sampled_at DESC, id DESC
+				) AS row_num
+			FROM balance_snapshots
+			WHERE sampled_at >= ?
+		) AS latest
+		WHERE row_num = 1
+		GROUP BY day
+		ORDER BY day
+	`, dayExpr, dayExpr)
+
+	var rows []dailyBalanceAggregateRow
+	if err := r.db.Raw(query, since).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	if len(snapshots) == 0 {
+	if len(rows) == 0 {
 		return []DailyAggregate{}, nil
 	}
 
-	type key struct {
-		ChannelID uint
-		Day       time.Time
+	byDay := make(map[string]float64, len(rows))
+	for _, row := range rows {
+		byDay[row.Day] = row.Balance
 	}
-
-	latest := make(map[key]BalanceSnapshot, len(snapshots))
-	for _, snapshot := range snapshots {
-		day := dayStart(snapshot.SampledAt)
-		latest[key{ChannelID: snapshot.ChannelID, Day: day}] = snapshot
-	}
-
-	byDay := make(map[string]float64, days)
-	for _, snapshot := range latest {
-		day := dayStart(snapshot.SampledAt)
-		byDay[dayKey(day)] += snapshot.Balance
-	}
-
-	out := make([]DailyAggregate, 0, days)
-	for day := since; !day.After(today); day = day.AddDate(0, 0, 1) {
-		out = append(out, DailyAggregate{Day: day, Balance: byDay[dayKey(day)]})
-	}
-	return out, nil
+	return fillBalanceTrend(since, today, byDay, days), nil
 }
 
 // AggregateCostTrend 取最近 N 天的"日内最后一次今日消费"按渠道之和，作为总消费趋势。
@@ -852,39 +850,71 @@ func (r *Rates) AggregateCostTrend(days int) ([]DailyCostAggregate, error) {
 	today := dayStart(trendNow())
 	since := today.AddDate(0, 0, -(days - 1))
 
-	var snapshots []CostSnapshot
-	if err := r.db.
-		Where("sampled_at >= ?", since).
-		Order("sampled_at ASC").
-		Find(&snapshots).Error; err != nil {
+	dayExpr := trendDaySQL(r.db, "sampled_at")
+	query := fmt.Sprintf(`
+		SELECT day, COALESCE(SUM(today_cost), 0) AS cost
+		FROM (
+			SELECT channel_id, today_cost, %s AS day,
+				ROW_NUMBER() OVER (
+					PARTITION BY channel_id, %s
+					ORDER BY sampled_at DESC, id DESC
+				) AS row_num
+			FROM cost_snapshots
+			WHERE sampled_at >= ?
+		) AS latest
+		WHERE row_num = 1
+		GROUP BY day
+		ORDER BY day
+	`, dayExpr, dayExpr)
+
+	var rows []dailyCostAggregateRow
+	if err := r.db.Raw(query, since).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	if len(snapshots) == 0 {
+	if len(rows) == 0 {
 		return []DailyCostAggregate{}, nil
 	}
 
-	type key struct {
-		ChannelID uint
-		Day       time.Time
+	byDay := make(map[string]float64, len(rows))
+	for _, row := range rows {
+		byDay[row.Day] = row.Cost
 	}
+	return fillCostTrend(since, today, byDay, days), nil
+}
 
-	latest := make(map[key]CostSnapshot, len(snapshots))
-	for _, snapshot := range snapshots {
-		day := dayStart(snapshot.SampledAt)
-		latest[key{ChannelID: snapshot.ChannelID, Day: day}] = snapshot
+type dailyBalanceAggregateRow struct {
+	Day     string  `gorm:"column:day"`
+	Balance float64 `gorm:"column:balance"`
+}
+
+type dailyCostAggregateRow struct {
+	Day  string  `gorm:"column:day"`
+	Cost float64 `gorm:"column:cost"`
+}
+
+func trendDaySQL(db *gorm.DB, column string) string {
+	if db.Dialector.Name() == "mysql" {
+		return fmt.Sprintf("DATE_FORMAT(%s, '%%Y-%%m-%%d')", column)
 	}
+	// SQLite stores timestamps with their offset. Convert to the configured
+	// Shanghai wall-clock day before grouping; otherwise strftime groups by UTC.
+	return fmt.Sprintf("strftime('%%Y-%%m-%%d', %s, '+8 hours')", column)
+}
 
-	byDay := make(map[string]float64, days)
-	for _, snapshot := range latest {
-		day := dayStart(snapshot.SampledAt)
-		byDay[dayKey(day)] += snapshot.TodayCost
+func fillBalanceTrend(since, today time.Time, byDay map[string]float64, days int) []DailyAggregate {
+	out := make([]DailyAggregate, 0, days)
+	for day := since; !day.After(today); day = day.AddDate(0, 0, 1) {
+		out = append(out, DailyAggregate{Day: day, Balance: byDay[dayKey(day)]})
 	}
+	return out
+}
 
+func fillCostTrend(since, today time.Time, byDay map[string]float64, days int) []DailyCostAggregate {
 	out := make([]DailyCostAggregate, 0, days)
 	for day := since; !day.After(today); day = day.AddDate(0, 0, 1) {
 		out = append(out, DailyCostAggregate{Day: day, Cost: byDay[dayKey(day)]})
 	}
-	return out, nil
+	return out
 }
 
 func dayStart(t time.Time) time.Time {
