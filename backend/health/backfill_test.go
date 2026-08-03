@@ -266,21 +266,21 @@ func TestReconcilePendingSkipsChannelsWithoutAutoBackfill(t *testing.T) {
 	}
 }
 
-func TestProbeWithRetryIgnoresOneTransientFailure(t *testing.T) {
+func TestProbeWithRetryPreservesTransientFailureBeforeSuccess(t *testing.T) {
 	first := &connector.HealthProbeResult{StatusCode: 503, Success: false, ErrorMessage: "temporary unavailable"}
 	second := &connector.HealthProbeResult{StatusCode: 200, Success: true}
 	upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{first, second}}
 	service := &Service{upstream: upstream}
 
-	result, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
+	attempts, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
 		UpstreamChannelID: 1, UpstreamKeyID: 2,
 	}, connector.HealthProbeRequest{Model: "probe", APIFormat: connector.HealthProbeAPIFormatOpenAIChat})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, probeCalls := upstream.counts()
-	if result != second || probeCalls != 2 {
-		t.Fatalf("result = %#v, probe calls = %d", result, probeCalls)
+	if len(attempts) != 2 || attempts[0] != first || attempts[1] != second || probeCalls != 2 {
+		t.Fatalf("attempts = %#v, probe calls = %d", attempts, probeCalls)
 	}
 }
 
@@ -292,15 +292,70 @@ func TestProbeWithRetryStopsAfterThreeTransientFailures(t *testing.T) {
 	}}
 	service := &Service{upstream: upstream}
 
-	result, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
+	attempts, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
 		UpstreamChannelID: 1, UpstreamKeyID: 2,
 	}, connector.HealthProbeRequest{Model: "probe", APIFormat: connector.HealthProbeAPIFormatOpenAIChat})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, probeCalls := upstream.counts()
-	if result == nil || result.StatusCode != 504 || probeCalls != 3 {
-		t.Fatalf("result = %#v, probe calls = %d", result, probeCalls)
+	if len(attempts) != 3 || attempts[2] == nil || attempts[2].StatusCode != 504 || probeCalls != 3 {
+		t.Fatalf("attempts = %#v, probe calls = %d", attempts, probeCalls)
+	}
+}
+
+func TestProbeWithRetryPreservesTransportErrorAttempt(t *testing.T) {
+	upstream := &fakeHealthUpstream{probeErr: context.DeadlineExceeded}
+	service := &Service{upstream: upstream}
+
+	attempts, err := service.probeWithRetry(context.Background(), storage.HealthTarget{
+		UpstreamChannelID: 1, UpstreamKeyID: 2,
+	}, connector.HealthProbeRequest{Model: "probe", APIFormat: connector.HealthProbeAPIFormatOpenAIChat})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context deadline exceeded", err)
+	}
+	if len(attempts) != 1 || attempts[0].Success ||
+		attempts[0].ErrorMessage != context.DeadlineExceeded.Error() ||
+		attempts[0].StartedAt.IsZero() {
+		t.Fatalf("attempts = %#v, want one persisted transport failure", attempts)
+	}
+}
+
+func TestBackfillStaleTargetsPersistsEveryProbeAttempt(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Millisecond)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 20, Name: "retry-counted", RemoteStatus: 1,
+		UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
+		AutoBackfillEnabled: true, BackfillModel: "probe-model",
+		BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
+		{StartedAt: now, StatusCode: 503, Success: false},
+		{StartedAt: now.Add(time.Millisecond), StatusCode: 502, Success: false},
+		{StartedAt: now.Add(2 * time.Millisecond), StatusCode: 200, Success: true},
+	}}
+	service := &Service{repo: repo, upstream: upstream}
+
+	if err := service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Second), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("observations = %d, want 3", len(rows))
+	}
+	metrics := summarize(rows)
+	if metrics.RequestCount != 3 || metrics.SuccessCount != 1 || metrics.FailureCount != 2 {
+		t.Fatalf("metrics = %#v, want 3 requests with 2 failures and 1 success", metrics)
 	}
 }
 

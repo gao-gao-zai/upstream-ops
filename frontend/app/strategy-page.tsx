@@ -294,7 +294,7 @@ export default function StrategyPage() {
   const { confirm, dialog } = useConfirm()
   const policy = overview.data?.policy ?? null
   const latest = overview.data?.latest_plan
-  const groups = latest?.summary.groups ?? []
+  const groups = latest?.summary?.groups ?? []
 
   const refreshAll = () => { overview.refetch(); plans.refetch(); executions.refetch() }
 
@@ -405,6 +405,8 @@ export default function StrategyPage() {
   const planRows = plans.data ?? []
   const executionRows = executions.data ?? []
   const pending = overview.data?.pending_approvals ?? 0
+  const selectedActions = selected?.actions ?? []
+  const selectedScenarios = selected?.scenarios ?? []
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-3">
@@ -434,7 +436,7 @@ export default function StrategyPage() {
         </TabsContent>
         <TabsContent value="matrix" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[980px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>历史实绩 / 当前路由 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
-            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{group.channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
+            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
           </TableBody></Table></div>
         </TabsContent>
         <TabsContent value="executions" className="mt-3">
@@ -453,7 +455,7 @@ export default function StrategyPage() {
             <section>
               <h3 className="mb-2 text-sm font-semibold">动作</h3>
               <div className="divide-y divide-border rounded-md border border-border">
-                {selected.actions.length === 0 ? <p className="p-4 text-sm text-muted-foreground">无需变更</p> : selected.actions.map((action) => (
+                {selectedActions.length === 0 ? <p className="p-4 text-sm text-muted-foreground">无需变更</p> : selectedActions.map((action) => (
                   <div key={action.id} className="flex items-start justify-between gap-3 p-3">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -483,9 +485,9 @@ export default function StrategyPage() {
                 ))}
               </div>
             </section>
-            <section><h3 className="mb-2 text-sm font-semibold">压力场景</h3><div className="overflow-x-auto rounded-md border border-border"><Table><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>场景</TableHead><TableHead>毛利率</TableHead><TableHead>结果</TableHead></TableRow></TableHeader><TableBody>{selected.scenarios.map((scenario) => <TableRow key={scenario.id}><TableCell>{scenario.scope_id}</TableCell><TableCell>{scenario.scenario_code}</TableCell><TableCell>{percent(scenario.margin)}</TableCell><TableCell>{scenario.passed ? <Check className="size-4 text-success" /> : <X className="size-4 text-danger" />}</TableCell></TableRow>)}</TableBody></Table></div></section>
+            <section><h3 className="mb-2 text-sm font-semibold">压力场景</h3><div className="overflow-x-auto rounded-md border border-border"><Table><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>场景</TableHead><TableHead>毛利率</TableHead><TableHead>结果</TableHead></TableRow></TableHeader><TableBody>{selectedScenarios.map((scenario) => <TableRow key={scenario.id}><TableCell>{scenario.scope_id}</TableCell><TableCell>{scenario.scenario_code}</TableCell><TableCell>{percent(scenario.margin)}</TableCell><TableCell>{scenario.passed ? <Check className="size-4 text-success" /> : <X className="size-4 text-danger" />}</TableCell></TableRow>)}</TableBody></Table></div></section>
           </div> : null}
-          {selected ? <SheetFooter className="border-t border-border"><div className="flex flex-wrap justify-end gap-2">{["ready", "approval_required"].includes(selected.status) ? <Button variant="outline" onClick={() => void approve(selected)}><Check />批准</Button> : null}{["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(selected.status) && selected.actions.some((action) => canExecuteAction(selected, action)) ? <Button onClick={() => void execute(selected)}><Play />执行全部剩余动作</Button> : null}{!["applied", "executing", "rejected", "partially_applied"].includes(selected.status) ? <Button variant="ghost" className="text-danger" onClick={() => void reject(selected)}><X />拒绝</Button> : null}</div></SheetFooter> : null}
+          {selected ? <SheetFooter className="border-t border-border"><div className="flex flex-wrap justify-end gap-2">{["ready", "approval_required"].includes(selected.status) ? <Button variant="outline" onClick={() => void approve(selected)}><Check />批准</Button> : null}{["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(selected.status) && selectedActions.some((action) => canExecuteAction(selected, action)) ? <Button onClick={() => void execute(selected)}><Play />执行全部剩余动作</Button> : null}{!["applied", "executing", "rejected", "partially_applied"].includes(selected.status) ? <Button variant="ghost" className="text-danger" onClick={() => void reject(selected)}><X />拒绝</Button> : null}</div></SheetFooter> : null}
         </SheetContent>
       </Sheet>
       <AlertDialog open={Boolean(confirmationAction)} onOpenChange={(open) => { if (!open && executingActionId === null) setConfirmationAction(null) }}>

@@ -944,9 +944,13 @@ export interface StrategyGroupSummary {
   ratio_rounding_delta?: number
   ratio_margin_delta?: number | null
   ratio_quantization_blocked?: boolean
-  passed: boolean
-  health_auto_eligible: boolean
-  channels: StrategyGroupChannel[]
+  passed?: boolean
+  health_auto_eligible?: boolean
+  blocked?: boolean
+  blocked_reason?: string
+  required_models?: string[]
+  missing_models?: string[]
+  channels?: StrategyGroupChannel[]
 }
 
 export interface StrategyPlan {

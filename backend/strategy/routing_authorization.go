@@ -21,10 +21,11 @@ type routingEndpoint struct {
 }
 
 type routingGroupTransition struct {
-	Group           string
-	CurrentPrimary  []routingEndpoint
-	ProposedPrimary []routingEndpoint
-	ScenariosPassed bool
+	Group             string
+	CurrentPrimary    []routingEndpoint
+	ProposedPrimary   []routingEndpoint
+	ScenariosPassed   bool
+	DataBlockedReason string
 }
 
 type routingTransition struct {
@@ -61,6 +62,12 @@ func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routin
 				risk:          3,
 				reason:        "scenario_failed",
 				blockedReason: "关联分组的基础压力场景未通过",
+			}
+		}
+		if group.DataBlockedReason != "" {
+			return routingAuthorization{
+				risk:   3,
+				reason: "uncertain_model_cost",
 			}
 		}
 		proposedIDs := make(map[int64]struct{}, len(group.ProposedPrimary))

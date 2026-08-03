@@ -519,19 +519,22 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 			if s.log != nil {
 				s.log.Warn("health active backfill probe failed", "target_id", outcome.target.ID, "err", outcome.err)
 			}
-			if outcome.probe == nil {
-				outcome.probe = &connector.HealthProbeResult{StartedAt: now}
+			if len(outcome.probes) == 0 {
+				outcome.probes = append(outcome.probes, &connector.HealthProbeResult{StartedAt: now})
 			}
-			outcome.probe.Success = false
-			if strings.TrimSpace(outcome.probe.ErrorMessage) == "" {
-				outcome.probe.ErrorMessage = outcome.err.Error()
+			lastProbe := outcome.probes[len(outcome.probes)-1]
+			lastProbe.Success = false
+			if strings.TrimSpace(lastProbe.ErrorMessage) == "" {
+				lastProbe.ErrorMessage = outcome.err.Error()
 			}
 		}
-		if outcome.probe == nil {
-			continue
-		}
-		if err := s.saveBackfillObservation(outcome.target, outcome.probe); err != nil {
-			return err
+		for _, probe := range outcome.probes {
+			if probe == nil {
+				continue
+			}
+			if err := s.saveBackfillObservation(outcome.target, probe); err != nil {
+				return err
+			}
 		}
 	}
 	return firstErr
@@ -582,7 +585,7 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 
 type backfillProbeOutcome struct {
 	target storage.HealthTarget
-	probe  *connector.HealthProbeResult
+	probes []*connector.HealthProbeResult
 	err    error
 }
 
@@ -604,12 +607,12 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 					return
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, s.activeProbeTimeout(settings))
-				probe, err := s.probeWithRetry(probeCtx, target, connector.HealthProbeRequest{
+				probes, err := s.probeWithRetry(probeCtx, target, connector.HealthProbeRequest{
 					Model: target.BackfillModel, APIFormat: target.BackfillAPIFormat,
 				})
 				cancel()
 				select {
-				case results <- backfillProbeOutcome{target: target, probe: probe, err: err}:
+				case results <- backfillProbeOutcome{target: target, probes: probes, err: err}:
 				case <-ctx.Done():
 					return
 				}
@@ -690,13 +693,25 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, probe *co
 	return err
 }
 
-func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
-	var result *connector.HealthProbeResult
+func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) ([]*connector.HealthProbeResult, error) {
+	attempts := make([]*connector.HealthProbeResult, 0, probeMaxAttempts)
 	var err error
 	for attempt := 0; attempt < probeMaxAttempts; attempt++ {
-		result, err = s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+		startedAt := time.Now()
+		result, probeErr := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
+		err = probeErr
+		if result == nil && err != nil {
+			result = &connector.HealthProbeResult{
+				StartedAt:    startedAt,
+				Success:      false,
+				ErrorMessage: err.Error(),
+			}
+		}
+		if result != nil {
+			attempts = append(attempts, result)
+		}
 		if err != nil || result == nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
-			return result, err
+			return attempts, err
 		}
 		delay := 300 * time.Millisecond
 		if attempt > 0 {
@@ -706,11 +721,11 @@ func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarge
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return result, ctx.Err()
+			return attempts, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return result, err
+	return attempts, err
 }
 
 func retryableProbeFailure(result *connector.HealthProbeResult) bool {
@@ -955,6 +970,9 @@ func rawHealthDecision(observations []storage.HealthObservation, metrics Metrics
 	}
 	if metrics.TTFTP95MS != nil && *metrics.TTFTP95MS >= policy.Degraded.TTFTEnterMS {
 		return healthDecision{state: storage.HealthStateDegraded, reason: "首字延迟 P95 达到降级阈值"}
+	}
+	if metrics.FailureCount > 0 && metrics.SuccessCount == 0 {
+		return healthDecision{state: storage.HealthStateUnknown, reason: "仅有失败样本，尚不足以判定渠道健康", immediate: true}
 	}
 	return healthDecision{state: storage.HealthStateHealthy, reason: "近期请求表现正常"}
 }

@@ -16,19 +16,33 @@ import (
 )
 
 type candidateInfo struct {
-	channel        downstream.RemoteChannel
-	costRate       float64
-	costBase       float64
-	confidence     string
-	currentPrimary bool
-	healthState    storage.HealthState
-	healthReason   string
-	healthRank     int
-	healthWeight   float64
-	healthMaxShare float64
-	healthRisk     int
-	healthAuto     bool
-	healthBlocked  string
+	channel          downstream.RemoteChannel
+	costRate         float64
+	costBase         float64
+	supportedModels  map[string]struct{}
+	modelCostBases   map[string]float64
+	modelConfidences map[string]string
+	confidence       string
+	currentPrimary   bool
+	healthState      storage.HealthState
+	healthReason     string
+	healthRank       int
+	healthWeight     float64
+	healthMaxShare   float64
+	healthRisk       int
+	healthAuto       bool
+	healthBlocked    string
+}
+
+type groupCandidateResult struct {
+	candidates              []candidateInfo
+	healthExcluded          int
+	enabledChannels         int
+	boundChannels           int
+	costedChannels          int
+	capabilityMissingModels []string
+	staticMissingModels     []string
+	eligibleMissingModels   []string
 }
 
 type controlProposal struct {
@@ -68,6 +82,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	scenarioRows := []storage.StrategyScenarioResult{}
 	groupSummaries := []map[string]any{}
 	weightedMargin, weightedRevenue := 0.0, 0.0
+	totalRevenue, modeledRevenue := 0.0, 0.0
+	scenarioCoverageComplete := true
 	var worstMargin *float64
 	planConfidence := "high"
 
@@ -98,15 +114,33 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if !hasCurrentChannelForGroup(state.Channels, group) {
 			continue
 		}
+		totalRevenue += aggregate24.Revenue
 		requiredModels := modelsFromFacts(rows24)
 		currentMaxPriority := maxPriorityForGroup(state.Channels, group)
-		candidates, healthExcluded := s.candidatesForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, rows24, healthSignals)
+		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, rows24, healthSignals)
+		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
-			reason, blocked := "no_cost_candidate", "没有同时具备绑定、模型覆盖和成本数据的启用渠道"
-			if healthExcluded > 0 {
-				reason, blocked = "no_healthy_candidate", "健康状态不允许任何渠道参与自动策略"
+			reason, blocked := candidateBlockedReason(candidateResult)
+			impact := map[string]any{
+				"current_margin":            *currentMargin,
+				"required_models":           sortedModelKeys(requiredModels),
+				"missing_models":            candidateResult.eligibleMissingModels,
+				"capability_missing_models": candidateResult.capabilityMissingModels,
+				"static_missing_models":     candidateResult.staticMissingModels,
+				"enabled_channel_count":     candidateResult.enabledChannels,
+				"bound_channel_count":       candidateResult.boundChannels,
+				"costed_channel_count":      candidateResult.costedChannels,
+				"health_excluded":           candidateResult.healthExcluded,
 			}
-			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, reason: reason, blockedReason: blocked, impact: map[string]any{"current_margin": *currentMargin, "health_excluded": healthExcluded}})
+			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, reason: reason, blockedReason: blocked, impact: impact})
+			groupSummaries = append(groupSummaries, map[string]any{
+				"group": group, "confidence": confidence, "current_margin": *currentMargin,
+				"current_ratio": currentRatio, "blocked": true, "blocked_reason": blocked,
+				"required_models": sortedModelKeys(requiredModels), "missing_models": candidateResult.eligibleMissingModels,
+			})
+			weightedMargin += aggregate24.Revenue * *currentMargin
+			weightedRevenue += aggregate24.Revenue
+			scenarioCoverageComplete = false
 			continue
 		}
 
@@ -123,28 +157,28 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if minimumCount < 1 {
 			minimumCount = 1
 		}
-		selectedRaw := make([]optimizer.Candidate, 0, len(candidates))
+		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount)
+		selectedRaw := make([]optimizer.Candidate, 0, len(selectedCandidates))
 		candidateByID := map[int64]candidateInfo{}
 		for _, candidate := range candidates {
 			candidateByID[candidate.channel.ID] = candidate
+		}
+		for _, candidate := range selectedCandidates {
 			selectedRaw = append(selectedRaw, optimizer.Candidate{ID: candidate.channel.ID, CostRate: candidate.costRate, CurrentPrimary: candidate.currentPrimary, HealthRank: candidate.healthRank, ScoreWeight: candidate.healthWeight, MaxShare: candidate.healthMaxShare})
 		}
-		selectedRaw = optimizer.Cheapest(selectedRaw, minimumCount)
 		allocation := optimizer.Allocate(selectedRaw, policy.MaxPrimaryShare)
-		weightedCostBase := 0.0
-		routes := make([]simulator.Route, 0, len(selectedRaw))
+		routes, modelRoutes, routesByModel := modelAwareRoutes(selectedCandidates, allocation.Weights, rows24, requiredModels)
+		weightedCostBase := routeWeightedCost(routes)
 		selectedIDs := map[int64]struct{}{}
 		for _, selected := range selectedRaw {
-			candidate := candidateByID[selected.ID]
-			share := allocation.Shares[selected.ID]
-			weightedCostBase += share * candidate.costBase
-			routes = append(routes, simulator.Route{ChannelID: selected.ID, Share: share, CostBase: candidate.costBase})
 			selectedIDs[selected.ID] = struct{}{}
 		}
+		modeledRevenue += aggregate24.Revenue
 
 		healthAutoEligible := true
 		healthRisk := 1
 		healthBlockedReason := ""
+		modelDataBlockedReason := ""
 		for _, selected := range selectedRaw {
 			candidate := candidateByID[selected.ID]
 			healthAutoEligible = healthAutoEligible && candidate.healthAuto
@@ -153,6 +187,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 			if candidate.healthBlocked != "" && healthBlockedReason == "" {
 				healthBlockedReason = candidate.healthBlocked
+			}
+		}
+		if dataBlock := modelCostConfidenceBlock(selectedCandidates, requiredModels); dataBlock != "" {
+			modelDataBlockedReason = dataBlock
+			healthAutoEligible = false
+			if healthRisk < 3 {
+				healthRisk = 3
 			}
 		}
 		currentRouteResults := simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
@@ -171,12 +212,16 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		})
 		minimumRatio := currentRatio * (1 - policy.MaxLowerPct)
 		maximumRatio := currentRatio * (1 + policy.MaxRaisePct)
-		proposedRatio, results := selectRatioCandidate(rawProposedRatio, currentRatio, minimumRatio, maximumRatio, ratioPrecision, routes, policy.HardFloor, policy.MaxPrimaryShare)
+		proposedRatio, results := selectModelSafeRatioCandidate(rawProposedRatio, currentRatio, minimumRatio, maximumRatio, ratioPrecision, routes, routesByModel, policy.HardFloor, policy.MaxPrimaryShare)
 		rawResults := simulator.Evaluate(routes, rawProposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		rawProposedMargin := rawResults[0].Margin
 		rawWorstMargin := simulator.WorstMargin(rawResults)
 		groupWorst := simulator.WorstMargin(results)
-		passed := true
+		modelScenarios, modelWorst, modelsPassed := evaluateModelScenarios(routesByModel, proposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
+		rawModelWorst := modelRoutesWorstMargin(routesByModel, rawProposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
+		groupWorst = lowerMargin(groupWorst, modelWorst)
+		rawWorstMargin = lowerMargin(rawWorstMargin, rawModelWorst)
+		passed := modelsPassed
 		for _, result := range results {
 			if !result.Passed {
 				passed = false
@@ -207,7 +252,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			})
 		}
 		routingGroups[group] = routingGroupTransition{
-			Group: group, CurrentPrimary: currentPrimary, ProposedPrimary: proposedPrimary, ScenariosPassed: passed,
+			Group: group, CurrentPrimary: currentPrimary, ProposedPrimary: proposedPrimary,
+			ScenariosPassed: passed, DataBlockedReason: modelDataBlockedReason,
 		}
 		if groupWorst != nil && (worstMargin == nil || *groupWorst < *worstMargin) {
 			value := *groupWorst
@@ -221,6 +267,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 
 		impact := map[string]any{
 			"group": group, "current_margin": *currentMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
+			"model_routes":         modelRoutes,
+			"model_scenarios":      modelScenarios,
+			"model_data_warning":   modelDataBlockedReason,
 			"current_route_margin": currentRouteMargin,
 			"current_ratio":        currentRatio, "raw_proposed_ratio": rawProposedRatio, "proposed_ratio": proposedRatio,
 			"ratio_precision": ratioPrecision, "ratio_rounding_delta": proposedRatio - rawProposedRatio,
@@ -234,6 +283,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if !passed {
 			blockReason = "基础压力场景低于利润硬底线"
 			manualOverrideAllowed = false
+		} else if modelDataBlockedReason != "" && proposedRatio < currentRatio {
+			blockReason = modelDataBlockedReason
+			manualOverrideAllowed = true
 		}
 		for _, selected := range selectedRaw {
 			priorityProposals[selected.ID] = append(priorityProposals[selected.ID], controlProposal{group: group, value: currentMaxPriority, passed: passed})
@@ -274,14 +326,23 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		}
 
 		channelViews := []map[string]any{}
+		overallShares := routeSharesByChannel(routes)
 		for _, selected := range selectedRaw {
 			candidate := candidateByID[selected.ID]
-			channelViews = append(channelViews, map[string]any{"id": selected.ID, "name": candidate.channel.Name, "cost_rate": candidate.costRate, "share": allocation.Shares[selected.ID], "weight": allocation.Weights[selected.ID], "confidence": candidate.confidence, "health_state": candidate.healthState, "health_reason": candidate.healthReason, "health_weight": candidate.healthWeight, "health_max_share": candidate.healthMaxShare})
+			channelViews = append(channelViews, map[string]any{
+				"id": selected.ID, "name": candidate.channel.Name, "cost_rate": candidate.costRate,
+				"share": overallShares[selected.ID], "target_share": allocation.Shares[selected.ID], "weight": allocation.Weights[selected.ID],
+				"supported_models": sortedModelKeys(candidate.supportedModels),
+				"confidence":       candidate.confidence, "health_state": candidate.healthState, "health_reason": candidate.healthReason,
+				"health_weight": candidate.healthWeight, "health_max_share": candidate.healthMaxShare,
+			})
 		}
 		groupSummaries = append(groupSummaries, map[string]any{
 			"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
-			"current_route_margin": currentRouteMargin,
-			"raw_proposed_margin":  rawProposedMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
+			"required_models": sortedModelKeys(requiredModels), "model_routes": modelRoutes, "model_scenarios": modelScenarios,
+			"newapi_managed_models": candidateResult.eligibleMissingModels,
+			"current_route_margin":  currentRouteMargin,
+			"raw_proposed_margin":   rawProposedMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
 			"current_ratio": currentRatio, "raw_proposed_ratio": rawProposedRatio, "proposed_ratio": proposedRatio,
 			"ratio_precision": ratioPrecision, "ratio_rounding_delta": proposedRatio - rawProposedRatio,
 			"ratio_margin_delta":         pointerDelta(normalMargin, rawProposedMargin),
@@ -344,7 +405,20 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		value := weightedMargin / weightedRevenue
 		expectedMargin = &value
 	}
-	summary := map[string]any{"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked, "health_signals_used": health.used, "health_summary": map[string]any{"configured": health.configured, "healthy": health.healthy, "degraded": health.degraded, "half_open": health.halfOpen, "open": health.open, "unknown": health.unknown, "manual_off": health.manualOff}}
+	modeledRevenueCoverage := 1.0
+	if totalRevenue > 0 {
+		modeledRevenueCoverage = modeledRevenue / totalRevenue
+	}
+	if !scenarioCoverageComplete {
+		worstMargin = nil
+	}
+	summary := map[string]any{
+		"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked,
+		"modeled_revenue": modeledRevenue, "total_revenue": totalRevenue, "modeled_revenue_coverage": modeledRevenueCoverage,
+		"scenario_coverage_complete": scenarioCoverageComplete,
+		"health_signals_used":        health.used,
+		"health_summary":             map[string]any{"configured": health.configured, "healthy": health.healthy, "degraded": health.degraded, "half_open": health.halfOpen, "open": health.open, "unknown": health.unknown, "manual_off": health.manualOff},
+	}
 	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": plannerVersion, "facts24": facts24, "facts1": facts1, "health": healthSignals})
 	planDigest := digest(map[string]any{"input": inputDigest, "actions": actions, "scenarios": scenarioRows})
 	blockedReason := ""
@@ -371,13 +445,36 @@ func groupFacts(facts []storage.MarginFact) map[string][]storage.MarginFact {
 }
 
 func selectRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, hardFloor, maxPrimaryShare float64) (float64, []simulator.Result) {
+	return selectRatioCandidateWithEvaluator(raw, current, minimum, maximum, precision, func(ratio float64) ([]simulator.Result, bool) {
+		results := simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)
+		return results, scenarioResultsPassed(results)
+	})
+}
+
+func selectModelSafeRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, routesByModel map[string][]simulator.Route, hardFloor, maxPrimaryShare float64) (float64, []simulator.Result) {
+	return selectRatioCandidateWithEvaluator(raw, current, minimum, maximum, precision, func(ratio float64) ([]simulator.Result, bool) {
+		results := simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)
+		if !scenarioResultsPassed(results) {
+			return results, false
+		}
+		for _, modelRoutes := range routesByModel {
+			if !scenarioResultsPassed(simulator.Evaluate(modelRoutes, ratio, hardFloor, maxPrimaryShare)) {
+				return results, false
+			}
+		}
+		return results, true
+	})
+}
+
+func selectRatioCandidateWithEvaluator(raw, current, minimum, maximum float64, precision int, evaluate func(float64) ([]simulator.Result, bool)) (float64, []simulator.Result) {
 	if ratioEqualAtPrecision(raw, current, precision) {
-		return current, simulator.Evaluate(routes, current, hardFloor, maxPrimaryShare)
+		results, _ := evaluate(current)
+		return current, results
 	}
 	candidates := optimizer.RatioGridCandidates(raw, current, minimum, maximum, precision)
 	for _, candidate := range candidates {
-		results := simulator.Evaluate(routes, candidate, hardFloor, maxPrimaryShare)
-		if scenarioResultsPassed(results) {
+		results, passed := evaluate(candidate)
+		if passed {
 			return candidate, results
 		}
 	}
@@ -407,8 +504,8 @@ func selectRatioCandidate(raw, current, minimum, maximum float64, precision int,
 	for low <= high {
 		middle := low + (high-low)/2
 		candidate := float64(middle) / scale
-		results := simulator.Evaluate(routes, candidate, hardFloor, maxPrimaryShare)
-		if scenarioResultsPassed(results) {
+		results, passed := evaluate(candidate)
+		if passed {
 			selectedResults = results
 			high = middle - 1
 		} else {
@@ -418,7 +515,8 @@ func selectRatioCandidate(raw, current, minimum, maximum float64, precision int,
 	if selectedResults != nil {
 		return float64(low) / scale, selectedResults
 	}
-	return current, simulator.Evaluate(routes, current, hardFloor, maxPrimaryShare)
+	results, _ := evaluate(current)
+	return current, results
 }
 
 func scenarioResultsPassed(results []simulator.Result) bool {
@@ -475,23 +573,64 @@ func hasCurrentChannelForGroup(channels []downstream.RemoteChannel, group string
 }
 
 func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth) ([]candidateInfo, int) {
+	result := s.candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals)
+	return result.candidates, result.healthExcluded
+}
+
+func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth) groupCandidateResult {
 	factsByChannel := map[int64][]storage.MarginFact{}
+	factsByChannelModel := map[int64]map[string][]storage.MarginFact{}
 	for _, fact := range facts {
 		factsByChannel[fact.DownstreamChannelID] = append(factsByChannel[fact.DownstreamChannelID], fact)
-	}
-	out := []candidateInfo{}
-	healthExcluded := 0
-	base := []candidateInfo{}
-	for _, channel := range channels {
-		if channel.Status != 1 || channel.Binding == nil || !contains(channel.Groups, group) || !supportsModels(channel, requiredModels) {
+		model := strings.TrimSpace(fact.ModelName)
+		if model == "" {
 			continue
 		}
+		if factsByChannelModel[fact.DownstreamChannelID] == nil {
+			factsByChannelModel[fact.DownstreamChannelID] = map[string][]storage.MarginFact{}
+		}
+		factsByChannelModel[fact.DownstreamChannelID][model] = append(factsByChannelModel[fact.DownstreamChannelID][model], fact)
+	}
+	result := groupCandidateResult{}
+	staticCandidates := []candidateInfo{}
+	capabilityCandidates := []candidateInfo{}
+	base := []candidateInfo{}
+	for _, channel := range channels {
+		if channel.Status != 1 || !contains(channel.Groups, group) {
+			continue
+		}
+		result.enabledChannels++
+		if channel.Binding == nil {
+			continue
+		}
+		result.boundChannels++
+		supportedModels := supportedRequiredModels(channel, requiredModels)
+		capabilityCandidates = append(capabilityCandidates, candidateInfo{supportedModels: cloneModelSet(supportedModels)})
 		costRate, confidence, ok := s.channelCostRate(channel, currentRatio, factsByChannel[channel.ID])
 		if !ok || costRate <= 0 {
 			continue
 		}
+		result.costedChannels++
+		modelCostBases := map[string]float64{}
+		modelConfidences := map[string]string{}
+		for model := range supportedModels {
+			modelRate, modelConfidence, modelOK := s.channelCostRate(channel, currentRatio, factsByChannelModel[channel.ID][model])
+			if !modelOK || modelRate <= 0 {
+				modelCostBases[model] = costRate * currentRatio
+				modelConfidences[model] = confidence
+				continue
+			}
+			modelCostBases[model] = modelRate * currentRatio
+			modelConfidences[model] = modelConfidence
+		}
 		signal := channelHealthSignal(healthSignals, channel.ID)
-		candidate := candidateInfo{channel: channel, costRate: costRate, costBase: costRate * currentRatio, confidence: confidence, currentPrimary: channel.Priority == maxPriority, healthState: signal.state, healthReason: signal.reason}
+		candidate := candidateInfo{
+			channel: channel, costRate: costRate, costBase: costRate * currentRatio,
+			supportedModels: supportedModels, modelCostBases: modelCostBases, modelConfidences: modelConfidences,
+			confidence: confidence, currentPrimary: channel.Priority == maxPriority,
+			healthState: signal.state, healthReason: signal.reason,
+		}
+		staticCandidates = append(staticCandidates, candidate)
 		switch signal.state {
 		case storage.HealthStateHealthy:
 			candidate.healthRank, candidate.healthWeight, candidate.healthRisk, candidate.healthAuto = 3, 1, 1, true
@@ -506,37 +645,346 @@ func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPrio
 			candidate.healthMaxShare = 0.10
 			candidate.healthBlocked = "存在健康状态未知渠道，策略需要人工确认"
 		case storage.HealthStateOpen, storage.HealthStateManualOff:
-			healthExcluded++
+			result.healthExcluded++
 			continue
 		default:
-			healthExcluded++
+			result.healthExcluded++
 			continue
 		}
 		base = append(base, candidate)
 	}
 	hasStable := false
 	hasHalfOpen := false
+	stableModels := map[string]struct{}{}
 	for _, candidate := range base {
 		switch candidate.healthState {
 		case storage.HealthStateHealthy, storage.HealthStateDegraded:
 			hasStable = true
+			for model := range candidate.supportedModels {
+				stableModels[model] = struct{}{}
+			}
 		case storage.HealthStateHalfOpen:
 			hasHalfOpen = true
 		}
 	}
 	for _, candidate := range base {
-		if candidate.healthState == storage.HealthStateUnknown && hasStable {
+		if candidate.healthState == storage.HealthStateUnknown && hasStable && !coversModelOutside(candidate, stableModels) {
 			continue
 		}
 		if candidate.healthState == storage.HealthStateHalfOpen && !hasStable {
 			continue
 		}
-		out = append(out, candidate)
+		result.candidates = append(result.candidates, candidate)
 	}
-	if len(out) == 0 && !hasStable && !hasHalfOpen {
-		out = base
+	if len(result.candidates) == 0 && !hasStable && !hasHalfOpen {
+		result.candidates = base
 	}
-	return out, healthExcluded
+	result.capabilityMissingModels = missingModelCoverage(capabilityCandidates, requiredModels)
+	result.staticMissingModels = missingModelCoverage(staticCandidates, requiredModels)
+	result.eligibleMissingModels = missingModelCoverage(result.candidates, requiredModels)
+	return result
+}
+
+func coversModelOutside(candidate candidateInfo, covered map[string]struct{}) bool {
+	for model := range candidate.supportedModels {
+		if _, ok := covered[model]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func supportedRequiredModels(channel downstream.RemoteChannel, required map[string]struct{}) map[string]struct{} {
+	supported := map[string]struct{}{}
+	models := parseModels(channel.Models)
+	for model := range required {
+		if _, ok := models[model]; ok {
+			supported[model] = struct{}{}
+		}
+	}
+	return supported
+}
+
+func cloneModelSet(models map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(models))
+	for model := range models {
+		out[model] = struct{}{}
+	}
+	return out
+}
+
+func missingModelCoverage(candidates []candidateInfo, required map[string]struct{}) []string {
+	missing := make(map[string]struct{}, len(required))
+	for model := range required {
+		missing[model] = struct{}{}
+	}
+	for _, candidate := range candidates {
+		for model := range candidate.supportedModels {
+			delete(missing, model)
+		}
+	}
+	return sortedModelKeys(missing)
+}
+
+func sortedModelKeys(models map[string]struct{}) []string {
+	out := make([]string, 0, len(models))
+	for model := range models {
+		out = append(out, model)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func candidateBlockedReason(result groupCandidateResult) (string, string) {
+	switch {
+	case result.enabledChannels == 0:
+		return "no_enabled_candidate", "分组内没有启用渠道"
+	case result.boundChannels == 0:
+		return "no_bound_candidate", "启用渠道均未绑定有效上游 Key"
+	case result.costedChannels == 0:
+		return "no_cost_candidate", "启用且已绑定的渠道均缺少可用成本数据"
+	case result.healthExcluded > 0:
+		return "no_healthy_candidate", "健康状态不允许任何渠道参与自动策略"
+	default:
+		return "no_cost_candidate", "没有可用于规划的渠道"
+	}
+}
+
+func selectCoveringCandidates(candidates []candidateInfo, required map[string]struct{}, minimumCount int) []candidateInfo {
+	selected := make([]candidateInfo, 0, len(candidates))
+	selectedIDs := map[int64]struct{}{}
+	uncovered := make(map[string]struct{}, len(required))
+	for model := range required {
+		uncovered[model] = struct{}{}
+	}
+	for len(uncovered) > 0 {
+		best := -1
+		bestCoverage := 0
+		for index, candidate := range candidates {
+			if _, ok := selectedIDs[candidate.channel.ID]; ok {
+				continue
+			}
+			coverage := 0
+			for model := range candidate.supportedModels {
+				if _, ok := uncovered[model]; ok {
+					coverage++
+				}
+			}
+			if coverage == 0 {
+				continue
+			}
+			if best < 0 || betterCoverageCandidate(candidate, candidates[best], coverage, bestCoverage) {
+				best, bestCoverage = index, coverage
+			}
+		}
+		if best < 0 {
+			break
+		}
+		candidate := candidates[best]
+		selected = append(selected, candidate)
+		selectedIDs[candidate.channel.ID] = struct{}{}
+		for model := range candidate.supportedModels {
+			delete(uncovered, model)
+		}
+	}
+	remaining := append([]candidateInfo(nil), candidates...)
+	sort.SliceStable(remaining, func(i, j int) bool {
+		return betterCoverageCandidate(remaining[i], remaining[j], 0, 0)
+	})
+	for _, candidate := range remaining {
+		if len(selected) >= minimumCount {
+			break
+		}
+		if _, ok := selectedIDs[candidate.channel.ID]; ok {
+			continue
+		}
+		selected = append(selected, candidate)
+		selectedIDs[candidate.channel.ID] = struct{}{}
+	}
+	return selected
+}
+
+func betterCoverageCandidate(left, right candidateInfo, leftCoverage, rightCoverage int) bool {
+	if left.healthRank != right.healthRank {
+		return left.healthRank > right.healthRank
+	}
+	if leftCoverage != rightCoverage {
+		return leftCoverage > rightCoverage
+	}
+	if math.Abs(left.costRate-right.costRate) >= 1e-9 {
+		return left.costRate < right.costRate
+	}
+	if left.currentPrimary != right.currentPrimary {
+		return left.currentPrimary
+	}
+	return left.channel.ID < right.channel.ID
+}
+
+func modelAwareRoutes(selected []candidateInfo, weights map[int64]int, facts []storage.MarginFact, required map[string]struct{}) ([]simulator.Route, []map[string]any, map[string][]simulator.Route) {
+	if len(required) == 0 {
+		totalWeight := 0.0
+		for _, candidate := range selected {
+			totalWeight += float64(weights[candidate.channel.ID] + 10)
+		}
+		routes := make([]simulator.Route, 0, len(selected))
+		for _, candidate := range selected {
+			share := 0.0
+			if totalWeight > 0 {
+				share = float64(weights[candidate.channel.ID]+10) / totalWeight
+			}
+			routes = append(routes, simulator.Route{ChannelID: candidate.channel.ID, Share: share, CostBase: candidate.costBase})
+		}
+		return routes, []map[string]any{}, map[string][]simulator.Route{}
+	}
+	demand := map[string]float64{}
+	for _, fact := range facts {
+		model := strings.TrimSpace(fact.ModelName)
+		if _, ok := required[model]; !ok {
+			continue
+		}
+		value := fact.Revenue
+		if value <= 0 {
+			value = fact.ExpectedRevenue
+		}
+		if value > 0 {
+			demand[model] += value
+		}
+	}
+	totalDemand := 0.0
+	for model := range required {
+		totalDemand += demand[model]
+	}
+	if totalDemand <= 0 {
+		for model := range required {
+			demand[model] = 1
+		}
+		totalDemand = float64(len(required))
+	}
+	routes := []simulator.Route{}
+	views := make([]map[string]any, 0, len(required))
+	routesByModel := make(map[string][]simulator.Route, len(required))
+	for _, model := range sortedModelKeys(required) {
+		supporters := []candidateInfo{}
+		totalWeight := 0.0
+		for _, candidate := range selected {
+			if _, ok := candidate.supportedModels[model]; !ok {
+				continue
+			}
+			supporters = append(supporters, candidate)
+			totalWeight += float64(weights[candidate.channel.ID] + 10)
+		}
+		managedByNewAPI := len(supporters) == 0
+		if managedByNewAPI {
+			for _, candidate := range selected {
+				supporters = append(supporters, candidate)
+				totalWeight += float64(weights[candidate.channel.ID] + 10)
+			}
+		}
+		channelViews := make([]map[string]any, 0, len(supporters))
+		for _, candidate := range supporters {
+			conditionalShare := 0.0
+			if totalWeight > 0 {
+				conditionalShare = float64(weights[candidate.channel.ID]+10) / totalWeight
+			}
+			demandShare := demand[model] / totalDemand
+			costBase := candidate.modelCostBases[model]
+			if costBase <= 0 {
+				costBase = candidate.costBase
+			}
+			modelConfidence := candidate.modelConfidences[model]
+			if modelConfidence == "" {
+				modelConfidence = candidate.confidence
+			}
+			modelRoute := simulator.Route{ChannelID: candidate.channel.ID, Share: conditionalShare, CostBase: costBase}
+			routesByModel[model] = append(routesByModel[model], modelRoute)
+			routes = append(routes, simulator.Route{ChannelID: candidate.channel.ID, Share: demandShare * conditionalShare, CostBase: costBase})
+			channelViews = append(channelViews, map[string]any{
+				"id": candidate.channel.ID, "name": candidate.channel.Name,
+				"share": conditionalShare, "cost_base": costBase, "confidence": modelConfidence,
+			})
+		}
+		views = append(views, map[string]any{
+			"model": model, "demand_share": demand[model] / totalDemand,
+			"managed_by_newapi": managedByNewAPI, "channels": channelViews,
+		})
+	}
+	return routes, views, routesByModel
+}
+
+func routeWeightedCost(routes []simulator.Route) float64 {
+	total := 0.0
+	for _, route := range routes {
+		total += route.Share * route.CostBase
+	}
+	return total
+}
+
+func modelCostConfidenceBlock(selected []candidateInfo, required map[string]struct{}) string {
+	for _, model := range sortedModelKeys(required) {
+		for _, candidate := range selected {
+			if _, ok := candidate.supportedModels[model]; !ok {
+				continue
+			}
+			if candidate.modelConfidences[model] != "high" {
+				return fmt.Sprintf("渠道 %s 的模型 %s 成本仍为估算，策略需要人工确认", candidate.channel.Name, model)
+			}
+		}
+	}
+	return ""
+}
+
+func evaluateModelScenarios(routesByModel map[string][]simulator.Route, ratio, hardFloor, maxPrimaryShare float64) ([]map[string]any, *float64, bool) {
+	views := make([]map[string]any, 0, len(routesByModel))
+	passed := true
+	var worst *float64
+	models := make([]string, 0, len(routesByModel))
+	for model := range routesByModel {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	for _, model := range models {
+		results := simulator.Evaluate(routesByModel[model], ratio, hardFloor, maxPrimaryShare)
+		modelPassed := scenarioResultsPassed(results)
+		modelWorst := simulator.WorstMargin(results)
+		worst = lowerMargin(worst, modelWorst)
+		if !modelPassed {
+			passed = false
+		}
+		var normalMargin *float64
+		if len(results) > 0 {
+			normalMargin = results[0].Margin
+		}
+		views = append(views, map[string]any{
+			"model": model, "passed": modelPassed, "normal_margin": normalMargin, "worst_margin": modelWorst,
+		})
+	}
+	return views, worst, passed
+}
+
+func modelRoutesWorstMargin(routesByModel map[string][]simulator.Route, ratio, hardFloor, maxPrimaryShare float64) *float64 {
+	var worst *float64
+	for _, routes := range routesByModel {
+		worst = lowerMargin(worst, simulator.WorstMargin(simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)))
+	}
+	return worst
+}
+
+func lowerMargin(left, right *float64) *float64 {
+	if left == nil {
+		return right
+	}
+	if right == nil || *left <= *right {
+		return left
+	}
+	return right
+}
+
+func routeSharesByChannel(routes []simulator.Route) map[int64]float64 {
+	shares := map[int64]float64{}
+	for _, route := range routes {
+		shares[route.ChannelID] += route.Share
+	}
+	return shares
 }
 
 func channelHealthSignal(healthSignals map[int64]channelHealth, channelID int64) channelHealth {
@@ -788,9 +1236,13 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 		sort.Slice(channelIDs, func(i, j int) bool { return channelIDs[i] < channelIDs[j] })
 		before, after := make([]map[string]any, 0, len(channelIDs)), make([]map[string]any, 0, len(channelIDs))
 		transition := routingTransition{}
+		dataWarnings := []map[string]any{}
 		for _, group := range groups {
 			if value, ok := routingGroups[group]; ok {
 				transition.Groups = append(transition.Groups, value)
+				if value.DataBlockedReason != "" {
+					dataWarnings = append(dataWarnings, map[string]any{"group": group, "reason": value.DataBlockedReason})
+				}
 			}
 		}
 		healthTransitions := make([]map[string]any, 0, len(channelIDs))
@@ -821,6 +1273,7 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			impact: map[string]any{
 				"groups": groups, "channel_count": len(channelIDs),
 				"authorization_reason": authorization.reason, "health_transitions": healthTransitions,
+				"data_warnings": dataWarnings,
 			},
 			autoEligible: authorization.autoEligible, blockedReason: authorization.blockedReason,
 			manualOverrideAllowed: authorization.manualOverrideAllowed,

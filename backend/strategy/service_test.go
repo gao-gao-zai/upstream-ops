@@ -65,6 +65,134 @@ func openStrategyTestDB(t *testing.T) (*storage.Strategies, *storage.Margins, *s
 	return storage.NewStrategies(db), storage.NewMargins(db), storage.NewDownstreams(db), storage.NewRates(db), storage.NewChannels(db), storage.NewHealth(db)
 }
 
+func TestPlanReturnsEmptyCollectionsInsteadOfNull(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	plan := &storage.RecommendationPlan{
+		PolicyID:       1,
+		Status:         "no_change",
+		Trigger:        "test",
+		PlannerVersion: 1,
+		ObservationAt:  time.Now(),
+		ValidUntil:     time.Now().Add(30 * time.Minute),
+		BaseStateHash:  "state",
+		InputDigest:    "input",
+		PlanDigest:     "plan",
+		Confidence:     "high",
+		SummaryJSON:    `{"groups":[]}`,
+	}
+	if err := repo.CreatePlan(plan, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := (&Service{repo: repo}).Plan(plan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if string(payload["actions"]) != "[]" {
+		t.Fatalf("actions must serialize as an empty array, got %s", payload["actions"])
+	}
+	if string(payload["scenarios"]) != "[]" {
+		t.Fatalf("scenarios must serialize as an empty array, got %s", payload["scenarios"])
+	}
+}
+
+func TestPreparePlanDigestSkipsFinalizedAndExpiredPlans(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	service := &Service{repo: repo}
+	now := time.Now()
+
+	rejected := &storage.RecommendationPlan{
+		PolicyID:       1,
+		Status:         "rejected",
+		Trigger:        "test",
+		PlannerVersion: 1,
+		ObservationAt:  now.Add(-time.Minute),
+		ValidUntil:     now.Add(time.Hour),
+		BaseStateHash:  "state",
+		InputDigest:    "input",
+		PlanDigest:     "content",
+		Confidence:     "high",
+		SummaryJSON:    `{"groups":[]}`,
+	}
+	if err := repo.CreatePlan(rejected, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	replacement := *rejected
+	replacement.ID = 0
+	replacement.Status = "ready"
+	replacement.ObservationAt = now
+	replacement.ValidUntil = now.Add(time.Hour)
+	replacement.CreatedAt = time.Time{}
+	replacement.UpdatedAt = time.Time{}
+	existing, err := service.preparePlanDigest(&replacement, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if existing != nil {
+		t.Fatalf("finalized plan was reused: %#v", existing)
+	}
+	if replacement.PlanDigest == rejected.PlanDigest {
+		t.Fatal("replacement plan did not receive a derived digest")
+	}
+	if err := repo.CreatePlan(&replacement, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	sameEvaluation := *rejected
+	sameEvaluation.ID = 0
+	sameEvaluation.Status = "ready"
+	sameEvaluation.ObservationAt = now.Add(time.Minute)
+	sameEvaluation.ValidUntil = now.Add(time.Hour)
+	sameEvaluation.CreatedAt = time.Time{}
+	sameEvaluation.UpdatedAt = time.Time{}
+	existing, err = service.preparePlanDigest(&sameEvaluation, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if existing == nil || existing.ID != replacement.ID {
+		t.Fatalf("active replacement was not reused: %#v", existing)
+	}
+
+	expired := &storage.RecommendationPlan{
+		PolicyID:       1,
+		Status:         "ready",
+		Trigger:        "test",
+		PlannerVersion: 1,
+		ObservationAt:  now.Add(-time.Hour),
+		ValidUntil:     now.Add(-time.Minute),
+		BaseStateHash:  "other-state",
+		InputDigest:    "other-input",
+		PlanDigest:     "expired-content",
+		Confidence:     "high",
+		SummaryJSON:    `{"groups":[]}`,
+	}
+	if err := repo.CreatePlan(expired, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	afterExpiry := *expired
+	afterExpiry.ID = 0
+	afterExpiry.ObservationAt = now
+	afterExpiry.ValidUntil = now.Add(time.Hour)
+	afterExpiry.CreatedAt = time.Time{}
+	afterExpiry.UpdatedAt = time.Time{}
+	existing, err = service.preparePlanDigest(&afterExpiry, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if existing != nil || afterExpiry.PlanDigest == expired.PlanDigest {
+		t.Fatalf("expired plan was reused: existing=%#v digest=%q", existing, afterExpiry.PlanDigest)
+	}
+}
+
 func newBlockedExecutionFixture(t *testing.T, validUntil time.Time, baseHash string, manualOverrideAllowed bool) (*Service, *storage.Strategies, *fakeControl, uint, uint, uint) {
 	t.Helper()
 	repo, _, _, _, _, _ := openStrategyTestDB(t)
@@ -681,7 +809,7 @@ func TestCurrentGroupWithoutCandidateStillProducesNotice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(actions) != 1 || actions[0].ActionType != "notify_only" || actions[0].ReasonCode != "no_cost_candidate" {
+	if len(actions) != 1 || actions[0].ActionType != "notify_only" || actions[0].ReasonCode != "no_bound_candidate" {
 		t.Fatalf("current group notice = %#v", actions)
 	}
 }
@@ -819,4 +947,257 @@ func TestHistoricalLowMarginDoesNotRaiseWhenCurrentRouteIsHealthy(t *testing.T) 
 	if proposed, _ := group["proposed_ratio"].(float64); math.Abs(proposed-0.14) > 1e-9 {
 		t.Fatalf("proposed ratio = %f, want 0.14", proposed)
 	}
+}
+
+func TestModelCoverageCanBeSatisfiedAcrossChannels(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"mixed": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "model-a", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[0]},
+			{ID: 12, Name: "model-b", Status: 1, Models: "model-b", Priority: 10, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "mixed", ModelName: "model-a", Revenue: 90, Cost: 54, ExpectedRevenue: 90, ExpectedCost: 54, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "mixed", ModelName: "model-b", Revenue: 10, Cost: 7, ExpectedRevenue: 10, ExpectedCost: 7, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+
+	plan, actions, scenarios, err := (&Service{}).buildPlan(
+		policy,
+		state,
+		facts,
+		nil,
+		map[int64]channelHealth{
+			11: {state: storage.HealthStateHealthy, reason: "正常"},
+			12: {state: storage.HealthStateHealthy, reason: "正常"},
+		},
+		healthSummary{used: true, configured: 2, healthy: 2},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ReasonCode == "no_model_coverage" || action.ReasonCode == "no_cost_candidate" {
+			t.Fatalf("heterogeneous channel pool was blocked: %#v", action)
+		}
+	}
+	if len(scenarios) != 3 {
+		t.Fatalf("scenarios = %d, want 3", len(scenarios))
+	}
+	summary := decodeMap(plan.SummaryJSON)
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group = %#v", groups[0])
+	}
+	channels, ok := group["channels"].([]any)
+	if !ok || len(channels) != 2 {
+		t.Fatalf("selected channels = %#v, want both model providers", group["channels"])
+	}
+	modelRoutes, ok := group["model_routes"].([]any)
+	if !ok || len(modelRoutes) != 2 {
+		t.Fatalf("model routes = %#v", group["model_routes"])
+	}
+}
+
+func TestMissingModelDeclarationIsManagedByNewAPI(t *testing.T) {
+	now := time.Now()
+	binding := storage.DownstreamKeyBinding{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"mixed": 1},
+		Channels: []downstream.RemoteChannel{{
+			ID: 11, Name: "model-a-only", Status: 1, Models: "model-a", Priority: 10, Weight: 100,
+			Groups: []string{"mixed"}, Binding: &binding,
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "mixed", ModelName: "model-a", Revenue: 90, Cost: 54, ExpectedRevenue: 90, ExpectedCost: 54, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 99, DownstreamGroup: "mixed", ModelName: "model-b", Revenue: 10, Cost: 7, ExpectedRevenue: 10, ExpectedCost: 7, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+
+	plan, actions, scenarios, err := (&Service{}).buildPlan(
+		storage.DefaultStrategyPolicy(), state, facts, nil,
+		map[int64]channelHealth{11: {state: storage.HealthStateHealthy, reason: "正常"}},
+		healthSummary{used: true, configured: 1, healthy: 1}, "test", now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ReasonCode == "no_model_coverage" || action.ReasonCode == "no_model_cost" {
+			t.Fatalf("missing model declaration blocked planning: %#v", action)
+		}
+	}
+	if plan.WorstMargin == nil {
+		t.Fatal("NewAPI-managed model should still have scenario coverage")
+	}
+	if len(scenarios) != 3 {
+		t.Fatalf("scenarios = %d, want 3", len(scenarios))
+	}
+	summary := decodeMap(plan.SummaryJSON)
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group = %#v", groups[0])
+	}
+	managed, ok := group["newapi_managed_models"].([]any)
+	if !ok || len(managed) != 1 || managed[0] != "model-b" {
+		t.Fatalf("NewAPI-managed models = %#v", group["newapi_managed_models"])
+	}
+	modelRoutes, ok := group["model_routes"].([]any)
+	if !ok || len(modelRoutes) != 2 {
+		t.Fatalf("model routes = %#v", group["model_routes"])
+	}
+	modelB, ok := modelRoutes[1].(map[string]any)
+	if !ok || modelB["model"] != "model-b" || modelB["managed_by_newapi"] != true {
+		t.Fatalf("model-b route = %#v", modelRoutes[1])
+	}
+	channels, ok := modelB["channels"].([]any)
+	if !ok || len(channels) != 1 {
+		t.Fatalf("model-b fallback channels = %#v", modelB["channels"])
+	}
+}
+
+func TestDisabledHealthMonitoringIsUnknownForStrategy(t *testing.T) {
+	_, _, _, _, _, health := openStrategyTestDB(t)
+	now := time.Now()
+	if err := health.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 11, Name: "unmonitored", RemoteStatus: 1, Enabled: false,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	signals, _, err := (&Service{health: health}).healthSignals(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signals[11].state != storage.HealthStateUnknown || signals[11].reason != "渠道健康监控未启用" {
+		t.Fatalf("signal = %#v", signals[11])
+	}
+}
+
+func TestModelAwareRoutesUsePerModelDemand(t *testing.T) {
+	selected := []candidateInfo{
+		{channel: downstream.RemoteChannel{ID: 11, Name: "model-a"}, costBase: 0.4, supportedModels: map[string]struct{}{"model-a": {}}, modelCostBases: map[string]float64{"model-a": 0.4}},
+		{channel: downstream.RemoteChannel{ID: 12, Name: "model-b"}, costBase: 0.6, supportedModels: map[string]struct{}{"model-b": {}}, modelCostBases: map[string]float64{"model-b": 0.6}},
+	}
+	facts := []storage.MarginFact{
+		{ModelName: "model-a", Revenue: 90},
+		{ModelName: "model-b", Revenue: 10},
+	}
+	routes, _, _ := modelAwareRoutes(selected, map[int64]int{11: 90, 12: 90}, facts, map[string]struct{}{"model-a": {}, "model-b": {}})
+	if len(routes) != 2 || math.Abs(routes[0].Share-0.9) > 1e-9 || math.Abs(routes[1].Share-0.1) > 1e-9 {
+		t.Fatalf("routes = %#v", routes)
+	}
+	if got := routeWeightedCost(routes); math.Abs(got-0.42) > 1e-9 {
+		t.Fatalf("weighted cost = %f, want 0.42", got)
+	}
+}
+
+func TestModelScenarioPreventsAggregateMarginFromHidingLoss(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"mixed": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "profitable", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[0]},
+			{ID: 12, Name: "loss-making", Status: 1, Models: "model-b", Priority: 10, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "mixed", ModelName: "model-a", Revenue: 99, Cost: 49.5, ExpectedRevenue: 99, ExpectedCost: 49.5, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "mixed", ModelName: "model-b", Revenue: 1, Cost: 0.95, ExpectedRevenue: 1, ExpectedCost: 0.95, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+
+	_, actions, _, err := (&Service{}).buildPlan(
+		policy, state, facts, nil,
+		map[int64]channelHealth{
+			11: {state: storage.HealthStateHealthy, reason: "正常"},
+			12: {state: storage.HealthStateHealthy, reason: "正常"},
+		},
+		healthSummary{used: true, configured: 2, healthy: 2}, "test", now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ActionType == "set_group_routing" {
+			if action.ReasonCode != "scenario_failed" || action.BlockedReason == "" {
+				t.Fatalf("model loss was not blocked: %#v", action)
+			}
+			return
+		}
+	}
+	t.Fatalf("expected a blocked routing action, got %#v", actions)
+}
+
+func TestUnknownCandidateCanCoverModelMissingFromHealthyPool(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up"},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up"},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"mixed": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "healthy-a", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[0]},
+			{ID: 12, Name: "unknown-b", Status: 1, Models: "model-b", Priority: 9, Weight: 100, Groups: []string{"mixed"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "mixed", ModelName: "model-a", Revenue: 90, Cost: 54, ExpectedRevenue: 90, ExpectedCost: 54, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "mixed", ModelName: "model-b", Revenue: 10, Cost: 7, ExpectedRevenue: 10, ExpectedCost: 7, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+
+	_, actions, _, err := (&Service{}).buildPlan(
+		policy, state, facts, nil,
+		map[int64]channelHealth{
+			11: {state: storage.HealthStateHealthy, reason: "正常"},
+			12: {state: storage.HealthStateUnknown, reason: "未监控"},
+		},
+		healthSummary{used: true, configured: 2, healthy: 1, unknown: 1}, "test", now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ReasonCode == "no_healthy_candidate" {
+			t.Fatalf("unknown unique model provider was discarded: %#v", action)
+		}
+		if action.ActionType == "set_group_routing" {
+			if action.BlockedReason == "" || !action.ManualOverrideAllowed || action.AutoEligible {
+				t.Fatalf("unknown target must require manual confirmation: %#v", action)
+			}
+			return
+		}
+	}
+	t.Fatalf("expected a manual routing action, got %#v", actions)
 }

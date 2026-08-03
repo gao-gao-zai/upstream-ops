@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 5
+const plannerVersion = 7
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -241,7 +241,12 @@ func (s *Service) Plan(id uint) (*PlanDetail, error) {
 	if err != nil {
 		return nil, err
 	}
-	detail := &PlanDetail{RecommendationPlan: *plan, Summary: decodeMap(plan.SummaryJSON)}
+	detail := &PlanDetail{
+		RecommendationPlan: *plan,
+		Summary:            decodeMap(plan.SummaryJSON),
+		Actions:            make([]ActionView, 0, len(actions)),
+		Scenarios:          make([]ScenarioView, 0, len(scenarios)),
+	}
 	for _, action := range actions {
 		detail.Actions = append(detail.Actions, ActionView{RecommendationAction: action, Before: decodeMap(action.BeforeJSON), After: decodeMap(action.AfterJSON), Impact: decodeMap(action.ImpactJSON)})
 	}
@@ -294,10 +299,10 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err != nil {
 		return nil, err
 	}
-	if existing, existingErr := s.repo.PlanByDigest(plan.PlanDigest); existingErr == nil {
-		return s.Plan(existing.ID)
-	} else if !errors.Is(existingErr, gorm.ErrRecordNotFound) {
+	if existing, existingErr := s.preparePlanDigest(plan, now); existingErr != nil {
 		return nil, existingErr
+	} else if existing != nil {
+		return existing, nil
 	}
 	if err := s.repo.CreatePlan(plan, actions, scenarios); err != nil {
 		return nil, err
@@ -331,6 +336,44 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 		}
 	}
 	return detail, nil
+}
+
+func (s *Service) preparePlanDigest(plan *storage.RecommendationPlan, now time.Time) (*PlanDetail, error) {
+	contentDigest := plan.PlanDigest
+	candidateDigest := contentDigest
+	for {
+		existing, err := s.repo.PlanByDigest(candidateDigest)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			plan.PlanDigest = candidateDigest
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if reusableEvaluationPlan(existing, now) {
+			return s.Plan(existing.ID)
+		}
+		candidateDigest = digest(map[string]any{
+			"content_digest":       contentDigest,
+			"previous_plan_digest": candidateDigest,
+			"previous_plan_id":     existing.ID,
+		})
+	}
+}
+
+func reusableEvaluationPlan(plan *storage.RecommendationPlan, now time.Time) bool {
+	if plan.Status == "executing" {
+		return true
+	}
+	if !plan.ValidUntil.After(now) {
+		return false
+	}
+	switch plan.Status {
+	case "rejected", "applied", "superseded", "conflicted":
+		return false
+	default:
+		return true
+	}
 }
 
 type channelHealth struct {
@@ -376,7 +419,10 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 			signal.state, signal.reason = snapshot.State, snapshot.Reason
 		}
 		if !target.Enabled {
-			signal.state, signal.reason = storage.HealthStateManualOff, "渠道健康监控已停用"
+			// Disabling monitoring means health is unknown; it does not disable the
+			// remote channel itself. Keep it available for manual planning while
+			// preventing automatic execution.
+			signal.state, signal.reason = storage.HealthStateUnknown, "渠道健康监控未启用"
 		}
 		signals[target.DownstreamChannelID] = signal
 		summary.configured++

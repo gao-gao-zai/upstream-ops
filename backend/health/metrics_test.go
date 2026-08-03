@@ -370,7 +370,7 @@ func TestEvaluateTargetOpensAfterConsecutiveFailures(t *testing.T) {
 	}
 }
 
-func TestEvaluateTargetDoesNotOpenOnOneFailure(t *testing.T) {
+func TestEvaluateTargetDoesNotCallOneFailureHealthy(t *testing.T) {
 	now := time.Now()
 	target := storage.HealthTarget{
 		ID: 1, Enabled: true, RemoteStatus: 1, StaleAfterSeconds: 300,
@@ -379,8 +379,11 @@ func TestEvaluateTargetDoesNotOpenOnOneFailure(t *testing.T) {
 	got := evaluateTarget(target, []storage.HealthObservation{{
 		TargetID: 1, Source: "downstream", Success: false, StartedAt: now.Add(-time.Minute),
 	}}, nil, now.Add(-5*time.Minute), now)
-	if got.State != storage.HealthStateHealthy {
-		t.Fatalf("state = %s, want healthy", got.State)
+	if got.State != storage.HealthStateUnknown {
+		t.Fatalf("state = %s, want unknown", got.State)
+	}
+	if got.Reason != "仅有失败样本，尚不足以判定渠道健康" {
+		t.Fatalf("reason = %q", got.Reason)
 	}
 }
 

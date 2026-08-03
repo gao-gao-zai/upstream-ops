@@ -24,6 +24,7 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 		wantBlocked   bool
 		wantManual    bool
 		scenariosPass bool
+		dataWarning   string
 	}{
 		{
 			name:     "health failover enabled",
@@ -87,6 +88,26 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
 			wantRisk: 3, wantReason: "scenario_failed", wantBlocked: true,
 		},
+		{
+			name:          "estimated model cost requires approval",
+			policy:        storage.StrategyPolicy{AutoPriority: true},
+			current:       []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
+			proposed:      []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk:      3,
+			wantReason:    "uncertain_model_cost",
+			scenariosPass: true,
+			dataWarning:   "部分模型成本由渠道均价估算",
+		},
+		{
+			name:        "failed scenario outranks estimated model cost",
+			policy:      storage.StrategyPolicy{AutoPriority: true},
+			current:     []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
+			proposed:    []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantRisk:    3,
+			wantReason:  "scenario_failed",
+			wantBlocked: true,
+			dataWarning: "部分模型成本由渠道均价估算",
+		},
 	}
 
 	for _, test := range tests {
@@ -95,6 +116,7 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 				Groups: []routingGroupTransition{{
 					Group: "default", CurrentPrimary: test.current,
 					ProposedPrimary: test.proposed, ScenariosPassed: test.scenariosPass,
+					DataBlockedReason: test.dataWarning,
 				}},
 				Channels: []routingTransitionChannel{
 					{PriorityBefore: &priority9, PriorityAfter: &priority10},
