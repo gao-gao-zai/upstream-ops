@@ -252,12 +252,14 @@ type Overview struct {
 }
 
 type ProbeConsumption struct {
-	RequestCount     int   `json:"request_count"`
-	SuccessCount     int   `json:"success_count"`
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	CacheTokens      int64 `json:"cache_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
+	RequestCount     int     `json:"request_count"`
+	SuccessCount     int     `json:"success_count"`
+	UsageRecordCount int     `json:"usage_record_count"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	CacheTokens      int64   `json:"cache_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	ActualCost       float64 `json:"actual_cost"`
 }
 
 type ProbePlanConsumption struct {
@@ -286,6 +288,10 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	if err != nil {
 		return nil, err
 	}
+	probeUsageRows, err := s.repo.ProbeUsageRecords(start, end)
+	if err != nil {
+		return nil, err
+	}
 	plans, err := s.repo.ListProbePlans()
 	if err != nil {
 		return nil, err
@@ -305,7 +311,7 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	result := &Overview{
 		Start:            start,
 		End:              end,
-		ProbeConsumption: aggregateProbeConsumption(probeRows, plans),
+		ProbeConsumption: aggregateProbeConsumption(probeRows, probeUsageRows, plans),
 	}
 	groupRows := make(map[string]*GroupOverview)
 	groupObservations := make(map[string][]storage.HealthObservation)
@@ -445,7 +451,11 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	return result, nil
 }
 
-func aggregateProbeConsumption(rows []storage.HealthObservation, plans []storage.HealthProbePlan) ProbeConsumptionOverview {
+func aggregateProbeConsumption(
+	rows []storage.HealthObservation,
+	usageRows []storage.HealthProbeUsageRecord,
+	plans []storage.HealthProbePlan,
+) ProbeConsumptionOverview {
 	planNames := make(map[uint]string, len(plans))
 	for _, plan := range plans {
 		planNames[plan.ID] = plan.Name
@@ -495,6 +505,27 @@ func aggregateProbeConsumption(rows []storage.HealthObservation, plans []storage
 				target.CacheTokens += *row.CacheTokens
 			}
 			target.TotalTokens = target.PromptTokens + target.CompletionTokens + target.CacheTokens
+		}
+	}
+	for _, row := range usageRows {
+		key := "unassigned"
+		name := "未归属计划"
+		if row.ProbePlanID != nil {
+			key = strconv.FormatUint(uint64(*row.ProbePlanID), 10)
+			name = strings.TrimSpace(planNames[*row.ProbePlanID])
+			if name == "" {
+				name = fmt.Sprintf("已删除计划 #%d", *row.ProbePlanID)
+			}
+		}
+		if planStats[key] == nil {
+			planStats[key] = &ProbePlanConsumption{
+				ProbePlanID: row.ProbePlanID,
+				Name:        name,
+			}
+		}
+		for _, target := range []*ProbeConsumption{&result.Total, &planStats[key].ProbeConsumption} {
+			target.UsageRecordCount++
+			target.ActualCost += row.ActualCost
 		}
 	}
 	result.Plans = make([]ProbePlanConsumption, 0, len(planStats))
@@ -773,4 +804,8 @@ func (s *Service) Transitions(targetID uint, limit int) ([]storage.HealthStateTr
 
 func (s *Service) DeleteObservationsBefore(cutoff time.Time) (int64, error) {
 	return s.repo.DeleteObservationsBefore(cutoff)
+}
+
+func (s *Service) DeleteProbeUsageBefore(cutoff time.Time) (int64, error) {
+	return s.repo.DeleteProbeUsageBefore(cutoff)
 }

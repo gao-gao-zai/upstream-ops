@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -57,10 +58,25 @@ type healthSettingsInput struct {
 type healthProbePlanInput struct {
 	Name              string `json:"name"`
 	Enabled           bool   `json:"enabled"`
+	ProbeOnly         bool   `json:"probe_only"`
 	UpstreamChannelID uint   `json:"upstream_channel_id"`
 	UpstreamKeyID     int64  `json:"upstream_key_id"`
 	Model             string `json:"model"`
 	APIFormat         string `json:"api_format"`
+}
+
+type healthProbeKeyInput struct {
+	ChannelID   uint   `json:"channel_id" binding:"required"`
+	SourceKeyID int64  `json:"source_key_id"`
+	Name        string `json:"name"`
+}
+
+type healthProbeSource struct {
+	ChannelID   uint                `json:"channel_id"`
+	ChannelName string              `json:"channel_name"`
+	ChannelType storage.ChannelType `json:"channel_type"`
+	Keys        []connector.APIKey  `json:"keys"`
+	Error       string              `json:"error,omitempty"`
 }
 
 func prepareHealthSettings(settings *storage.HealthSettings) {
@@ -217,19 +233,134 @@ func buildHealthProbePlan(input healthProbePlanInput, targets []storage.HealthTa
 		if target.RetiredAt == nil &&
 			target.UpstreamChannelID == input.UpstreamChannelID &&
 			target.UpstreamKeyID == input.UpstreamKeyID {
-			return storage.HealthProbePlan{
-				Name:                name,
-				Enabled:             input.Enabled,
-				UpstreamChannelID:   input.UpstreamChannelID,
-				UpstreamChannelName: target.UpstreamChannelName,
-				UpstreamKeyID:       input.UpstreamKeyID,
-				UpstreamKeyName:     target.UpstreamKeyName,
-				Model:               model,
-				APIFormat:           apiFormat,
-			}, nil
+			return buildHealthProbePlanSnapshot(input, target.UpstreamChannelName, target.UpstreamKeyName), nil
 		}
 	}
 	return storage.HealthProbePlan{}, errors.New("选择的上游渠道和 API Key 已不可用")
+}
+
+func buildHealthProbePlanSnapshot(input healthProbePlanInput, channelName, keyName string) storage.HealthProbePlan {
+	return storage.HealthProbePlan{
+		Name:                strings.TrimSpace(input.Name),
+		Enabled:             input.Enabled,
+		ProbeOnly:           input.ProbeOnly,
+		UpstreamChannelID:   input.UpstreamChannelID,
+		UpstreamChannelName: strings.TrimSpace(channelName),
+		UpstreamKeyID:       input.UpstreamKeyID,
+		UpstreamKeyName:     strings.TrimSpace(keyName),
+		Model:               strings.TrimSpace(input.Model),
+		APIFormat:           strings.TrimSpace(input.APIFormat),
+	}
+}
+
+func healthProbeKeyUsable(key *connector.APIKey) bool {
+	if key == nil {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(key.Status))
+	return status == "" || status == "active"
+}
+
+func resolveHealthProbeSource(
+	ctx context.Context,
+	d *Deps,
+	channelID uint,
+	keyID int64,
+) (string, string, error) {
+	if channelID == 0 || keyID <= 0 {
+		return "", "", errors.New("必须选择上游渠道和 API Key")
+	}
+	channel, err := d.Channels.FindByID(channelID)
+	if err != nil {
+		return "", "", fmt.Errorf("上游渠道不存在: %w", err)
+	}
+	key, err := d.ChannelSvc.FindAPIKey(ctx, channelID, keyID)
+	if err != nil {
+		return "", "", err
+	}
+	if !healthProbeKeyUsable(key) {
+		return "", "", errors.New("选择的上游 API Key 未启用")
+	}
+	return channel.Name, key.Name, nil
+}
+
+func validateProbeOnlyKeyBinding(d *Deps, channelID uint, keyID int64, probeOnly bool) error {
+	if !probeOnly || d.DB == nil {
+		return nil
+	}
+	var binding storage.DownstreamKeyBinding
+	err := d.DB.Where("upstream_channel_id = ? AND upstream_key_id = ?", channelID, keyID).
+		First(&binding).Error
+	if err == nil {
+		return errors.New("该 API Key 已绑定业务渠道，不能标记为专用探测 Key")
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	return nil
+}
+
+func listHealthProbeSources(c *gin.Context, d *Deps) {
+	channels, err := d.Channels.List()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+	sources := make([]healthProbeSource, 0, len(channels))
+	for _, channel := range channels {
+		source := healthProbeSource{
+			ChannelID: channel.ID, ChannelName: channel.Name, ChannelType: channel.Type,
+			Keys: []connector.APIKey{},
+		}
+		for page := 1; ; page++ {
+			keys, listErr := d.ChannelSvc.ListAPIKeys(c.Request.Context(), channel.ID, connector.APIKeyQuery{Page: page, PageSize: 100})
+			if listErr != nil {
+				source.Error = listErr.Error()
+				break
+			}
+			if keys == nil {
+				break
+			}
+			source.Keys = append(source.Keys, keys.Items...)
+			if len(keys.Items) == 0 || page >= keys.Pages || int64(page*keys.PageSize) >= keys.Total {
+				break
+			}
+		}
+		sources = append(sources, source)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": sources})
+}
+
+func createHealthProbeKey(c *gin.Context, d *Deps) {
+	var input healthProbeKeyInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		name = fmt.Sprintf("health-probe-%s", time.Now().Format("20060102-150405"))
+	}
+	request := connector.APIKeyCreateRequest{Name: name}
+	if input.SourceKeyID > 0 {
+		source, err := d.ChannelSvc.FindAPIKey(c.Request.Context(), input.ChannelID, input.SourceKeyID)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		if !healthProbeKeyUsable(source) {
+			fail(c, http.StatusBadRequest, errors.New("源 API Key 未启用"))
+			return
+		}
+		request.Group = source.Group
+		request.GroupID = source.GroupID
+	}
+	key, err := d.ChannelSvc.CreateAPIKey(c.Request.Context(), input.ChannelID, request)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": key})
 }
 
 type healthProbeGroupConfig struct {
@@ -349,22 +480,26 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
 	})
+	h.GET("/probe-sources", func(c *gin.Context) { listHealthProbeSources(c, d) })
+	h.POST("/probe-keys", func(c *gin.Context) { createHealthProbeKey(c, d) })
 	h.POST("/probe-plans", func(c *gin.Context) {
 		var input healthProbePlanInput
 		if err := c.ShouldBindJSON(&input); err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		targets, err := d.HealthSvc.Targets(false)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, err)
-			return
-		}
-		plan, err := buildHealthProbePlan(input, targets)
+		plan := buildHealthProbePlanSnapshot(input, "", "")
+		channelName, keyName, err := resolveHealthProbeSource(c.Request.Context(), d, input.UpstreamChannelID, input.UpstreamKeyID)
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
+		if err := validateProbeOnlyKeyBinding(d, input.UpstreamChannelID, input.UpstreamKeyID, input.ProbeOnly); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		plan.UpstreamChannelName = channelName
+		plan.UpstreamKeyName = keyName
 		created, err := d.HealthSvc.CreateProbePlan(plan)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
@@ -383,16 +518,18 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		targets, err := d.HealthSvc.Targets(false)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, err)
-			return
-		}
-		plan, err := buildHealthProbePlan(input, targets)
+		plan := buildHealthProbePlanSnapshot(input, "", "")
+		channelName, keyName, err := resolveHealthProbeSource(c.Request.Context(), d, input.UpstreamChannelID, input.UpstreamKeyID)
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
+		if err := validateProbeOnlyKeyBinding(d, input.UpstreamChannelID, input.UpstreamKeyID, input.ProbeOnly); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		plan.UpstreamChannelName = channelName
+		plan.UpstreamKeyName = keyName
 		plan.ID = uint(id)
 		updated, err := d.HealthSvc.UpdateProbePlan(plan)
 		if err != nil {
@@ -526,6 +663,13 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 	})
 	h.POST("/collect", func(c *gin.Context) {
 		if err := d.HealthSvc.CollectNow(c.Request.Context()); err != nil {
+			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"collected": true}})
+	})
+	h.POST("/probe-usage/collect", func(c *gin.Context) {
+		if err := d.HealthSvc.CollectProbeUsage(c.Request.Context()); err != nil {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}

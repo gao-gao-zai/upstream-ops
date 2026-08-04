@@ -117,15 +117,16 @@ type ExternalAPIConfig struct {
 }
 
 type SchedulerConfig struct {
-	BalanceCron         string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
-	RateCron            string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
-	HealthCollectCron   string          `mapstructure:"healthCollectCron" yaml:"healthCollectCron" json:"healthCollectCron"`
-	MarginCollectCron   string          `mapstructure:"marginCollectCron" yaml:"marginCollectCron" json:"marginCollectCron"`
-	MarginSettleCron    string          `mapstructure:"marginSettleCron" yaml:"marginSettleCron" json:"marginSettleCron"`
-	MarginReconcileCron string          `mapstructure:"marginReconcileCron" yaml:"marginReconcileCron" json:"marginReconcileCron"`
-	StrategyCron        string          `mapstructure:"strategyCron" yaml:"strategyCron" json:"strategyCron"`
-	Concurrency         int             `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
-	Retention           RetentionConfig `mapstructure:"retention" yaml:"retention" json:"retention"`
+	BalanceCron          string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
+	RateCron             string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
+	HealthCollectCron    string          `mapstructure:"healthCollectCron" yaml:"healthCollectCron" json:"healthCollectCron"`
+	HealthProbeUsageCron string          `mapstructure:"healthProbeUsageCron" yaml:"healthProbeUsageCron" json:"healthProbeUsageCron"`
+	MarginCollectCron    string          `mapstructure:"marginCollectCron" yaml:"marginCollectCron" json:"marginCollectCron"`
+	MarginSettleCron     string          `mapstructure:"marginSettleCron" yaml:"marginSettleCron" json:"marginSettleCron"`
+	MarginReconcileCron  string          `mapstructure:"marginReconcileCron" yaml:"marginReconcileCron" json:"marginReconcileCron"`
+	StrategyCron         string          `mapstructure:"strategyCron" yaml:"strategyCron" json:"strategyCron"`
+	Concurrency          int             `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
+	Retention            RetentionConfig `mapstructure:"retention" yaml:"retention" json:"retention"`
 }
 
 // RetentionConfig 历史数据保留策略。
@@ -355,6 +356,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.rateCron", "13 */30 * * * *")
 	// 健康采集作为目标级轮询的最小 tick，具体渠道间隔由 health_settings 控制。
 	v.SetDefault("scheduler.healthCollectCron", "7/10 * * * * *")
+	v.SetDefault("scheduler.healthProbeUsageCron", "17 */15 * * * *")
 	v.SetDefault("scheduler.marginCollectCron", "47 */15 * * * *")
 	v.SetDefault("scheduler.marginSettleCron", "0 15 * * * *")
 	v.SetDefault("scheduler.marginReconcileCron", "0 30 0 * * *")

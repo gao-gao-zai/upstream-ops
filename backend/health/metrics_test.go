@@ -254,21 +254,26 @@ func TestAggregateProbeConsumptionDeduplicatesFanOutAndCountsRetries(t *testing.
 		},
 		{Success: true},
 	}
-	got := aggregateProbeConsumption(rows, []storage.HealthProbePlan{
+	got := aggregateProbeConsumption(rows, []storage.HealthProbeUsageRecord{
+		{ProbePlanID: &planAID, ActualCost: 0.0125},
+		{ProbePlanID: &planBID, ActualCost: 0.004},
+	}, []storage.HealthProbePlan{
 		{ID: planAID, Name: "计划 A"},
 		{ID: planBID, Name: "计划 B"},
 	})
 
 	if got.Total.RequestCount != 3 || got.Total.SuccessCount != 2 ||
 		got.Total.PromptTokens != 20 || got.Total.CompletionTokens != 7 ||
-		got.Total.CacheTokens != 1 || got.Total.TotalTokens != 28 {
+		got.Total.CacheTokens != 1 || got.Total.TotalTokens != 28 ||
+		got.Total.UsageRecordCount != 2 || math.Abs(got.Total.ActualCost-0.0165) > 0.000001 {
 		t.Fatalf("total probe consumption = %#v", got.Total)
 	}
 	if got.LegacyObservationCount != 1 || len(got.Plans) != 2 {
 		t.Fatalf("probe consumption overview = %#v", got)
 	}
 	if got.Plans[0].Name != "计划 A" || got.Plans[0].RequestCount != 2 ||
-		got.Plans[0].SuccessCount != 1 || got.Plans[0].TotalTokens != 18 {
+		got.Plans[0].SuccessCount != 1 || got.Plans[0].TotalTokens != 18 ||
+		got.Plans[0].UsageRecordCount != 1 || math.Abs(got.Plans[0].ActualCost-0.0125) > 0.000001 {
 		t.Fatalf("plan A consumption = %#v", got.Plans[0])
 	}
 	if got.Plans[1].Name != "计划 B" || got.Plans[1].RequestCount != 1 ||

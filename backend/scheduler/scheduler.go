@@ -17,23 +17,24 @@ import (
 )
 
 type Scheduler struct {
-	cfg           config.SchedulerConfig
-	log           *slog.Logger
-	cron          *cron.Cron
-	monitor       *monitor.Service
-	monLogs       *storage.MonitorLogs
-	rates         *storage.Rates
-	notifies      *storage.Notifications
-	announcements *storage.UpstreamAnnouncements
-	captchas      *storage.Captchas
-	cipher        *crypto.Cipher
-	proxy         config.ProxyConfig
-	margin        marginService
-	health        healthService
-	strategy      strategyService
-	events        eventbus.Publisher
-	eventRecords  *storage.Events
-	healthRunning atomic.Bool
+	cfg               config.SchedulerConfig
+	log               *slog.Logger
+	cron              *cron.Cron
+	monitor           *monitor.Service
+	monLogs           *storage.MonitorLogs
+	rates             *storage.Rates
+	notifies          *storage.Notifications
+	announcements     *storage.UpstreamAnnouncements
+	captchas          *storage.Captchas
+	cipher            *crypto.Cipher
+	proxy             config.ProxyConfig
+	margin            marginService
+	health            healthService
+	strategy          strategyService
+	events            eventbus.Publisher
+	eventRecords      *storage.Events
+	healthRunning     atomic.Bool
+	probeUsageRunning atomic.Bool
 }
 
 func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
@@ -69,7 +70,9 @@ type strategyService interface {
 
 type healthService interface {
 	Collect(ctx context.Context) error
+	CollectProbeUsage(ctx context.Context) error
 	DeleteObservationsBefore(cutoff time.Time) (int64, error)
+	DeleteProbeUsageBefore(cutoff time.Time) (int64, error)
 }
 
 func New(
@@ -121,6 +124,11 @@ func (s *Scheduler) Start() error {
 			return err
 		}
 	}
+	if s.health != nil && s.cfg.HealthProbeUsageCron != "" {
+		if _, err := s.cron.AddFunc(s.cfg.HealthProbeUsageCron, s.runHealthProbeUsageCollect); err != nil {
+			return err
+		}
+	}
 	if s.margin != nil && s.cfg.MarginCollectCron != "" {
 		if _, err := s.cron.AddFunc(s.cfg.MarginCollectCron, s.runMarginCollect); err != nil {
 			return err
@@ -152,6 +160,7 @@ func (s *Scheduler) Start() error {
 		"balanceCron", s.cfg.BalanceCron,
 		"rateCron", s.cfg.RateCron,
 		"healthCollectCron", s.cfg.HealthCollectCron,
+		"healthProbeUsageCron", s.cfg.HealthProbeUsageCron,
 		"marginCollectCron", s.cfg.MarginCollectCron,
 		"marginSettleCron", s.cfg.MarginSettleCron,
 		"strategyCron", s.cfg.StrategyCron,
@@ -202,6 +211,23 @@ func (s *Scheduler) runHealthCollect() {
 		return
 	}
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "渠道健康采集任务完成", Data: map[string]any{"job": "health_collect"}})
+}
+
+func (s *Scheduler) runHealthProbeUsageCollect() {
+	if !s.probeUsageRunning.CompareAndSwap(false, true) {
+		s.log.Debug("health probe usage collect skipped because previous run is still active")
+		return
+	}
+	defer s.probeUsageRunning.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	if err := s.health.CollectProbeUsage(ctx); err != nil {
+		s.log.Warn("health probe usage collect failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "探测消费采集任务失败", Data: map[string]any{"job": "health_probe_usage_collect", "error": err.Error()}})
+		return
+	}
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "探测消费采集任务完成", Data: map[string]any{"job": "health_probe_usage_collect"}})
 }
 
 func (s *Scheduler) runMarginCollect() {
@@ -332,6 +358,9 @@ func (s *Scheduler) runRetention() {
 		cutoff := now.AddDate(0, 0, -r.HealthObservationsDays)
 		if _, err := s.health.DeleteObservationsBefore(cutoff); err != nil {
 			s.log.Warn("retention health observations failed", "err", err)
+		}
+		if _, err := s.health.DeleteProbeUsageBefore(cutoff); err != nil {
+			s.log.Warn("retention health probe usage failed", "err", err)
 		}
 	}
 }

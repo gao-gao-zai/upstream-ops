@@ -142,6 +142,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&HealthProbePlan{},
 		&HealthTarget{},
 		&HealthObservation{},
+		&HealthProbeUsageRecord{},
 		&HealthSnapshot{},
 		&HealthStateTransition{},
 		&StrategyPolicy{},

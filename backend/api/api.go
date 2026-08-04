@@ -106,6 +106,7 @@ type healthService interface {
 	DeleteProbePlan(id uint) error
 	PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*healthservice.ThresholdPreview, error)
 	CollectNow(ctx context.Context) error
+	CollectProbeUsage(ctx context.Context) error
 	UpdateTargets(updates []storage.HealthTargetUpdate) error
 	TargetTrend(targetID uint, start, end time.Time) ([]healthservice.TrendPoint, error)
 	Observations(targetID uint, start, end time.Time, page, pageSize int) ([]storage.HealthObservation, int64, error)

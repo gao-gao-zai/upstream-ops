@@ -570,6 +570,7 @@ export interface HealthProbePlan {
   id: number
   name: string
   enabled: boolean
+  probe_only: boolean
   upstream_channel_id: number
   upstream_channel_name?: string
   upstream_key_id: number
@@ -578,6 +579,14 @@ export interface HealthProbePlan {
   api_format: HealthBackfillAPIFormat
   created_at: string
   updated_at: string
+}
+
+export interface HealthProbeSource {
+  channel_id: number
+  channel_name: string
+  channel_type: ChannelType
+  keys: ChannelAPIKey[]
+  error?: string
 }
 
 export interface HealthTarget {
@@ -726,10 +735,12 @@ export interface HealthTrendPoint {
 export interface HealthProbeConsumption {
   request_count: number
   success_count: number
+  usage_record_count: number
   prompt_tokens: number
   completion_tokens: number
   cache_tokens: number
   total_tokens: number
+  actual_cost: number
 }
 
 export interface HealthProbePlanConsumption extends HealthProbeConsumption {

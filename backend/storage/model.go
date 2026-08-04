@@ -387,6 +387,7 @@ type HealthProbePlan struct {
 	ID                  uint      `gorm:"primaryKey" json:"id"`
 	Name                string    `gorm:"size:128;not null" json:"name"`
 	Enabled             bool      `gorm:"not null;index" json:"enabled"`
+	ProbeOnly           bool      `gorm:"not null;default:false;index" json:"probe_only"`
 	UpstreamChannelID   uint      `gorm:"not null;index" json:"upstream_channel_id"`
 	UpstreamChannelName string    `gorm:"size:128" json:"upstream_channel_name,omitempty"`
 	UpstreamKeyID       int64     `gorm:"not null;index" json:"upstream_key_id"`
@@ -482,6 +483,29 @@ type HealthObservation struct {
 }
 
 func (HealthObservation) TableName() string { return "health_observations" }
+
+type HealthProbeUsageRecord struct {
+	ID                uint      `gorm:"primaryKey" json:"id"`
+	UsageKey          string    `gorm:"size:192;not null;uniqueIndex" json:"usage_key"`
+	ProbePlanID       *uint     `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
+	UpstreamChannelID uint      `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamKeyID     int64     `gorm:"not null;index" json:"upstream_key_id"`
+	UpstreamRecordID  int64     `gorm:"not null;index" json:"upstream_record_id"`
+	ModelName         string    `gorm:"size:256;index" json:"model_name,omitempty"`
+	GroupName         string    `gorm:"size:256;index" json:"group_name,omitempty"`
+	Quota             float64   `gorm:"not null" json:"quota"`
+	QuotaPerUnit      float64   `gorm:"not null" json:"quota_per_unit"`
+	ActualCost        float64   `gorm:"not null" json:"actual_cost"`
+	PromptTokens      int64     `gorm:"not null" json:"prompt_tokens"`
+	CompletionTokens  int64     `gorm:"not null" json:"completion_tokens"`
+	CacheTokens       int64     `gorm:"not null" json:"cache_tokens"`
+	UsedAt            time.Time `gorm:"not null;index" json:"used_at"`
+	CollectedAt       time.Time `gorm:"not null;index" json:"collected_at"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+func (HealthProbeUsageRecord) TableName() string { return "health_probe_usage_records" }
 
 type HealthSnapshot struct {
 	TargetID                 uint        `gorm:"primaryKey" json:"target_id"`

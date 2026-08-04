@@ -466,6 +466,7 @@ func (r *Health) UpdateProbePlan(plan HealthProbePlan) (*HealthProbePlan, error)
 	}
 	current.Name = strings.TrimSpace(plan.Name)
 	current.Enabled = plan.Enabled
+	current.ProbeOnly = plan.ProbeOnly
 	current.UpstreamChannelID = plan.UpstreamChannelID
 	current.UpstreamChannelName = strings.TrimSpace(plan.UpstreamChannelName)
 	current.UpstreamKeyID = plan.UpstreamKeyID
@@ -846,6 +847,40 @@ func (r *Health) ProbeConsumptionObservations(start, end time.Time) ([]HealthObs
 	return list, err
 }
 
+func (r *Health) UpsertProbeUsageRecords(records []HealthProbeUsageRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	return r.db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "usage_key"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"probe_plan_id",
+			"upstream_channel_id",
+			"upstream_key_id",
+			"upstream_record_id",
+			"model_name",
+			"group_name",
+			"quota",
+			"quota_per_unit",
+			"actual_cost",
+			"prompt_tokens",
+			"completion_tokens",
+			"cache_tokens",
+			"used_at",
+			"collected_at",
+			"updated_at",
+		}),
+	}).Create(&records).Error
+}
+
+func (r *Health) ProbeUsageRecords(start, end time.Time) ([]HealthProbeUsageRecord, error) {
+	var list []HealthProbeUsageRecord
+	err := r.db.Where("used_at >= ? AND used_at < ?", start, end).
+		Order("used_at ASC, id ASC").
+		Find(&list).Error
+	return list, err
+}
+
 func (r *Health) MetricObservations(targetIDs []uint, start, end time.Time) ([]HealthObservation, error) {
 	if len(targetIDs) == 0 {
 		return nil, nil
@@ -962,6 +997,11 @@ func (r *Health) Transitions(targetID uint, limit int) ([]HealthStateTransition,
 
 func (r *Health) DeleteObservationsBefore(cutoff time.Time) (int64, error) {
 	result := r.db.Where("started_at < ?", cutoff).Delete(&HealthObservation{})
+	return result.RowsAffected, result.Error
+}
+
+func (r *Health) DeleteProbeUsageBefore(cutoff time.Time) (int64, error) {
+	result := r.db.Where("used_at < ?", cutoff).Delete(&HealthProbeUsageRecord{})
 	return result.RowsAffected, result.Error
 }
 

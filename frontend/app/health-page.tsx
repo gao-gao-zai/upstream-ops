@@ -9,6 +9,7 @@ import {
   CircleHelp,
   Gauge,
   HeartPulse,
+  KeyRound,
   Layers3,
   Loader2,
   Pencil,
@@ -49,7 +50,9 @@ import type {
   HealthBackfillAPIFormat,
   HealthGroupOverview,
   HealthObservation,
+  ChannelAPIKey,
   HealthProbePlan,
+  HealthProbeSource,
   HealthSettings,
   HealthState,
   HealthTarget,
@@ -64,7 +67,7 @@ import {
   useHealthTransitions,
   useHealthTrend,
 } from "@/lib/queries"
-import { dateTime, decimal, percent, relativeTime, shortTime } from "@/lib/format"
+import { dateTime, decimal, money, percent, relativeTime, shortTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const windows = ["15m", "1h", "6h", "24h", "7d", "30d"] as const
@@ -723,7 +726,7 @@ function targetHasOverride(target: HealthTarget) {
 
 type HealthProbePlanDraft = Pick<
   HealthProbePlan,
-  "name" | "enabled" | "upstream_channel_id" | "upstream_key_id" | "model" | "api_format"
+  "name" | "enabled" | "probe_only" | "upstream_channel_id" | "upstream_key_id" | "model" | "api_format"
 >
 
 function thresholdSettingsSignature(defaults: HealthSettings["defaults"], targets: HealthTarget[]) {
@@ -750,6 +753,8 @@ function TargetSettingsSheet({
 }) {
   const [draft, setDraft] = useState<HealthTarget[]>([])
   const [plans, setPlans] = useState<HealthProbePlan[]>([])
+  const [probeSources, setProbeSources] = useState<HealthProbeSource[]>([])
+  const [probeSourcesLoading, setProbeSourcesLoading] = useState(false)
   const [defaults, setDefaults] = useState<HealthSettings["defaults"] | null>(null)
   const [saving, setSaving] = useState(false)
   const [previewing, setPreviewing] = useState(false)
@@ -775,6 +780,11 @@ function TargetSettingsSheet({
     const nextDefaults = { ...settings.defaults, thresholds: cloneThresholds(settings.defaults.thresholds) }
     setDraft(targets)
     setPlans(settings.probe_plans ?? [])
+    setProbeSourcesLoading(true)
+    apiFetch<HealthProbeSource[]>("/health/probe-sources")
+      .then(setProbeSources)
+      .catch((error) => toast.error(error instanceof Error ? error.message : "加载上游 Key 失败"))
+      .finally(() => setProbeSourcesLoading(false))
     setDefaults(nextDefaults)
     setPreview(null)
     setActiveTab("channels")
@@ -810,7 +820,21 @@ function TargetSettingsSheet({
       upstreamChannelID: number
       upstreamKeyID: number
       label: string
+      status?: string
     }>()
+    for (const source of probeSources) {
+      for (const key of source.keys) {
+        if (key.status && key.status !== "active") continue
+        const value = `${source.channel_id}:${key.id}`
+        options.set(value, {
+          value,
+          upstreamChannelID: source.channel_id,
+          upstreamKeyID: key.id,
+          label: `${source.channel_name} · ${key.name || `Key #${key.id}`}`,
+          status: key.status,
+        })
+      }
+    }
     for (const target of currentTargets) {
       if (!target.upstream_channel_id || !target.upstream_key_id) continue
       const value = `${target.upstream_channel_id}:${target.upstream_key_id}`
@@ -823,7 +847,7 @@ function TargetSettingsSheet({
       })
     }
     return Array.from(options.values())
-  }, [currentTargets])
+  }, [currentTargets, probeSources])
 
   const expandedTarget = draft.find((target) => target.id === expandedTargetID) ?? null
   const allFilteredSelected = filteredTargets.length > 0 &&
@@ -1004,6 +1028,7 @@ function TargetSettingsSheet({
     setPlanDraft({
       name: "",
       enabled: true,
+      probe_only: true,
       upstream_channel_id: source?.upstreamChannelID ?? 0,
       upstream_key_id: source?.upstreamKeyID ?? 0,
       model: "",
@@ -1016,11 +1041,46 @@ function TargetSettingsSheet({
     setPlanDraft({
       name: plan.name,
       enabled: plan.enabled,
+      probe_only: plan.probe_only,
       upstream_channel_id: plan.upstream_channel_id,
       upstream_key_id: plan.upstream_key_id,
       model: plan.model,
       api_format: plan.api_format,
     })
+  }
+
+  async function generateProbeKey() {
+    if (!planDraft?.upstream_channel_id) {
+      toast.error("请先选择上游渠道")
+      return
+    }
+    setSavingPlan(true)
+    try {
+      const name = planDraft.name.trim()
+        ? `health-probe-${planDraft.name.trim()}`
+        : undefined
+      const key = await apiFetch<ChannelAPIKey>("/health/probe-keys", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_id: planDraft.upstream_channel_id,
+          source_key_id: planDraft.upstream_key_id,
+          name,
+        }),
+      })
+      setProbeSources((items) => items.map((source) => source.channel_id === planDraft.upstream_channel_id
+        ? { ...source, keys: [...source.keys, key] }
+        : source))
+      setPlanDraft((current) => current ? {
+        ...current,
+        upstream_key_id: key.id,
+        probe_only: true,
+      } : current)
+      toast.success(`已生成专用探测 Key：${key.name}`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "生成探测 Key 失败")
+    } finally {
+      setSavingPlan(false)
+    }
   }
 
   async function savePlan() {
@@ -1285,6 +1345,7 @@ function TargetSettingsSheet({
                           <TableCell>
                             <p className="max-w-56 truncate">{plan.upstream_channel_name || `上游 #${plan.upstream_channel_id}`}</p>
                             <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">{plan.upstream_key_name || `Key #${plan.upstream_key_id}`}</p>
+                            {plan.probe_only ? <Badge variant="outline" className="mt-1 border-warning/30 bg-warning/10 text-warning">专用 Key</Badge> : null}
                           </TableCell>
                           <TableCell>
                             <p className="max-w-56 truncate">{plan.model}</p>
@@ -1333,18 +1394,32 @@ function TargetSettingsSheet({
                       </div>
                       <div className="space-y-1">
                         <Label className="text-xs">上游渠道与 API Key</Label>
-                        <Select
-                          value={`${planDraft.upstream_channel_id}:${planDraft.upstream_key_id}`}
-                          onValueChange={(value) => {
-                            const source = sourceOptions.find((item) => item.value === value)
-                            if (source) setPlanDraft({ ...planDraft, upstream_channel_id: source.upstreamChannelID, upstream_key_id: source.upstreamKeyID })
-                          }}
-                        >
-                          <SelectTrigger><SelectValue placeholder="选择实际探测来源" /></SelectTrigger>
-                          <SelectContent>
-                            {sourceOptions.map((source) => <SelectItem key={source.value} value={source.value}>{source.label}</SelectItem>)}
-                          </SelectContent>
-                        </Select>
+                        <div className="flex gap-2">
+                          <Select
+                            value={`${planDraft.upstream_channel_id}:${planDraft.upstream_key_id}`}
+                            onValueChange={(value) => {
+                              const source = sourceOptions.find((item) => item.value === value)
+                              if (source) setPlanDraft({ ...planDraft, upstream_channel_id: source.upstreamChannelID, upstream_key_id: source.upstreamKeyID })
+                            }}
+                          >
+                            <SelectTrigger className="min-w-0 flex-1"><SelectValue placeholder={probeSourcesLoading ? "正在加载上游 Key" : "选择实际探测来源"} /></SelectTrigger>
+                            <SelectContent>
+                              {sourceOptions.map((source) => <SelectItem key={source.value} value={source.value}>{source.label}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                          <Button type="button" variant="outline" size="sm" onClick={() => void generateProbeKey()} disabled={savingPlan || !planDraft.upstream_channel_id} title="在当前上游渠道生成专用探测 Key">
+                            <KeyRound className="size-4" />
+                            生成专用 Key
+                          </Button>
+                        </div>
+                        <div className="flex items-center gap-2 pt-1">
+                          <Checkbox
+                            id="probe-only"
+                            checked={planDraft.probe_only}
+                            onCheckedChange={(checked) => setPlanDraft((current) => current ? { ...current, probe_only: checked === true } : current)}
+                          />
+                          <Label htmlFor="probe-only" className="text-xs font-normal">标记为专用探测 Key，不用于业务毛利归集</Label>
+                        </div>
                       </div>
                       <div className="space-y-1">
                         <Label className="text-xs">探测模型</Label>
@@ -1617,6 +1692,7 @@ export default function HealthPage() {
   const [stateFilter, setStateFilter] = useState<HealthState | "all">("all")
   const [groupFilter, setGroupFilter] = useState("all")
   const [collecting, setCollecting] = useState(false)
+  const [collectingProbeUsage, setCollectingProbeUsage] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null)
@@ -1650,6 +1726,19 @@ export default function HealthPage() {
       toast.error(error instanceof Error ? error.message : "采集失败")
     } finally {
       setCollecting(false)
+    }
+  }
+
+  async function collectProbeUsage() {
+    setCollectingProbeUsage(true)
+    try {
+      await apiFetch("/health/probe-usage/collect", { method: "POST" })
+      await overview.refetch()
+      toast.success("探测实际消费已刷新")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "刷新探测消费失败")
+    } finally {
+      setCollectingProbeUsage(false)
     }
   }
 
@@ -1745,9 +1834,9 @@ export default function HealthPage() {
         <Metric label="实际请求数" value={(summary?.request_count ?? 0).toLocaleString("en-US")} detail={`${window} 统计窗口`} />
         <Metric label="总可用率" value={percent(summary?.availability)} detail="实际成功请求 / 实际有效请求" />
         <Metric
-          label="主动探测消耗"
-          value={tokenCount(probeConsumption?.total.total_tokens)}
-          detail={`${(probeConsumption?.total.request_count ?? 0).toLocaleString("en-US")} 次实际探测`}
+          label="探测实际消费"
+          value={money(probeConsumption?.total.actual_cost, { precise: true })}
+          detail={`${tokenCount(probeConsumption?.total.total_tokens)} Token · ${(probeConsumption?.total.request_count ?? 0).toLocaleString("en-US")} 次`}
         />
       </div>
 
@@ -1781,10 +1870,25 @@ export default function HealthPage() {
               按实际发出的主动探测请求统计，共享计划的渠道观测不会重复计费；重试按每次实际请求计入
             </p>
           </div>
-          <div className="text-right text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">{tokenCount(probeConsumption?.total.total_tokens)}</span> Token
-            <span className="mx-1">·</span>
-            {tokenCount(probeConsumption?.total.request_count)} 次请求
+          <div className="flex items-center justify-end gap-3">
+            <div className="text-right text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">{money(probeConsumption?.total.actual_cost, { precise: true })}</span>
+              <span className="mx-1">·</span>
+              {tokenCount(probeConsumption?.total.total_tokens)} Token
+              <span className="mx-1">·</span>
+              {tokenCount(probeConsumption?.total.request_count)} 次请求
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void collectProbeUsage()}
+              disabled={collectingProbeUsage}
+              title="从上游刷新探测专用 Key 的实际用量"
+            >
+              <RefreshCw className={cn("size-4", collectingProbeUsage && "animate-spin")} />
+              刷新消费
+            </Button>
           </div>
         </div>
         {probePlans.length === 0 ? (
@@ -1802,6 +1906,7 @@ export default function HealthPage() {
                   <TableHead className="text-right">Prompt</TableHead>
                   <TableHead className="text-right">Completion</TableHead>
                   <TableHead className="text-right">总 Token</TableHead>
+                  <TableHead className="text-right">实际扣费</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1813,6 +1918,7 @@ export default function HealthPage() {
                     <TableCell className="text-right tabular-nums">{tokenCount(plan.prompt_tokens)}</TableCell>
                     <TableCell className="text-right tabular-nums">{tokenCount(plan.completion_tokens)}</TableCell>
                     <TableCell className="text-right font-medium tabular-nums">{tokenCount(plan.total_tokens)}</TableCell>
+                    <TableCell className="text-right font-medium tabular-nums">{money(plan.actual_cost, { precise: true })}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>

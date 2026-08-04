@@ -216,6 +216,19 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadGateway, err)
 			return
 		}
+		if d.DB != nil {
+			var probePlan storage.HealthProbePlan
+			err := d.DB.Where("probe_only = ? AND upstream_channel_id = ? AND upstream_key_id = ?", true, upstream.ID, input.UpstreamKeyID).
+				First(&probePlan).Error
+			if err == nil {
+				fail(c, http.StatusBadRequest, errors.New("该 API Key 已配置为专用探测 Key，不能绑定业务渠道"))
+				return
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				fail(c, http.StatusInternalServerError, err)
+				return
+			}
+		}
 		plaintext, err := d.ChannelSvc.RevealAPIKey(c.Request.Context(), upstream.ID, input.UpstreamKeyID)
 		if err != nil {
 			fail(c, http.StatusBadGateway, err)

@@ -163,12 +163,14 @@ type healthChannelView struct {
 }
 
 type probeConsumptionView struct {
-	RequestCount     int   `json:"request_count"`
-	SuccessCount     int   `json:"success_count"`
-	PromptTokens     int64 `json:"prompt_tokens"`
-	CompletionTokens int64 `json:"completion_tokens"`
-	CacheTokens      int64 `json:"cache_tokens"`
-	TotalTokens      int64 `json:"total_tokens"`
+	RequestCount     int     `json:"request_count"`
+	SuccessCount     int     `json:"success_count"`
+	UsageRecordCount int     `json:"usage_record_count"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	CacheTokens      int64   `json:"cache_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	ActualCost       float64 `json:"actual_cost"`
 }
 
 type probePlanConsumptionView struct {
@@ -257,8 +259,10 @@ func makeHealthTrendViews(items []health.TrendPoint) []healthTrendPointView {
 func makeProbeConsumptionView(item health.ProbeConsumption) probeConsumptionView {
 	return probeConsumptionView{
 		RequestCount: item.RequestCount, SuccessCount: item.SuccessCount,
-		PromptTokens: item.PromptTokens, CompletionTokens: item.CompletionTokens,
+		UsageRecordCount: item.UsageRecordCount,
+		PromptTokens:     item.PromptTokens, CompletionTokens: item.CompletionTokens,
 		CacheTokens: item.CacheTokens, TotalTokens: item.TotalTokens,
+		ActualCost: item.ActualCost,
 	}
 }
 

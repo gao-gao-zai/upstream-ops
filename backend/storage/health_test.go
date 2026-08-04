@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -89,6 +90,43 @@ func TestProbeConsumptionObservationsReturnsPhysicalProbeFields(t *testing.T) {
 		got[0].PromptTokens == nil || *got[0].PromptTokens != prompt ||
 		got[0].CompletionTokens == nil || *got[0].CompletionTokens != completion {
 		t.Fatalf("probe consumption rows = %#v", got)
+	}
+}
+
+func TestProbeUsageRecordsUpsertAndQuery(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now().Truncate(time.Second)
+	planID := uint(7)
+	record := HealthProbeUsageRecord{
+		UsageKey:          "1:2:3",
+		ProbePlanID:       &planID,
+		UpstreamChannelID: 1,
+		UpstreamKeyID:     2,
+		UpstreamRecordID:  3,
+		ModelName:         "probe-model",
+		Quota:             50,
+		QuotaPerUnit:      100,
+		ActualCost:        0.5,
+		PromptTokens:      10,
+		CompletionTokens:  2,
+		UsedAt:            now,
+		CollectedAt:       now,
+	}
+	if err := repo.UpsertProbeUsageRecords([]HealthProbeUsageRecord{record}); err != nil {
+		t.Fatal(err)
+	}
+	record.ActualCost = 0.75
+	record.CompletionTokens = 4
+	if err := repo.UpsertProbeUsageRecords([]HealthProbeUsageRecord{record}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := repo.ProbeUsageRecords(now.Add(-time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || math.Abs(rows[0].ActualCost-0.75) > 0.000001 ||
+		rows[0].CompletionTokens != 4 || rows[0].ProbePlanID == nil || *rows[0].ProbePlanID != planID {
+		t.Fatalf("probe usage rows = %#v", rows)
 	}
 }
 

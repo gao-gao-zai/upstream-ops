@@ -28,7 +28,15 @@ func (s *blockingHealthService) Collect(context.Context) error {
 	return nil
 }
 
+func (s *blockingHealthService) CollectProbeUsage(context.Context) error {
+	return nil
+}
+
 func (s *blockingHealthService) DeleteObservationsBefore(time.Time) (int64, error) {
+	return 0, nil
+}
+
+func (s *blockingHealthService) DeleteProbeUsageBefore(time.Time) (int64, error) {
 	return 0, nil
 }
 
