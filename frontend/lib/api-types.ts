@@ -566,6 +566,20 @@ export type HealthBackfillAPIFormat =
   | "openai_responses"
   | "anthropic_messages"
 
+export interface HealthProbePlan {
+  id: number
+  name: string
+  enabled: boolean
+  upstream_channel_id: number
+  upstream_channel_name?: string
+  upstream_key_id: number
+  upstream_key_name?: string
+  model: string
+  api_format: HealthBackfillAPIFormat
+  created_at: string
+  updated_at: string
+}
+
 export interface HealthTarget {
   id: number
   downstream_id: number
@@ -587,9 +601,11 @@ export interface HealthTarget {
   poll_interval_seconds_override?: number | null
   threshold_overrides?: HealthThresholdPolicy | null
   effective_thresholds: HealthThresholdPolicy
+  probe_plan_id?: number | null
   auto_backfill_enabled: boolean
   backfill_model: string
   backfill_api_format: HealthBackfillAPIFormat | ""
+  backfill_probe_group: string
   downstream_groups: string[]
   upstream_channel_id: number
   upstream_channel_name?: string
@@ -623,6 +639,7 @@ export interface HealthSettings {
     policy_version: number
   }
   targets: HealthTarget[]
+  probe_plans: HealthProbePlan[]
 }
 
 export interface HealthThresholdPreviewItem {
@@ -706,6 +723,26 @@ export interface HealthTrendPoint {
   request_count: number
 }
 
+export interface HealthProbeConsumption {
+  request_count: number
+  success_count: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_tokens: number
+  total_tokens: number
+}
+
+export interface HealthProbePlanConsumption extends HealthProbeConsumption {
+  probe_plan_id?: number | null
+  name: string
+}
+
+export interface HealthProbeConsumptionOverview {
+  total: HealthProbeConsumption
+  plans: HealthProbePlanConsumption[]
+  legacy_observation_count: number
+}
+
 export interface HealthOverview {
   start: string
   end: string
@@ -722,6 +759,8 @@ export interface HealthOverview {
   groups: HealthGroupOverview[]
   channels: HealthChannelOverview[]
   trend: HealthTrendPoint[]
+  total_availability_trend: HealthTrendPoint[]
+  probe_consumption: HealthProbeConsumptionOverview
 }
 
 export interface HealthObservation {
@@ -730,6 +769,8 @@ export interface HealthObservation {
   source: "downstream" | "upstream"
   source_record_id: string
   request_id?: string
+  probe_request_id?: string
+  probe_plan_id?: number | null
   downstream_channel_id: number
   downstream_group?: string
   upstream_channel_id: number

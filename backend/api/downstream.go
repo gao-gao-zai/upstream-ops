@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/downstream"
@@ -12,6 +14,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+var downstreamKeyOptionsChannelTimeout = 10 * time.Second
 
 type downstreamInput struct {
 	Name                  string   `json:"name" binding:"required"`
@@ -153,8 +157,9 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		errorsByChannel := make(map[string]string)
 		for _, upstream := range channels {
 			const pageSize = 100
+			channelCtx, cancel := context.WithTimeout(c.Request.Context(), downstreamKeyOptionsChannelTimeout)
 			for page := 1; ; page++ {
-				result, listErr := d.ChannelSvc.ListAPIKeys(c.Request.Context(), upstream.ID, connector.APIKeyQuery{Page: page, PageSize: pageSize})
+				result, listErr := d.ChannelSvc.ListAPIKeys(channelCtx, upstream.ID, connector.APIKeyQuery{Page: page, PageSize: pageSize})
 				if listErr != nil {
 					errorsByChannel[upstream.Name] = listErr.Error()
 					break
@@ -186,6 +191,7 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 					break
 				}
 			}
+			cancel()
 		}
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"items": options, "errors": errorsByChannel}})
 	})

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -25,6 +26,8 @@ const (
 	matchWindow        = 2 * time.Minute
 	probeMaxAttempts   = 3
 )
+
+var probeRequestSequence atomic.Uint64
 
 type downstreamSource interface {
 	Get() (*storage.Downstream, error)
@@ -502,6 +505,10 @@ func mergeUpstreamRecord(observation *storage.HealthObservation, record connecto
 }
 
 func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.HealthTarget, now time.Time, settings storage.HealthSettings) error {
+	targets, err := s.applyProbePlans(targets)
+	if err != nil {
+		return err
+	}
 	dueTargets, err := s.dueBackfillTargets(ctx, targets, now, settings)
 	if err != nil || len(dueTargets) == 0 {
 		return err
@@ -517,27 +524,66 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 				firstErr = outcome.err
 			}
 			if s.log != nil {
-				s.log.Warn("health active backfill probe failed", "target_id", outcome.target.ID, "err", outcome.err)
+				s.log.Warn(
+					"health active backfill probe failed",
+					"target_id", outcome.targets[0].ID,
+					"target_count", len(outcome.targets),
+					"err", outcome.err,
+				)
 			}
 			if len(outcome.probes) == 0 {
-				outcome.probes = append(outcome.probes, &connector.HealthProbeResult{StartedAt: now})
+				continue
 			}
-			lastProbe := outcome.probes[len(outcome.probes)-1]
+			lastProbe := outcome.probes[len(outcome.probes)-1].result
 			lastProbe.Success = false
 			if strings.TrimSpace(lastProbe.ErrorMessage) == "" {
 				lastProbe.ErrorMessage = outcome.err.Error()
 			}
 		}
-		for _, probe := range outcome.probes {
-			if probe == nil {
-				continue
-			}
-			if err := s.saveBackfillObservation(outcome.target, probe); err != nil {
-				return err
+		for _, target := range outcome.targets {
+			for _, attempt := range outcome.probes {
+				if attempt.result == nil {
+					continue
+				}
+				if err := s.saveBackfillObservation(target, attempt); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return firstErr
+}
+
+func (s *Service) applyProbePlans(targets []storage.HealthTarget) ([]storage.HealthTarget, error) {
+	plans, err := s.repo.ListProbePlans()
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[uint]storage.HealthProbePlan, len(plans))
+	for _, plan := range plans {
+		byID[plan.ID] = plan
+	}
+	out := make([]storage.HealthTarget, 0, len(targets))
+	for _, target := range targets {
+		if target.ProbePlanID == nil {
+			out = append(out, target)
+			continue
+		}
+		plan, ok := byID[*target.ProbePlanID]
+		if !ok || !plan.Enabled {
+			continue
+		}
+		target.AutoBackfillEnabled = true
+		target.UpstreamChannelID = plan.UpstreamChannelID
+		target.UpstreamChannelName = plan.UpstreamChannelName
+		target.UpstreamKeyID = plan.UpstreamKeyID
+		target.UpstreamKeyName = plan.UpstreamKeyName
+		target.BackfillModel = plan.Model
+		target.BackfillAPIFormat = plan.APIFormat
+		target.BackfillProbeGroup = ""
+		out = append(out, target)
+	}
+	return out, nil
 }
 
 func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.HealthTarget, now time.Time, settings storage.HealthSettings) ([]storage.HealthTarget, error) {
@@ -583,18 +629,70 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 	return due, nil
 }
 
+type backfillProbeKey struct {
+	probePlanID       uint
+	upstreamChannelID uint
+	upstreamKeyID     int64
+	model             string
+	apiFormat         string
+	manualGroup       string
+	isolatedTargetID  uint
+}
+
+type backfillProbeGroup struct {
+	key     backfillProbeKey
+	targets []storage.HealthTarget
+}
+
+type backfillProbeAttempt struct {
+	requestID string
+	result    *connector.HealthProbeResult
+}
+
 type backfillProbeOutcome struct {
-	target storage.HealthTarget
-	probes []*connector.HealthProbeResult
-	err    error
+	targets []storage.HealthTarget
+	probes  []backfillProbeAttempt
+	err     error
+}
+
+func groupBackfillProbeTargets(targets []storage.HealthTarget) []backfillProbeGroup {
+	groups := make([]backfillProbeGroup, 0, len(targets))
+	groupIndex := make(map[backfillProbeKey]int, len(targets))
+	for _, target := range targets {
+		manualGroup := strings.TrimSpace(target.BackfillProbeGroup)
+		key := backfillProbeKey{
+			upstreamChannelID: target.UpstreamChannelID,
+			upstreamKeyID:     target.UpstreamKeyID,
+			model:             strings.TrimSpace(target.BackfillModel),
+			apiFormat:         strings.TrimSpace(target.BackfillAPIFormat),
+			manualGroup:       manualGroup,
+		}
+		if target.ProbePlanID != nil {
+			key.probePlanID = *target.ProbePlanID
+			key.manualGroup = ""
+		} else if manualGroup == "" {
+			key.isolatedTargetID = target.ID
+		}
+		if index, ok := groupIndex[key]; ok {
+			groups[index].targets = append(groups[index].targets, target)
+			continue
+		}
+		groupIndex[key] = len(groups)
+		groups = append(groups, backfillProbeGroup{
+			key:     key,
+			targets: []storage.HealthTarget{target},
+		})
+	}
+	return groups
 }
 
 func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.HealthTarget, settings storage.HealthSettings) <-chan backfillProbeOutcome {
-	results := make(chan backfillProbeOutcome, len(targets))
-	jobs := make(chan storage.HealthTarget)
+	groups := groupBackfillProbeTargets(targets)
+	results := make(chan backfillProbeOutcome, len(groups))
+	jobs := make(chan backfillProbeGroup)
 	workerCount := s.activeProbeConcurrency(settings)
-	if workerCount > len(targets) {
-		workerCount = len(targets)
+	if workerCount > len(groups) {
+		workerCount = len(groups)
 	}
 
 	var workers sync.WaitGroup
@@ -602,17 +700,18 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 	for i := 0; i < workerCount; i++ {
 		go func() {
 			defer workers.Done()
-			for target := range jobs {
+			for group := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
+				target := group.targets[0]
 				probeCtx, cancel := context.WithTimeout(ctx, s.activeProbeTimeout(settings))
 				probes, err := s.probeWithRetry(probeCtx, target, connector.HealthProbeRequest{
-					Model: target.BackfillModel, APIFormat: target.BackfillAPIFormat,
+					Model: group.key.model, APIFormat: group.key.apiFormat,
 				})
 				cancel()
 				select {
-				case results <- backfillProbeOutcome{target: target, probes: probes, err: err}:
+				case results <- backfillProbeOutcome{targets: group.targets, probes: probes, err: err}:
 				case <-ctx.Done():
 					return
 				}
@@ -622,9 +721,9 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 
 	go func() {
 		defer close(jobs)
-		for _, target := range targets {
+		for _, group := range groups {
 			select {
-			case jobs <- target:
+			case jobs <- group:
 			case <-ctx.Done():
 				return
 			}
@@ -667,7 +766,11 @@ func (s *Service) activeCollectTimeout(settings storage.HealthSettings) time.Dur
 	return time.Duration(storage.DefaultHealthCollectTimeout) * time.Second
 }
 
-func (s *Service) saveBackfillObservation(target storage.HealthTarget, probe *connector.HealthProbeResult) error {
+func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt backfillProbeAttempt) error {
+	probe := attempt.result
+	if probe == nil {
+		return nil
+	}
 	collectedAt := time.Now()
 	startedAt := probe.StartedAt
 	if startedAt.IsZero() {
@@ -675,7 +778,9 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, probe *co
 	}
 	observation := storage.HealthObservation{
 		TargetID: target.ID, Source: "upstream",
-		SourceRecordID:      fmt.Sprintf("probe:%d", startedAt.UnixNano()),
+		SourceRecordID:      fmt.Sprintf("probe:%d:%s", target.ID, attempt.requestID),
+		ProbeRequestID:      attempt.requestID,
+		ProbePlanID:         target.ProbePlanID,
 		DownstreamChannelID: target.DownstreamChannelID, UpstreamChannelID: target.UpstreamChannelID,
 		UpstreamKeyID: target.UpstreamKeyID, ChannelName: target.Name, ModelName: target.BackfillModel,
 		Success: probe.Success, StatusCode: probe.StatusCode, ErrorMessage: strings.TrimSpace(probe.ErrorMessage),
@@ -693,23 +798,29 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, probe *co
 	return err
 }
 
-func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) ([]*connector.HealthProbeResult, error) {
-	attempts := make([]*connector.HealthProbeResult, 0, probeMaxAttempts)
+func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) ([]backfillProbeAttempt, error) {
+	attempts := make([]backfillProbeAttempt, 0, probeMaxAttempts)
 	var err error
 	for attempt := 0; attempt < probeMaxAttempts; attempt++ {
 		startedAt := time.Now()
 		result, probeErr := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
 		err = probeErr
-		if result == nil && err != nil {
+		requestID := fmt.Sprintf(
+			"probe-request:%d:%d:%d:%d",
+			target.UpstreamChannelID, target.UpstreamKeyID, startedAt.UnixNano(), probeRequestSequence.Add(1),
+		)
+		if result == nil {
 			result = &connector.HealthProbeResult{
-				StartedAt:    startedAt,
-				Success:      false,
-				ErrorMessage: err.Error(),
+				StartedAt: startedAt,
+				Success:   false,
+			}
+			if err != nil {
+				result.ErrorMessage = err.Error()
+			} else {
+				result.ErrorMessage = "探测未返回结果"
 			}
 		}
-		if result != nil {
-			attempts = append(attempts, result)
-		}
+		attempts = append(attempts, backfillProbeAttempt{requestID: requestID, result: result})
 		if err != nil || result == nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
 			return attempts, err
 		}

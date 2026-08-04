@@ -1,8 +1,10 @@
 package health
 
 import (
+	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -195,8 +197,9 @@ type GroupOverview struct {
 }
 
 type SettingsView struct {
-	Defaults storage.HealthSettings `json:"defaults"`
-	Targets  []SettingsTarget       `json:"targets"`
+	Defaults   storage.HealthSettings    `json:"defaults"`
+	Targets    []SettingsTarget          `json:"targets"`
+	ProbePlans []storage.HealthProbePlan `json:"probe_plans"`
 }
 
 type SettingsTarget struct {
@@ -238,12 +241,35 @@ type OverviewSummary struct {
 }
 
 type Overview struct {
-	Start    time.Time         `json:"start"`
-	End      time.Time         `json:"end"`
-	Summary  OverviewSummary   `json:"summary"`
-	Groups   []GroupOverview   `json:"groups"`
-	Channels []ChannelOverview `json:"channels"`
-	Trend    []TrendPoint      `json:"trend"`
+	Start                  time.Time                `json:"start"`
+	End                    time.Time                `json:"end"`
+	Summary                OverviewSummary          `json:"summary"`
+	Groups                 []GroupOverview          `json:"groups"`
+	Channels               []ChannelOverview        `json:"channels"`
+	Trend                  []TrendPoint             `json:"trend"`
+	TotalAvailabilityTrend []TrendPoint             `json:"total_availability_trend"`
+	ProbeConsumption       ProbeConsumptionOverview `json:"probe_consumption"`
+}
+
+type ProbeConsumption struct {
+	RequestCount     int   `json:"request_count"`
+	SuccessCount     int   `json:"success_count"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	CacheTokens      int64 `json:"cache_tokens"`
+	TotalTokens      int64 `json:"total_tokens"`
+}
+
+type ProbePlanConsumption struct {
+	ProbePlanID *uint  `json:"probe_plan_id,omitempty"`
+	Name        string `json:"name"`
+	ProbeConsumption
+}
+
+type ProbeConsumptionOverview struct {
+	Total                  ProbeConsumption       `json:"total"`
+	Plans                  []ProbePlanConsumption `json:"plans"`
+	LegacyObservationCount int                    `json:"legacy_observation_count"`
 }
 
 func (s *Service) Overview(start, end time.Time) (*Overview, error) {
@@ -253,6 +279,14 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	}
 	ids := storage.SortedTargetIDs(targets)
 	observations, err := s.repo.OverviewObservations(ids, start, end)
+	if err != nil {
+		return nil, err
+	}
+	probeRows, err := s.repo.ProbeConsumptionObservations(start, end)
+	if err != nil {
+		return nil, err
+	}
+	plans, err := s.repo.ListProbePlans()
 	if err != nil {
 		return nil, err
 	}
@@ -268,20 +302,23 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	for _, observation := range observations {
 		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
 	}
-	result := &Overview{Start: start, End: end}
+	result := &Overview{
+		Start:            start,
+		End:              end,
+		ProbeConsumption: aggregateProbeConsumption(probeRows, plans),
+	}
 	groupRows := make(map[string]*GroupOverview)
 	groupObservations := make(map[string][]storage.HealthObservation)
 	groupIgnoredErrors := make(map[string]int)
 	groupClientErrors := make(map[string]int)
 	overall := make([]storage.HealthObservation, 0, len(observations))
-	overallIgnoredErrors := 0
-	overallClientErrors := 0
+	actualRequests := make([]storage.HealthObservation, 0, len(observations))
 	for _, target := range targets {
 		policy := target.EffectiveThresholds
 		storage.NormalizeHealthThresholdPolicy(&policy)
 		rows := preferredObservations(byTarget[target.ID], policy)
 		metrics := summarizeWithPolicy(rows, policy)
-		relevantRows, ignoredErrors, clientErrors := partitionHealthObservations(rows, policy)
+		relevantRows, _, _ := partitionHealthObservations(rows, policy)
 		channel := ChannelOverview{
 			Target: target, DownstreamGroups: healthGroupNames(target),
 			Metrics: metrics, State: storage.HealthStateUnknown,
@@ -363,8 +400,9 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 				}
 			}
 			overall = append(overall, relevantRows...)
-			overallIgnoredErrors += ignoredErrors
-			overallClientErrors += clientErrors
+			downstreamRows := filterSource(byTarget[target.ID], "downstream")
+			relevantRequests, _, _ := partitionHealthObservations(downstreamRows, policy)
+			actualRequests = append(actualRequests, relevantRequests...)
 			switch channel.State {
 			case storage.HealthStateHealthy:
 				result.Summary.Healthy++
@@ -399,13 +437,84 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	sort.Slice(result.Groups, func(i, j int) bool {
 		return result.Groups[i].Name < result.Groups[j].Name
 	})
-	overallMetrics := summarizeRelevant(overall)
-	overallMetrics.IgnoredErrorCount = overallIgnoredErrors
-	overallMetrics.ClientErrorCount = overallClientErrors
-	result.Summary.RequestCount = overallMetrics.RequestCount
-	result.Summary.Availability = overallMetrics.Availability
+	actualRequestMetrics := summarizeRelevant(actualRequests)
+	result.Summary.RequestCount = actualRequestMetrics.RequestCount
+	result.Summary.Availability = actualRequestMetrics.Availability
 	result.Trend = buildTrend(overall, start, end)
+	result.TotalAvailabilityTrend = buildTrend(actualRequests, start, end)
 	return result, nil
+}
+
+func aggregateProbeConsumption(rows []storage.HealthObservation, plans []storage.HealthProbePlan) ProbeConsumptionOverview {
+	planNames := make(map[uint]string, len(plans))
+	for _, plan := range plans {
+		planNames[plan.ID] = plan.Name
+	}
+	planStats := make(map[string]*ProbePlanConsumption)
+	seen := make(map[string]struct{}, len(rows))
+	result := ProbeConsumptionOverview{}
+	for _, row := range rows {
+		requestID := strings.TrimSpace(row.ProbeRequestID)
+		if requestID == "" {
+			result.LegacyObservationCount++
+			continue
+		}
+		if _, ok := seen[requestID]; ok {
+			continue
+		}
+		seen[requestID] = struct{}{}
+
+		key := "unassigned"
+		name := "未归属计划"
+		if row.ProbePlanID != nil {
+			key = strconv.FormatUint(uint64(*row.ProbePlanID), 10)
+			name = strings.TrimSpace(planNames[*row.ProbePlanID])
+			if name == "" {
+				name = fmt.Sprintf("已删除计划 #%d", *row.ProbePlanID)
+			}
+		}
+		if planStats[key] == nil {
+			planStats[key] = &ProbePlanConsumption{
+				ProbePlanID: row.ProbePlanID,
+				Name:        name,
+			}
+		}
+		stats := &planStats[key].ProbeConsumption
+		for _, target := range []*ProbeConsumption{&result.Total, stats} {
+			target.RequestCount++
+			if row.Success {
+				target.SuccessCount++
+			}
+			if row.PromptTokens != nil {
+				target.PromptTokens += *row.PromptTokens
+			}
+			if row.CompletionTokens != nil {
+				target.CompletionTokens += *row.CompletionTokens
+			}
+			if row.CacheTokens != nil {
+				target.CacheTokens += *row.CacheTokens
+			}
+			target.TotalTokens = target.PromptTokens + target.CompletionTokens + target.CacheTokens
+		}
+	}
+	result.Plans = make([]ProbePlanConsumption, 0, len(planStats))
+	for _, item := range planStats {
+		result.Plans = append(result.Plans, *item)
+	}
+	sort.Slice(result.Plans, func(i, j int) bool {
+		if result.Plans[i].Name == result.Plans[j].Name {
+			return probePlanConsumptionKey(result.Plans[i]) < probePlanConsumptionKey(result.Plans[j])
+		}
+		return result.Plans[i].Name < result.Plans[j].Name
+	})
+	return result
+}
+
+func probePlanConsumptionKey(item ProbePlanConsumption) uint {
+	if item.ProbePlanID == nil {
+		return 0
+	}
+	return *item.ProbePlanID
 }
 
 func healthGroupKey(name string) string {
@@ -517,6 +626,10 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 	if err != nil {
 		return nil, err
 	}
+	plans, err := s.repo.ListProbePlans()
+	if err != nil {
+		return nil, err
+	}
 	items := make([]SettingsTarget, 0, len(targets))
 	for _, target := range targets {
 		items = append(items, SettingsTarget{
@@ -524,11 +637,23 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 			DownstreamGroups: healthGroupNames(target),
 		})
 	}
-	return &SettingsView{Defaults: *defaults, Targets: items}, nil
+	return &SettingsView{Defaults: *defaults, Targets: items, ProbePlans: plans}, nil
 }
 
 func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
 	return s.repo.UpdateSettings(settings, updates)
+}
+
+func (s *Service) CreateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error) {
+	return s.repo.CreateProbePlan(plan)
+}
+
+func (s *Service) UpdateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error) {
+	return s.repo.UpdateProbePlan(plan)
+}
+
+func (s *Service) DeleteProbePlan(id uint) error {
+	return s.repo.DeleteProbePlan(id)
 }
 
 func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*ThresholdPreview, error) {

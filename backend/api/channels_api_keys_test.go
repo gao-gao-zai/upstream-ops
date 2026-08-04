@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -16,6 +17,7 @@ import (
 
 type apiKeyChannelServiceStub struct {
 	*channel.Service
+	list      func(context.Context, uint, connector.APIKeyQuery) (*connector.APIKeyPage, error)
 	page      *connector.APIKeyPage
 	groups    []connector.APIKeyGroup
 	created   *connector.APIKey
@@ -47,6 +49,9 @@ func (s *apiKeyChannelServiceStub) GetSubscriptionUsage(ctx context.Context, cha
 
 func (s *apiKeyChannelServiceStub) ListAPIKeys(ctx context.Context, channelID uint, query connector.APIKeyQuery) (*connector.APIKeyPage, error) {
 	s.lastQuery = query
+	if s.list != nil {
+		return s.list(ctx, channelID, query)
+	}
 	return s.page, nil
 }
 
@@ -120,6 +125,62 @@ func TestDownstreamBindingUsesAuthoritativeKeyMetadata(t *testing.T) {
 	if downstreamStub.key.Name != "authoritative" || downstreamStub.key.GroupName != "current" ||
 		downstreamStub.key.GroupID == nil || *downstreamStub.key.GroupID != groupID || downstreamStub.key.GroupRatio != 0.3 {
 		t.Fatalf("bound key=%#v", downstreamStub.key)
+	}
+}
+
+func TestDownstreamKeyOptionsReturnsPartialResultsAfterChannelTimeout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	for _, item := range []storage.Channel{
+		{Name: "slow", Type: storage.ChannelTypeNewAPI, SiteURL: "https://slow.example.com", Username: "u", PasswordCipher: "x"},
+		{Name: "fast", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fast.example.com", Username: "u", PasswordCipher: "x"},
+	} {
+		if err := channels.Create(&item); err != nil {
+			t.Fatalf("create channel %s: %v", item.Name, err)
+		}
+	}
+
+	previousTimeout := downstreamKeyOptionsChannelTimeout
+	downstreamKeyOptionsChannelTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { downstreamKeyOptionsChannelTimeout = previousTimeout })
+
+	stub := &apiKeyChannelServiceStub{
+		list: func(ctx context.Context, channelID uint, _ connector.APIKeyQuery) (*connector.APIKeyPage, error) {
+			if channelID == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &connector.APIKeyPage{
+				Items: []connector.APIKey{{ID: 22, Name: "available", Key: "secret", Status: "active"}},
+				Total: 1, Page: 1, PageSize: 100, Pages: 1,
+			}, nil
+		},
+	}
+	router := gin.New()
+	registerDownstream(router.Group("/api"), &Deps{DB: db, Channels: channels, ChannelSvc: stub})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/downstream/key-options", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Items  []downstreamKeyOption `json:"items"`
+			Errors map[string]string     `json:"errors"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Data.Items) != 1 || response.Data.Items[0].UpstreamChannelName != "fast" ||
+		response.Data.Items[0].Key.Key != "" {
+		t.Fatalf("items=%#v", response.Data.Items)
+	}
+	if !strings.Contains(response.Data.Errors["slow"], context.DeadlineExceeded.Error()) {
+		t.Fatalf("errors=%#v", response.Data.Errors)
 	}
 }
 

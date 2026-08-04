@@ -197,7 +197,8 @@ export default function DownstreamPage() {
   const [testing, setTesting] = useState(false)
   const [channels, setChannels] = useState<DownstreamRemoteChannel[]>([])
   const [keyOptions, setKeyOptions] = useState<DownstreamKeyOptionsResponse>({ items: [], errors: {} })
-  const [bindingsLoading, setBindingsLoading] = useState(false)
+  const [channelsLoading, setChannelsLoading] = useState(false)
+  const [keyOptionsLoading, setKeyOptionsLoading] = useState(false)
   const [selectorOpen, setSelectorOpen] = useState(false)
   const [selectedChannel, setSelectedChannel] = useState<DownstreamRemoteChannel | null>(null)
   const [selectedOptionID, setSelectedOptionID] = useState("")
@@ -240,19 +241,20 @@ export default function DownstreamPage() {
   }
 
   async function loadBindings() {
-    setBindingsLoading(true)
-    try {
-      const [remoteChannels, options] = await Promise.all([
-        apiFetch<DownstreamRemoteChannel[]>("/downstream/channels"),
-        apiFetch<DownstreamKeyOptionsResponse>("/downstream/key-options"),
-      ])
-      setChannels(remoteChannels)
-      setKeyOptions(options)
-    } catch (error) {
-      toast.error((error as Error).message || "加载渠道绑定失败")
-    } finally {
-      setBindingsLoading(false)
-    }
+    setChannelsLoading(true)
+    setKeyOptionsLoading(true)
+    const channelsRequest = apiFetch<DownstreamRemoteChannel[]>("/downstream/channels")
+      .then(setChannels)
+      .catch((error) => toast.error((error as Error).message || "加载下游渠道失败"))
+      .finally(() => setChannelsLoading(false))
+    const keyOptionsRequest = apiFetch<DownstreamKeyOptionsResponse>("/downstream/key-options")
+      .then(setKeyOptions)
+      .catch((error) => {
+        setKeyOptions({ items: [], errors: {} })
+        toast.error((error as Error).message || "加载上游 Key 失败")
+      })
+      .finally(() => setKeyOptionsLoading(false))
+    await Promise.all([channelsRequest, keyOptionsRequest])
   }
 
   useEffect(() => {
@@ -525,6 +527,7 @@ export default function DownstreamPage() {
 
   const boundCount = channels.filter((channel) => channel.binding).length
   const optionErrorCount = Object.keys(keyOptions.errors ?? {}).length
+  const bindingsLoading = channelsLoading || keyOptionsLoading
 
   return (
     <div className="mx-auto w-full max-w-6xl space-y-3">
@@ -635,8 +638,10 @@ export default function DownstreamPage() {
                 ? "先保存下游 NewAPI 实例后再绑定渠道"
                 : !item.enabled
                   ? "启用下游实例后可以读取渠道并绑定 Key"
-                  : bindingsLoading
-                    ? "正在读取渠道和 Key"
+                  : channelsLoading
+                    ? "正在读取下游渠道"
+                    : keyOptionsLoading
+                      ? `${boundCount} / ${channels.length} 个渠道已绑定 · 正在读取上游 Key`
                     : `${boundCount} / ${channels.length} 个渠道已绑定`}
               {item?.enabled && optionErrorCount > 0 ? ` · ${optionErrorCount} 个上游 Key 读取失败` : ""}
             </p>
@@ -685,7 +690,7 @@ export default function DownstreamPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {bindingsLoading && channels.length === 0 ? (
+                {channelsLoading && channels.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">
                       <Loader2 className="mx-auto size-5 animate-spin" />
@@ -934,7 +939,12 @@ export default function DownstreamPage() {
             </div>
 
             <div className="max-h-[52vh] overflow-y-auto rounded-md border border-border">
-              {groupedKeyOptions.length === 0 ? (
+              {keyOptionsLoading && keyOptions.items.length === 0 ? (
+                <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
+                  <Loader2 className="mr-2 size-4 animate-spin" />
+                  正在读取上游 Key
+                </div>
+              ) : groupedKeyOptions.length === 0 ? (
                 <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">没有匹配的 Key</div>
               ) : groupedKeyOptions.map((group) => (
                 <div key={group.key} className="border-b border-border last:border-b-0">

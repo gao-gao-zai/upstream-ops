@@ -41,6 +41,72 @@ func TestValidateHealthBackfill(t *testing.T) {
 	}
 }
 
+func TestBuildHealthProbePlanResolvesSourceSnapshots(t *testing.T) {
+	targets := []storage.HealthTarget{{
+		UpstreamChannelID: 7, UpstreamChannelName: "upstream",
+		UpstreamKeyID: 70, UpstreamKeyName: "key",
+	}}
+	plan, err := buildHealthProbePlan(healthProbePlanInput{
+		Name: " shared ", Enabled: true,
+		UpstreamChannelID: 7, UpstreamKeyID: 70,
+		Model: " probe-model ", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Name != "shared" || plan.Model != "probe-model" ||
+		plan.UpstreamChannelName != "upstream" || plan.UpstreamKeyName != "key" {
+		t.Fatalf("plan = %#v", plan)
+	}
+	if _, err := buildHealthProbePlan(healthProbePlanInput{
+		Name: "missing", Enabled: true,
+		UpstreamChannelID: 8, UpstreamKeyID: 80,
+		Model: "probe-model", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}, targets); err == nil {
+		t.Fatal("missing source should fail")
+	}
+}
+
+func TestBuildHealthSettingsUpdatesValidatesManualProbeGroups(t *testing.T) {
+	defaults := storage.HealthSettings{
+		BackfillDelaySeconds: 90,
+		PollIntervalSeconds:  30,
+		Thresholds:           storage.DefaultHealthThresholdPolicy(),
+	}
+	targets := []storage.HealthTarget{
+		{ID: 1, Name: "channel-a", UpstreamChannelID: 7, UpstreamKeyID: 70},
+		{ID: 2, Name: "channel-b", UpstreamChannelID: 7, UpstreamKeyID: 70},
+	}
+	channel := func(id uint) healthSettingsChannelInput {
+		return healthSettingsChannelInput{
+			ID: id, AutoBackfillEnabled: true,
+			BackfillModel: "probe-model", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+			BackfillProbeGroup: "shared",
+		}
+	}
+	input := healthSettingsInput{
+		Defaults: defaults,
+		Channels: []healthSettingsChannelInput{channel(1), channel(2)},
+	}
+	updates, err := buildHealthSettingsUpdates(&input, targets)
+	if err != nil {
+		t.Fatalf("matching manual group: %v", err)
+	}
+	if len(updates) != 2 || updates[0].BackfillProbeGroup != "shared" {
+		t.Fatalf("updates = %#v", updates)
+	}
+
+	input.Channels[1].BackfillModel = "other-model"
+	if _, err := buildHealthSettingsUpdates(&input, targets); err == nil {
+		t.Fatal("mismatched manual group should fail")
+	}
+
+	input.Channels[1].BackfillProbeGroup = ""
+	if _, err := buildHealthSettingsUpdates(&input, targets); err != nil {
+		t.Fatalf("ungrouped channel should be independent: %v", err)
+	}
+}
+
 func TestBuildHealthSettingsUpdatesMapsLegacyThresholdOverrides(t *testing.T) {
 	defaults := storage.HealthSettings{
 		BackfillDelaySeconds: 90,

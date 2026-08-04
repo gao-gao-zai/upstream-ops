@@ -35,6 +35,8 @@ func TestHealthAutoMigrateCreatesDetailQueryIndexes(t *testing.T) {
 		"idx_health_observation_target_source_started",
 		"idx_health_observation_pending",
 		"idx_health_observation_source_started",
+		"idx_health_observation_probe_request",
+		"idx_health_observation_probe_plan",
 	} {
 		if !repo.db.Migrator().HasIndex(&HealthObservation{}, index) {
 			t.Fatalf("missing health observation index %s", index)
@@ -42,6 +44,202 @@ func TestHealthAutoMigrateCreatesDetailQueryIndexes(t *testing.T) {
 	}
 	if !repo.db.Migrator().HasIndex(&HealthStateTransition{}, "idx_health_transition_target_changed") {
 		t.Fatal("missing health transition detail index")
+	}
+}
+
+func TestProbeConsumptionObservationsReturnsPhysicalProbeFields(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "probe-target", RemoteStatus: 1,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planID := uint(17)
+	prompt, completion := int64(12), int64(4)
+	rows := []HealthObservation{
+		{
+			TargetID: targets[0].ID, Source: "upstream", SourceRecordID: "active",
+			ProbeRequestID: "physical-1", ProbePlanID: &planID,
+			MatchConfidence: "active_probe", Success: true,
+			PromptTokens: &prompt, CompletionTokens: &completion,
+			StartedAt: now.Add(-time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targets[0].ID, Source: "downstream", SourceRecordID: "actual",
+			Success: true, StartedAt: now.Add(-30 * time.Second), CollectedAt: now,
+		},
+	}
+	for index := range rows {
+		if err := repo.SaveObservation(&rows[index]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := repo.ProbeConsumptionObservations(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ProbeRequestID != "physical-1" ||
+		got[0].ProbePlanID == nil || *got[0].ProbePlanID != planID ||
+		got[0].PromptTokens == nil || *got[0].PromptTokens != prompt ||
+		got[0].CompletionTokens == nil || *got[0].CompletionTokens != completion {
+		t.Fatalf("probe consumption rows = %#v", got)
+	}
+}
+
+func TestMigrateHealthProbePlansCreatesSharedAndPrivatePlansIdempotently(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now()
+	targets := []HealthTarget{
+		{
+			DownstreamID: 1, DownstreamChannelID: 10, Name: "channel-a", RemoteStatus: 1,
+			AutoBackfillEnabled: true, BackfillProbeGroup: "shared",
+			UpstreamChannelID: 7, UpstreamChannelName: "upstream",
+			UpstreamKeyID: 70, UpstreamKeyName: "key",
+			BackfillModel: "probe-model", BackfillAPIFormat: "openai_chat", LastSeenAt: now,
+		},
+		{
+			DownstreamID: 1, DownstreamChannelID: 20, Name: "channel-b", RemoteStatus: 1,
+			AutoBackfillEnabled: true, BackfillProbeGroup: "shared",
+			UpstreamChannelID: 7, UpstreamChannelName: "upstream",
+			UpstreamKeyID: 70, UpstreamKeyName: "key",
+			BackfillModel: "probe-model", BackfillAPIFormat: "openai_chat", LastSeenAt: now,
+		},
+		{
+			DownstreamID: 1, DownstreamChannelID: 30, Name: "channel-c", RemoteStatus: 1,
+			AutoBackfillEnabled: true,
+			UpstreamChannelID:   7, UpstreamChannelName: "upstream",
+			UpstreamKeyID: 70, UpstreamKeyName: "key",
+			BackfillModel: "probe-model", BackfillAPIFormat: "openai_chat", LastSeenAt: now,
+		},
+		{
+			DownstreamID: 1, DownstreamChannelID: 40, Name: "retired", RemoteStatus: 1,
+			AutoBackfillEnabled: true,
+			UpstreamChannelID:   7, UpstreamKeyID: 70,
+			BackfillModel: "probe-model", BackfillAPIFormat: "openai_chat",
+			LastSeenAt: now, RetiredAt: &now,
+		},
+	}
+	if err := repo.db.Create(&targets).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrateHealthProbePlans(repo.db); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := repo.ListProbePlans()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 2 {
+		t.Fatalf("plans = %#v, want one shared and one private plan", plans)
+	}
+	got, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].ProbePlanID == nil || got[1].ProbePlanID == nil || got[2].ProbePlanID == nil {
+		t.Fatalf("migrated targets = %#v", got)
+	}
+	if *got[0].ProbePlanID != *got[1].ProbePlanID || *got[0].ProbePlanID == *got[2].ProbePlanID {
+		t.Fatalf("probe plan assignments = %v, %v, %v", got[0].ProbePlanID, got[1].ProbePlanID, got[2].ProbePlanID)
+	}
+	var retired HealthTarget
+	if err := repo.db.Where("downstream_channel_id = ?", 40).First(&retired).Error; err != nil {
+		t.Fatal(err)
+	}
+	if retired.ProbePlanID != nil {
+		t.Fatalf("retired target should not be migrated: %#v", retired)
+	}
+
+	if err := migrateHealthProbePlans(repo.db); err != nil {
+		t.Fatal(err)
+	}
+	plans, err = repo.ListProbePlans()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 2 {
+		t.Fatalf("idempotent migration created %d plans, want 2", len(plans))
+	}
+}
+
+func TestHealthProbePlanDeleteUnassignsTargetsAndDisablesLegacyFallback(t *testing.T) {
+	repo := openHealthTestDB(t)
+	plan, err := repo.CreateProbePlan(HealthProbePlan{
+		Name: "shared", Enabled: true,
+		UpstreamChannelID: 7, UpstreamKeyID: 70,
+		Model: "probe-model", APIFormat: "openai_chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "channel", RemoteStatus: 1,
+		AutoBackfillEnabled: true, LastSeenAt: now,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateSettings(*settings, []HealthTargetSettingsUpdate{{
+		ID: targets[0].ID, Enabled: true, ProbePlanID: &plan.ID,
+		AutoBackfillEnabled: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	plan.Name = "renamed"
+	updated, err := repo.UpdateProbePlan(*plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "renamed" {
+		t.Fatalf("updated plan = %#v", updated)
+	}
+	if err := repo.DeleteProbePlan(plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	target, err := repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.ProbePlanID != nil || target.AutoBackfillEnabled {
+		t.Fatalf("target after plan deletion = %#v", target)
+	}
+}
+
+func TestHealthProbePlanCanBeCreatedDisabled(t *testing.T) {
+	repo := openHealthTestDB(t)
+	plan, err := repo.CreateProbePlan(HealthProbePlan{
+		Name: "paused", Enabled: false,
+		UpstreamChannelID: 7, UpstreamKeyID: 70,
+		Model: "probe-model", APIFormat: "openai_chat",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Enabled {
+		t.Fatalf("created plan = %#v, want disabled", plan)
+	}
+	var stored HealthProbePlan
+	if err := repo.db.First(&stored, plan.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Enabled {
+		t.Fatalf("stored plan = %#v, want disabled", stored)
 	}
 }
 
@@ -253,6 +451,7 @@ func TestHealthAutoBackfillDefaultsDisabledAndSurvivesSync(t *testing.T) {
 	if err := repo.UpdateSettings(HealthSettings{}, []HealthTargetSettingsUpdate{{
 		ID: targets[0].ID, Enabled: true, AutoBackfillEnabled: true,
 		BackfillModel: " probe-model ", BackfillAPIFormat: "openai_chat",
+		BackfillProbeGroup: " shared ",
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +465,8 @@ func TestHealthAutoBackfillDefaultsDisabledAndSurvivesSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.AutoBackfillEnabled || got.BackfillModel != "probe-model" || got.BackfillAPIFormat != "openai_chat" {
+	if !got.AutoBackfillEnabled || got.BackfillModel != "probe-model" ||
+		got.BackfillAPIFormat != "openai_chat" || got.BackfillProbeGroup != "shared" {
 		t.Fatalf("auto backfill config = %#v", got)
 	}
 }

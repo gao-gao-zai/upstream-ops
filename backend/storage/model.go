@@ -383,6 +383,22 @@ type HealthTargetOverrides struct {
 	PollIntervalSeconds  *int     `json:"poll_interval_seconds,omitempty"`
 }
 
+type HealthProbePlan struct {
+	ID                  uint      `gorm:"primaryKey" json:"id"`
+	Name                string    `gorm:"size:128;not null" json:"name"`
+	Enabled             bool      `gorm:"not null;index" json:"enabled"`
+	UpstreamChannelID   uint      `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamChannelName string    `gorm:"size:128" json:"upstream_channel_name,omitempty"`
+	UpstreamKeyID       int64     `gorm:"not null;index" json:"upstream_key_id"`
+	UpstreamKeyName     string    `gorm:"size:256" json:"upstream_key_name,omitempty"`
+	Model               string    `gorm:"size:256;not null" json:"model"`
+	APIFormat           string    `gorm:"size:32;not null" json:"api_format"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+func (HealthProbePlan) TableName() string { return "health_probe_plans" }
+
 // HealthTarget is the durable monitoring identity for a downstream channel.
 // Snapshot fields preserve history after a binding or remote channel is removed.
 type HealthTarget struct {
@@ -408,9 +424,11 @@ type HealthTarget struct {
 	ThresholdOverridesJSON       string                 `gorm:"type:text;not null;default:''" json:"-"`
 	ThresholdOverrides           *HealthThresholdPolicy `gorm:"-" json:"threshold_overrides,omitempty"`
 	EffectiveThresholds          HealthThresholdPolicy  `gorm:"-" json:"effective_thresholds"`
+	ProbePlanID                  *uint                  `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
 	AutoBackfillEnabled          bool                   `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
 	BackfillModel                string                 `gorm:"size:256;not null;default:''" json:"backfill_model"`
 	BackfillAPIFormat            string                 `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
+	BackfillProbeGroup           string                 `gorm:"size:128;not null;default:'';index" json:"backfill_probe_group"`
 	UpstreamChannelID            uint                   `gorm:"not null;default:0;index" json:"upstream_channel_id"`
 	UpstreamChannelName          string                 `gorm:"size:128" json:"upstream_channel_name,omitempty"`
 	UpstreamKeyID                int64                  `gorm:"not null;default:0;index" json:"upstream_key_id"`
@@ -431,6 +449,8 @@ type HealthObservation struct {
 	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;index:idx_health_observation_source_started,priority:1;uniqueIndex:idx_health_observation_source" json:"source"`
 	SourceRecordID      string     `gorm:"size:128;not null;uniqueIndex:idx_health_observation_source" json:"source_record_id"`
 	RequestID           string     `gorm:"size:128;index" json:"request_id,omitempty"`
+	ProbeRequestID      string     `gorm:"size:128;index:idx_health_observation_probe_request" json:"probe_request_id,omitempty"`
+	ProbePlanID         *uint      `gorm:"default:null;index:idx_health_observation_probe_plan" json:"probe_plan_id,omitempty"`
 	DownstreamChannelID int64      `gorm:"not null;index" json:"downstream_channel_id"`
 	DownstreamGroup     string     `gorm:"size:256;index" json:"downstream_group,omitempty"`
 	UpstreamChannelID   uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`

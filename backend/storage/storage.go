@@ -139,6 +139,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&MarginFact{},
 		&MarginJobState{},
 		&HealthSettings{},
+		&HealthProbePlan{},
 		&HealthTarget{},
 		&HealthObservation{},
 		&HealthSnapshot{},
@@ -162,7 +163,126 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := migrateEventSequences(db); err != nil {
 		return err
 	}
+	if err := migrateHealthProbePlans(db); err != nil {
+		return err
+	}
 	return backfillInitialRatios(db)
+}
+
+type legacyHealthProbePlanKey struct {
+	Group             string
+	TargetID          uint
+	UpstreamChannelID uint
+	UpstreamKeyID     int64
+	Model             string
+	APIFormat         string
+}
+
+func migrateHealthProbePlans(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		var targets []HealthTarget
+		if err := tx.Where(
+			"retired_at IS NULL AND probe_plan_id IS NULL AND auto_backfill_enabled = ? AND upstream_channel_id <> 0 AND upstream_key_id <> 0 AND TRIM(backfill_model) <> '' AND TRIM(backfill_api_format) <> ''",
+			true,
+		).Order("id ASC").Find(&targets).Error; err != nil {
+			return fmt.Errorf("find legacy health probe targets: %w", err)
+		}
+		if len(targets) == 0 {
+			return nil
+		}
+
+		var assigned []HealthTarget
+		if err := tx.Where("probe_plan_id IS NOT NULL").Find(&assigned).Error; err != nil {
+			return fmt.Errorf("find assigned health probe targets: %w", err)
+		}
+		existingByKey := make(map[legacyHealthProbePlanKey]uint, len(assigned))
+		for _, target := range assigned {
+			group := strings.TrimSpace(target.BackfillProbeGroup)
+			if group == "" || target.ProbePlanID == nil {
+				continue
+			}
+			existingByKey[legacyHealthProbePlanKey{
+				Group:             group,
+				UpstreamChannelID: target.UpstreamChannelID,
+				UpstreamKeyID:     target.UpstreamKeyID,
+				Model:             strings.TrimSpace(target.BackfillModel),
+				APIFormat:         strings.TrimSpace(target.BackfillAPIFormat),
+			}] = *target.ProbePlanID
+		}
+
+		createdByKey := make(map[legacyHealthProbePlanKey]uint)
+		usedNames := make(map[string]struct{})
+		var existingPlans []HealthProbePlan
+		if err := tx.Find(&existingPlans).Error; err != nil {
+			return fmt.Errorf("list health probe plans: %w", err)
+		}
+		for _, plan := range existingPlans {
+			usedNames[plan.Name] = struct{}{}
+		}
+
+		for _, target := range targets {
+			group := strings.TrimSpace(target.BackfillProbeGroup)
+			key := legacyHealthProbePlanKey{
+				Group:             group,
+				UpstreamChannelID: target.UpstreamChannelID,
+				UpstreamKeyID:     target.UpstreamKeyID,
+				Model:             strings.TrimSpace(target.BackfillModel),
+				APIFormat:         strings.TrimSpace(target.BackfillAPIFormat),
+			}
+			if group == "" {
+				key.TargetID = target.ID
+			}
+			planID := existingByKey[key]
+			if planID == 0 {
+				planID = createdByKey[key]
+			}
+			if planID == 0 {
+				baseName := group
+				if baseName == "" {
+					baseName = strings.TrimSpace(target.Name) + " 独立探测"
+				}
+				name := uniqueHealthProbePlanName(baseName, usedNames)
+				plan := HealthProbePlan{
+					Name:                name,
+					Enabled:             true,
+					UpstreamChannelID:   target.UpstreamChannelID,
+					UpstreamChannelName: target.UpstreamChannelName,
+					UpstreamKeyID:       target.UpstreamKeyID,
+					UpstreamKeyName:     target.UpstreamKeyName,
+					Model:               key.Model,
+					APIFormat:           key.APIFormat,
+				}
+				if err := tx.Create(&plan).Error; err != nil {
+					return fmt.Errorf("create migrated health probe plan: %w", err)
+				}
+				planID = plan.ID
+				createdByKey[key] = planID
+			}
+			if err := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Update("probe_plan_id", planID).Error; err != nil {
+				return fmt.Errorf("assign migrated health probe plan: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func uniqueHealthProbePlanName(base string, used map[string]struct{}) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "主动探测"
+	}
+	if _, exists := used[base]; !exists {
+		used[base] = struct{}{}
+		return base
+	}
+	for index := 2; ; index++ {
+		name := fmt.Sprintf("%s (%d)", base, index)
+		if _, exists := used[name]; exists {
+			continue
+		}
+		used[name] = struct{}{}
+		return name
+	}
 }
 
 func migrateEventSequences(db *gorm.DB) error {

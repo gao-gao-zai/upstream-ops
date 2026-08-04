@@ -316,9 +316,11 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
 				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
 				target.ThresholdOverridesJSON = current.ThresholdOverridesJSON
+				target.ProbePlanID = current.ProbePlanID
 				target.AutoBackfillEnabled = current.AutoBackfillEnabled
 				target.BackfillModel = current.BackfillModel
 				target.BackfillAPIFormat = current.BackfillAPIFormat
+				target.BackfillProbeGroup = current.BackfillProbeGroup
 				target.LastCollectedAt = current.LastCollectedAt
 				target.CreatedAt = current.CreatedAt
 			} else {
@@ -429,9 +431,69 @@ type HealthTargetSettingsUpdate struct {
 	Enabled             bool
 	Overrides           HealthTargetOverrides
 	ThresholdOverrides  *HealthThresholdPolicy
+	ProbePlanID         *uint
 	AutoBackfillEnabled bool
 	BackfillModel       string
 	BackfillAPIFormat   string
+	BackfillProbeGroup  string
+}
+
+func (r *Health) ListProbePlans() ([]HealthProbePlan, error) {
+	var plans []HealthProbePlan
+	if err := r.db.Order("name ASC, id ASC").Find(&plans).Error; err != nil {
+		return nil, err
+	}
+	return plans, nil
+}
+
+func (r *Health) CreateProbePlan(plan HealthProbePlan) (*HealthProbePlan, error) {
+	plan.ID = 0
+	plan.Name = strings.TrimSpace(plan.Name)
+	plan.Model = strings.TrimSpace(plan.Model)
+	plan.APIFormat = strings.TrimSpace(plan.APIFormat)
+	plan.UpstreamChannelName = strings.TrimSpace(plan.UpstreamChannelName)
+	plan.UpstreamKeyName = strings.TrimSpace(plan.UpstreamKeyName)
+	if err := r.db.Create(&plan).Error; err != nil {
+		return nil, err
+	}
+	return &plan, nil
+}
+
+func (r *Health) UpdateProbePlan(plan HealthProbePlan) (*HealthProbePlan, error) {
+	var current HealthProbePlan
+	if err := r.db.First(&current, plan.ID).Error; err != nil {
+		return nil, err
+	}
+	current.Name = strings.TrimSpace(plan.Name)
+	current.Enabled = plan.Enabled
+	current.UpstreamChannelID = plan.UpstreamChannelID
+	current.UpstreamChannelName = strings.TrimSpace(plan.UpstreamChannelName)
+	current.UpstreamKeyID = plan.UpstreamKeyID
+	current.UpstreamKeyName = strings.TrimSpace(plan.UpstreamKeyName)
+	current.Model = strings.TrimSpace(plan.Model)
+	current.APIFormat = strings.TrimSpace(plan.APIFormat)
+	if err := r.db.Save(&current).Error; err != nil {
+		return nil, err
+	}
+	return &current, nil
+}
+
+func (r *Health) DeleteProbePlan(id uint) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var plan HealthProbePlan
+		if err := tx.First(&plan, id).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&HealthTarget{}).
+			Where("probe_plan_id = ?", id).
+			Updates(map[string]any{
+				"probe_plan_id":         nil,
+				"auto_backfill_enabled": false,
+			}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&plan).Error
+	})
 }
 
 func intOverride(defaultValue int, override *int) int {
@@ -478,9 +540,29 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			EncodeHealthThresholdPolicy(current.Thresholds) != EncodeHealthThresholdPolicy(settings.Thresholds)
 
 		byID := make(map[uint]HealthTargetSettingsUpdate, len(updates))
+		requestedPlanIDs := make(map[uint]struct{})
 		for _, update := range updates {
 			if update.ID != 0 {
 				byID[update.ID] = update
+			}
+			if update.ProbePlanID != nil {
+				requestedPlanIDs[*update.ProbePlanID] = struct{}{}
+			}
+		}
+		if len(requestedPlanIDs) > 0 {
+			ids := make([]uint, 0, len(requestedPlanIDs))
+			for id := range requestedPlanIDs {
+				if id == 0 {
+					return gorm.ErrRecordNotFound
+				}
+				ids = append(ids, id)
+			}
+			var count int64
+			if err := tx.Model(&HealthProbePlan{}).Where("id IN ?", ids).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != int64(len(ids)) {
+				return gorm.ErrRecordNotFound
 			}
 		}
 		var targets []HealthTarget
@@ -496,9 +578,11 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			}
 			if update, ok := byID[target.ID]; ok {
 				target.Enabled = update.Enabled
+				target.ProbePlanID = update.ProbePlanID
 				target.AutoBackfillEnabled = update.AutoBackfillEnabled
 				target.BackfillModel = strings.TrimSpace(update.BackfillModel)
 				target.BackfillAPIFormat = strings.TrimSpace(update.BackfillAPIFormat)
+				target.BackfillProbeGroup = strings.TrimSpace(update.BackfillProbeGroup)
 				target.BackfillDelaySecondsOverride = update.Overrides.BackfillDelaySeconds
 				target.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
 				target.AvailabilityDegradedOverride = update.Overrides.AvailabilityDegraded
@@ -549,9 +633,11 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 
 			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
 				"enabled":                         target.Enabled,
+				"probe_plan_id":                   target.ProbePlanID,
 				"auto_backfill_enabled":           target.AutoBackfillEnabled,
 				"backfill_model":                  target.BackfillModel,
 				"backfill_api_format":             target.BackfillAPIFormat,
+				"backfill_probe_group":            target.BackfillProbeGroup,
 				"backfill_delay_seconds":          target.BackfillDelaySeconds,
 				"stale_after_seconds":             target.StaleAfterSeconds,
 				"availability_degraded":           target.AvailabilityDegraded,
@@ -739,6 +825,24 @@ func (r *Health) OverviewObservations(targetIDs []uint, start, end time.Time) ([
 		"output_tps",
 	}).Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
 		Find(&list).Error
+	return list, err
+}
+
+func (r *Health) ProbeConsumptionObservations(start, end time.Time) ([]HealthObservation, error) {
+	var list []HealthObservation
+	err := r.db.Select([]string{
+		"probe_request_id",
+		"probe_plan_id",
+		"success",
+		"prompt_tokens",
+		"completion_tokens",
+		"cache_tokens",
+		"started_at",
+		"match_confidence",
+	}).Where(
+		"source = ? AND match_confidence = ? AND started_at >= ? AND started_at < ?",
+		"upstream", "active_probe", start, end,
+	).Order("started_at ASC").Find(&list).Error
 	return list, err
 }
 

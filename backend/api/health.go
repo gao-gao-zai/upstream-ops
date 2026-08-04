@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,14 +42,25 @@ type healthSettingsChannelInput struct {
 	Enabled             bool                           `json:"enabled"`
 	Overrides           storage.HealthTargetOverrides  `json:"overrides"`
 	ThresholdOverrides  *storage.HealthThresholdPolicy `json:"threshold_overrides"`
+	ProbePlanID         *uint                          `json:"probe_plan_id"`
 	AutoBackfillEnabled bool                           `json:"auto_backfill_enabled"`
 	BackfillModel       string                         `json:"backfill_model"`
 	BackfillAPIFormat   string                         `json:"backfill_api_format"`
+	BackfillProbeGroup  string                         `json:"backfill_probe_group"`
 }
 
 type healthSettingsInput struct {
 	Defaults storage.HealthSettings       `json:"defaults" binding:"required"`
 	Channels []healthSettingsChannelInput `json:"channels"`
+}
+
+type healthProbePlanInput struct {
+	Name              string `json:"name"`
+	Enabled           bool   `json:"enabled"`
+	UpstreamChannelID uint   `json:"upstream_channel_id"`
+	UpstreamKeyID     int64  `json:"upstream_key_id"`
+	Model             string `json:"model"`
+	APIFormat         string `json:"api_format"`
 }
 
 func prepareHealthSettings(settings *storage.HealthSettings) {
@@ -172,12 +184,105 @@ func buildHealthSettingsUpdates(input *healthSettingsInput, targets []storage.He
 		updates = append(updates, storage.HealthTargetSettingsUpdate{
 			ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
 			ThresholdOverrides:  thresholdOverrides,
+			ProbePlanID:         channel.ProbePlanID,
 			AutoBackfillEnabled: channel.AutoBackfillEnabled,
 			BackfillModel:       strings.TrimSpace(channel.BackfillModel),
 			BackfillAPIFormat:   strings.TrimSpace(channel.BackfillAPIFormat),
+			BackfillProbeGroup:  strings.TrimSpace(channel.BackfillProbeGroup),
 		})
 	}
+	if err := validateHealthProbeGroups(targets, updates); err != nil {
+		return nil, err
+	}
 	return updates, nil
+}
+
+func buildHealthProbePlan(input healthProbePlanInput, targets []storage.HealthTarget) (storage.HealthProbePlan, error) {
+	name := strings.TrimSpace(input.Name)
+	model := strings.TrimSpace(input.Model)
+	apiFormat := strings.TrimSpace(input.APIFormat)
+	if name == "" {
+		return storage.HealthProbePlan{}, errors.New("探测计划名称不能为空")
+	}
+	if input.UpstreamChannelID == 0 || input.UpstreamKeyID == 0 {
+		return storage.HealthProbePlan{}, errors.New("必须选择上游渠道和 API Key")
+	}
+	if model == "" {
+		return storage.HealthProbePlan{}, errors.New("探测模型不能为空")
+	}
+	if !connector.ValidHealthProbeAPIFormat(apiFormat) {
+		return storage.HealthProbePlan{}, errors.New("探测 API 格式无效")
+	}
+	for _, target := range targets {
+		if target.RetiredAt == nil &&
+			target.UpstreamChannelID == input.UpstreamChannelID &&
+			target.UpstreamKeyID == input.UpstreamKeyID {
+			return storage.HealthProbePlan{
+				Name:                name,
+				Enabled:             input.Enabled,
+				UpstreamChannelID:   input.UpstreamChannelID,
+				UpstreamChannelName: target.UpstreamChannelName,
+				UpstreamKeyID:       input.UpstreamKeyID,
+				UpstreamKeyName:     target.UpstreamKeyName,
+				Model:               model,
+				APIFormat:           apiFormat,
+			}, nil
+		}
+	}
+	return storage.HealthProbePlan{}, errors.New("选择的上游渠道和 API Key 已不可用")
+}
+
+type healthProbeGroupConfig struct {
+	upstreamChannelID uint
+	upstreamKeyID     int64
+	model             string
+	apiFormat         string
+}
+
+func validateHealthProbeGroups(targets []storage.HealthTarget, updates []storage.HealthTargetSettingsUpdate) error {
+	updatesByID := make(map[uint]storage.HealthTargetSettingsUpdate, len(updates))
+	for _, update := range updates {
+		updatesByID[update.ID] = update
+	}
+	type groupMember struct {
+		name   string
+		config healthProbeGroupConfig
+	}
+	groups := make(map[string]groupMember)
+	for _, target := range targets {
+		if target.RetiredAt != nil {
+			continue
+		}
+		enabled := target.AutoBackfillEnabled
+		model := strings.TrimSpace(target.BackfillModel)
+		apiFormat := strings.TrimSpace(target.BackfillAPIFormat)
+		group := strings.TrimSpace(target.BackfillProbeGroup)
+		if update, ok := updatesByID[target.ID]; ok {
+			enabled = update.AutoBackfillEnabled
+			model = strings.TrimSpace(update.BackfillModel)
+			apiFormat = strings.TrimSpace(update.BackfillAPIFormat)
+			group = strings.TrimSpace(update.BackfillProbeGroup)
+		}
+		if !enabled || group == "" {
+			continue
+		}
+		config := healthProbeGroupConfig{
+			upstreamChannelID: target.UpstreamChannelID,
+			upstreamKeyID:     target.UpstreamKeyID,
+			model:             model,
+			apiFormat:         apiFormat,
+		}
+		if existing, ok := groups[group]; ok && existing.config != config {
+			return fmt.Errorf(
+				"探测共享组 %q 中的渠道 %q 和 %q 必须使用相同的上游渠道、API Key、模型和 API 格式",
+				group,
+				existing.name,
+				target.Name,
+			)
+		}
+		groups[group] = groupMember{name: target.Name, config: config}
+	}
+	return nil
 }
 
 func validateHealthBackfill(target storage.HealthTarget, input healthSettingsChannelInput) error {
@@ -243,6 +348,78 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	h.POST("/probe-plans", func(c *gin.Context) {
+		var input healthProbePlanInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		targets, err := d.HealthSvc.Targets(false)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		plan, err := buildHealthProbePlan(input, targets)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		created, err := d.HealthSvc.CreateProbePlan(plan)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"data": created})
+	})
+	h.PUT("/probe-plans/:id", func(c *gin.Context) {
+		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+		if err != nil || id == 0 {
+			fail(c, http.StatusBadRequest, errors.New("探测计划 ID 无效"))
+			return
+		}
+		var input healthProbePlanInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		targets, err := d.HealthSvc.Targets(false)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		plan, err := buildHealthProbePlan(input, targets)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		plan.ID = uint(id)
+		updated, err := d.HealthSvc.UpdateProbePlan(plan)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": updated})
+	})
+	h.DELETE("/probe-plans/:id", func(c *gin.Context) {
+		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+		if err != nil || id == 0 {
+			fail(c, http.StatusBadRequest, errors.New("探测计划 ID 无效"))
+			return
+		}
+		if err := d.HealthSvc.DeleteProbePlan(uint(id)); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"deleted": true}})
 	})
 	h.POST("/settings/preview", func(c *gin.Context) {
 		var input healthSettingsInput

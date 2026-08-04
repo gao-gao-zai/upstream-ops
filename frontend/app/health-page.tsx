@@ -11,12 +11,14 @@ import {
   HeartPulse,
   Layers3,
   Loader2,
+  Pencil,
   Plus,
   RotateCcw,
   RefreshCw,
   Settings2,
   ShieldAlert,
   TimerReset,
+  Trash2,
   X,
 } from "lucide-react"
 import {
@@ -31,6 +33,7 @@ import {
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -46,6 +49,7 @@ import type {
   HealthBackfillAPIFormat,
   HealthGroupOverview,
   HealthObservation,
+  HealthProbePlan,
   HealthSettings,
   HealthState,
   HealthTarget,
@@ -165,10 +169,12 @@ function TrendChart({
   data,
   window,
   mode,
+  availabilityLabel = "可用率",
 }: {
   data: HealthTrendPoint[]
   window: HealthWindow
   mode: "availability" | "performance"
+  availabilityLabel?: string
 }) {
   if (data.length === 0) {
     return <div className="flex h-56 items-center justify-center text-sm text-muted-foreground">当前时间范围暂无样本</div>
@@ -219,7 +225,7 @@ function TrendChart({
           <RechartsTooltip
             labelFormatter={(value) => dateTime(String(value))}
             formatter={(value, name) => {
-              if (name === "可用率") return [percent(Number(value)), name]
+              if (name === availabilityLabel) return [percent(Number(value)), name]
               if (name === "TTFT P95") return [duration(Number(value)), name]
               return [tps(Number(value)), name]
             }}
@@ -234,7 +240,7 @@ function TrendChart({
             <Line
               type="monotone"
               dataKey="availability"
-              name="可用率"
+              name={availabilityLabel}
               stroke="var(--success)"
               strokeWidth={2}
               dot={false}
@@ -715,6 +721,20 @@ function targetHasOverride(target: HealthTarget) {
     target.threshold_overrides != null
 }
 
+type HealthProbePlanDraft = Pick<
+  HealthProbePlan,
+  "name" | "enabled" | "upstream_channel_id" | "upstream_key_id" | "model" | "api_format"
+>
+
+function thresholdSettingsSignature(defaults: HealthSettings["defaults"], targets: HealthTarget[]) {
+  return JSON.stringify({
+    defaults: defaults.thresholds,
+    targets: targets
+      .filter((target) => !target.retired_at)
+      .map((target) => ({ id: target.id, thresholds: target.threshold_overrides ?? null })),
+  })
+}
+
 function TargetSettingsSheet({
   open,
   onOpenChange,
@@ -729,69 +749,95 @@ function TargetSettingsSheet({
   onSaved: () => void
 }) {
   const [draft, setDraft] = useState<HealthTarget[]>([])
+  const [plans, setPlans] = useState<HealthProbePlan[]>([])
   const [defaults, setDefaults] = useState<HealthSettings["defaults"] | null>(null)
   const [saving, setSaving] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [preview, setPreview] = useState<HealthThresholdPreview | null>(null)
-  const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null)
-  const [expandedGroupKeys, setExpandedGroupKeys] = useState<Set<string>>(new Set())
+  const [activeTab, setActiveTab] = useState("channels")
+  const [expandedTargetID, setExpandedTargetID] = useState<number | null>(null)
+  const [selectedTargetIDs, setSelectedTargetIDs] = useState<Set<number>>(new Set())
+  const [editingPlanID, setEditingPlanID] = useState<number | "new" | null>(null)
+  const [planDraft, setPlanDraft] = useState<HealthProbePlanDraft | null>(null)
+  const [savingPlan, setSavingPlan] = useState(false)
   const [search, setSearch] = useState("")
+  const [initialThresholds, setInitialThresholds] = useState("")
   const { confirm, dialog } = useConfirm()
 
   useEffect(() => {
     if (!settings || !open) return
-    setDraft(settings.targets.map((target) => ({
+    const targets = settings.targets.map((target) => ({
       ...target,
+      probe_plan_id: target.probe_plan_id ?? null,
       threshold_overrides: target.threshold_overrides ? cloneThresholds(target.threshold_overrides) : null,
       effective_thresholds: cloneThresholds(target.effective_thresholds),
-    })))
-    setDefaults({ ...settings.defaults, thresholds: cloneThresholds(settings.defaults.thresholds) })
+    }))
+    const nextDefaults = { ...settings.defaults, thresholds: cloneThresholds(settings.defaults.thresholds) }
+    setDraft(targets)
+    setPlans(settings.probe_plans ?? [])
+    setDefaults(nextDefaults)
     setPreview(null)
-    setExpandedTargetKey(null)
-    setExpandedGroupKeys(new Set())
+    setActiveTab("channels")
+    setExpandedTargetID(null)
+    setSelectedTargetIDs(new Set())
+    setEditingPlanID(null)
+    setPlanDraft(null)
     setSearch("")
+    setInitialThresholds(thresholdSettingsSignature(nextDefaults, targets))
   }, [settings, open])
 
-  const groupedTargets = useMemo(() => {
+  const currentTargets = useMemo(
+    () => draft.filter((target) => !target.retired_at),
+    [draft],
+  )
+
+  const filteredTargets = useMemo(() => {
     const query = search.trim().toLowerCase()
-    const groups = new Map<string, { key: string; name: string; targets: HealthTarget[] }>()
-    for (const target of draft) {
-      const names = target.downstream_groups.length > 0 ? target.downstream_groups : ["未分组"]
-      const targetMatches = !query ||
+    return currentTargets.filter((target) => {
+      const plan = plans.find((item) => item.id === target.probe_plan_id)
+      return !query ||
         target.name.toLowerCase().includes(query) ||
         target.upstream_channel_name?.toLowerCase().includes(query) ||
-        target.upstream_key_name?.toLowerCase().includes(query)
-      for (const name of names) {
-        if (query && !targetMatches && !name.toLowerCase().includes(query)) continue
-        const key = healthGroupKey(name)
-        const group = groups.get(key) ?? { key, name, targets: [] }
-        group.targets.push(target)
-        groups.set(key, group)
-      }
-    }
-    return Array.from(groups.values()).sort((left, right) => {
-      if (left.name === "未分组") return 1
-      if (right.name === "未分组") return -1
-      return left.name.localeCompare(right.name, "zh-CN")
+        target.upstream_key_name?.toLowerCase().includes(query) ||
+        target.downstream_groups.some((group) => group.toLowerCase().includes(query)) ||
+        plan?.name.toLowerCase().includes(query)
     })
-  }, [draft, search])
+  }, [currentTargets, plans, search])
 
-  function setGroupExpanded(key: string, expanded: boolean) {
-    setExpandedGroupKeys((current) => {
-      const next = new Set(current)
-      if (expanded) next.add(key)
-      else next.delete(key)
-      return next
-    })
-  }
+  const sourceOptions = useMemo(() => {
+    const options = new Map<string, {
+      value: string
+      upstreamChannelID: number
+      upstreamKeyID: number
+      label: string
+    }>()
+    for (const target of currentTargets) {
+      if (!target.upstream_channel_id || !target.upstream_key_id) continue
+      const value = `${target.upstream_channel_id}:${target.upstream_key_id}`
+      if (options.has(value)) continue
+      options.set(value, {
+        value,
+        upstreamChannelID: target.upstream_channel_id,
+        upstreamKeyID: target.upstream_key_id,
+        label: `${target.upstream_channel_name || `上游 #${target.upstream_channel_id}`} · ${target.upstream_key_name || `Key #${target.upstream_key_id}`}`,
+      })
+    }
+    return Array.from(options.values())
+  }, [currentTargets])
+
+  const expandedTarget = draft.find((target) => target.id === expandedTargetID) ?? null
+  const allFilteredSelected = filteredTargets.length > 0 &&
+    filteredTargets.every((target) => selectedTargetIDs.has(target.id))
+  const someFilteredSelected = filteredTargets.some((target) => selectedTargetIDs.has(target.id))
+  const thresholdsChanged = defaults
+    ? thresholdSettingsSignature(defaults, draft) !== initialThresholds
+    : false
 
   function update(id: number, patch: Partial<HealthTarget>) {
-    setPreview(null)
     setDraft((items) => items.map((item) => item.id === id ? { ...item, ...patch } : item))
   }
 
   function updateDefault(key: keyof HealthSettings["defaults"], value: number) {
-    setPreview(null)
     setDefaults((current) => current ? { ...current, [key]: value } : current)
   }
 
@@ -801,7 +847,6 @@ function TargetSettingsSheet({
   }
 
   function setOverride(id: number, enabled: boolean) {
-    setPreview(null)
     setDraft((items) => items.map((target) => {
       if (target.id !== id) return target
       if (!enabled) {
@@ -830,7 +875,6 @@ function TargetSettingsSheet({
   }
 
   function updateOverride(id: number, field: keyof HealthTargetOverrides, value: number) {
-    setPreview(null)
     setDraft((items) => items.map((target) => {
       if (target.id !== id) return target
       switch (field) {
@@ -859,6 +903,24 @@ function TargetSettingsSheet({
     } : target))
   }
 
+  function toggleFilteredSelection(checked: boolean) {
+    setSelectedTargetIDs((current) => {
+      const next = new Set(current)
+      for (const target of filteredTargets) {
+        if (checked) next.add(target.id)
+        else next.delete(target.id)
+      }
+      return next
+    })
+  }
+
+  function assignTargets(ids: Set<number>, value: string) {
+    const probePlanID = value === "none" ? null : Number(value)
+    setDraft((items) => items.map((target) => ids.has(target.id)
+      ? { ...target, probe_plan_id: probePlanID, auto_backfill_enabled: false }
+      : target))
+  }
+
   function settingsPayload() {
     if (!defaults) return null
     return {
@@ -866,9 +928,11 @@ function TargetSettingsSheet({
       channels: draft.filter((target) => !target.retired_at).map((target) => ({
         id: target.id,
         enabled: target.enabled,
-        auto_backfill_enabled: target.auto_backfill_enabled,
-        backfill_model: target.backfill_model,
-        backfill_api_format: target.backfill_api_format,
+        probe_plan_id: target.probe_plan_id ?? null,
+        auto_backfill_enabled: false,
+        backfill_model: "",
+        backfill_api_format: "",
+        backfill_probe_group: "",
         threshold_overrides: target.threshold_overrides ?? null,
         overrides: {
           backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
@@ -906,15 +970,17 @@ function TargetSettingsSheet({
     if (!defaults) return
     setSaving(true)
     try {
-      const result = await runPreview(false)
-      if (!result) return
-      if (result.changed > 0 || result.pending > 0) {
-        const accepted = await confirm({
-          title: "确认应用健康阈值",
-          description: `新阈值预计立即改变 ${result.changed} 个渠道，另有 ${result.pending} 个进入待切换；结果中故障 ${result.open} 个、降级 ${result.degraded} 个、未知 ${result.unknown} 个。`,
-          confirmLabel: "应用配置",
-        })
-        if (!accepted) return
+      if (thresholdsChanged) {
+        const result = await runPreview(false)
+        if (!result) return
+        if (result.changed > 0 || result.pending > 0) {
+          const accepted = await confirm({
+            title: "确认应用健康阈值",
+            description: `新阈值预计立即改变 ${result.changed} 个渠道，另有 ${result.pending} 个进入待切换；结果中故障 ${result.open} 个、降级 ${result.degraded} 个、未知 ${result.unknown} 个。`,
+            confirmLabel: "应用配置",
+          })
+          if (!accepted) return
+        }
       }
       const payload = settingsPayload()
       if (!payload) return
@@ -932,237 +998,426 @@ function TargetSettingsSheet({
     }
   }
 
+  function startCreatePlan() {
+    const source = sourceOptions[0]
+    setEditingPlanID("new")
+    setPlanDraft({
+      name: "",
+      enabled: true,
+      upstream_channel_id: source?.upstreamChannelID ?? 0,
+      upstream_key_id: source?.upstreamKeyID ?? 0,
+      model: "",
+      api_format: "openai_chat",
+    })
+  }
+
+  function startEditPlan(plan: HealthProbePlan) {
+    setEditingPlanID(plan.id)
+    setPlanDraft({
+      name: plan.name,
+      enabled: plan.enabled,
+      upstream_channel_id: plan.upstream_channel_id,
+      upstream_key_id: plan.upstream_key_id,
+      model: plan.model,
+      api_format: plan.api_format,
+    })
+  }
+
+  async function savePlan() {
+    if (!planDraft) return
+    setSavingPlan(true)
+    try {
+      const created = editingPlanID === "new"
+      const result = await apiFetch<HealthProbePlan>(
+        created ? "/health/probe-plans" : `/health/probe-plans/${editingPlanID}`,
+        {
+          method: created ? "POST" : "PUT",
+          body: JSON.stringify(planDraft),
+        },
+      )
+      setPlans((items) => {
+        const next = created
+          ? [...items, result]
+          : items.map((item) => item.id === result.id ? result : item)
+        return next.sort((left, right) => left.name.localeCompare(right.name, "zh-CN"))
+      })
+      if (created && selectedTargetIDs.size > 0) {
+        assignTargets(selectedTargetIDs, String(result.id))
+      }
+      setEditingPlanID(null)
+      setPlanDraft(null)
+      toast.success(created
+        ? selectedTargetIDs.size > 0 ? `探测计划已创建，并分配给 ${selectedTargetIDs.size} 个已选渠道` : "探测计划已创建"
+        : "探测计划已更新")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "保存探测计划失败")
+    } finally {
+      setSavingPlan(false)
+    }
+  }
+
+  async function deletePlan(plan: HealthProbePlan) {
+    const memberCount = draft.filter((target) => target.probe_plan_id === plan.id).length
+    const accepted = await confirm({
+      title: "删除探测计划",
+      description: memberCount > 0
+        ? `“${plan.name}”当前分配给 ${memberCount} 个渠道。删除后这些渠道将不再主动探测。`
+        : `确认删除“${plan.name}”？`,
+      confirmLabel: "删除",
+      variant: "destructive",
+    })
+    if (!accepted) return
+    try {
+      await apiFetch(`/health/probe-plans/${plan.id}`, { method: "DELETE" })
+      setPlans((items) => items.filter((item) => item.id !== plan.id))
+      setDraft((items) => items.map((target) => target.probe_plan_id === plan.id
+        ? { ...target, probe_plan_id: null, auto_backfill_enabled: false }
+        : target))
+      if (editingPlanID === plan.id) {
+        setEditingPlanID(null)
+        setPlanDraft(null)
+      }
+      toast.success("探测计划已删除")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除探测计划失败")
+    }
+  }
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-4xl">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-6xl">
         <SheetHeader>
           <SheetTitle>健康监控配置</SheetTitle>
-          <SheetDescription>全局默认值统一生效，单渠道开启覆写后使用自定义值。</SheetDescription>
+          <SheetDescription>渠道决定是否监控以及使用哪个探测计划；未分配计划的渠道不会产生主动探测请求。</SheetDescription>
         </SheetHeader>
-        <div className="mt-5 space-y-6">
+        <div className="mt-5">
           {loading && !settings ? (
             <div className="flex min-h-64 flex-col items-center justify-center gap-3 text-sm text-muted-foreground" aria-live="polite">
               <Loader2 className="size-5 animate-spin text-primary" />
               <span>正在同步渠道配置</span>
             </div>
           ) : (
-            <>
-          {defaults ? (
-            <section className="border-b border-border pb-5">
-              <div className="mb-3 flex items-center justify-between gap-3">
-                <div>
-                  <h3 className="text-sm font-medium">全局默认值</h3>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">{draft.filter((target) => !target.retired_at && !targetHasOverride(target)).length} 个渠道跟随默认值</p>
+            <Tabs value={activeTab} onValueChange={setActiveTab}>
+              <TabsList className="grid h-auto w-full grid-cols-3">
+                <TabsTrigger value="channels">渠道</TabsTrigger>
+                <TabsTrigger value="plans">探测计划</TabsTrigger>
+                <TabsTrigger value="advanced">高级策略</TabsTrigger>
+              </TabsList>
+
+              <TabsContent value="channels" className="mt-5 space-y-4">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+                  <div>
+                    <h3 className="text-sm font-medium">渠道监控</h3>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {currentTargets.filter((target) => target.enabled).length} 个监控中，{currentTargets.filter((target) => target.probe_plan_id).length} 个已分配主动探测
+                    </p>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索渠道、上游或计划" className="h-9 sm:w-56" />
+                    <Select
+                      value=""
+                      disabled={selectedTargetIDs.size === 0}
+                      onValueChange={(value) => assignTargets(selectedTargetIDs, value)}
+                    >
+                      <SelectTrigger className="h-9 sm:w-56">
+                        <SelectValue placeholder={selectedTargetIDs.size > 0 ? `为 ${selectedTargetIDs.size} 个渠道分配` : "先选择渠道"} />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">不主动探测</SelectItem>
+                        {plans.map((plan) => (
+                          <SelectItem key={plan.id} value={String(plan.id)}>{plan.name}{plan.enabled ? "" : "（已停用）"}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
-                <Badge variant="outline">默认</Badge>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <NumberField label="上游补全延迟（秒）" value={defaults.backfill_delay_seconds} onChange={(value) => updateDefault("backfill_delay_seconds", value)} />
-                <NumberField label="采集间隔（秒）" value={defaults.poll_interval_seconds} min="10" step="5" onChange={(value) => updateDefault("poll_interval_seconds", value)} />
-              </div>
-              <div className="mt-4">
-                <div className="mb-2">
-                  <h4 className="text-xs font-medium">自动补全动态间隔</h4>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">下游超过补全延迟后，按渠道最新健康状态选择主动探测间隔；状态变化后下一轮自动切换速度。</p>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-                  <NumberField label="健康（秒）" value={defaults.backfill_interval_healthy_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_healthy_seconds", value)} />
-                  <NumberField label="降级（秒）" value={defaults.backfill_interval_degraded_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_degraded_seconds", value)} />
-                  <NumberField label="故障（秒）" value={defaults.backfill_interval_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_open_seconds", value)} />
-                  <NumberField label="恢复观察（秒）" value={defaults.backfill_interval_half_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_half_open_seconds", value)} />
-                  <NumberField label="未知（秒）" value={defaults.backfill_interval_unknown_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_unknown_seconds", value)} />
-                </div>
-              </div>
-              <div className="mt-4">
-                <div className="mb-2">
-                  <h4 className="text-xs font-medium">采集执行参数</h4>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">保存后从下一轮采集开始生效，定时采集与立即采集共用这些参数。</p>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  <NumberField label="主动探测并发数（1–10）" value={defaults.probe_concurrency} min="1" max="10" onChange={(value) => updateDefault("probe_concurrency", value)} />
-                  <NumberField label="单目标超时（秒，5–120）" value={defaults.probe_timeout_seconds} min="5" max="120" step="5" onChange={(value) => updateDefault("probe_timeout_seconds", value)} />
-                  <NumberField label="整轮超时（秒，60–900）" value={defaults.collect_timeout_seconds} min="60" max="900" step="30" onChange={(value) => updateDefault("collect_timeout_seconds", value)} />
-                </div>
-              </div>
-              <div className="mt-4">
-                <div className="mb-2">
-                  <h4 className="text-xs font-medium">状态判定阈值</h4>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">进入阈值与恢复阈值分离，避免边界附近频繁切换。</p>
-                </div>
-                <ThresholdEditor value={defaults.thresholds} onChange={updateDefaultThresholds} />
-              </div>
-            </section>
-          ) : null}
-          <section>
-            <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h3 className="text-sm font-medium">渠道覆写</h3>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">{draft.filter((target) => target.retired_at == null).length} 个当前渠道</p>
-              </div>
-              <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索渠道" className="h-8 w-full text-xs sm:w-48" />
-            </div>
-            <div className="border-y border-border">
-              {groupedTargets.length === 0 ? (
-                <div className="py-10 text-center text-xs text-muted-foreground">没有符合条件的渠道</div>
-              ) : groupedTargets.map((group) => {
-                const groupExpanded = Boolean(search.trim()) || expandedGroupKeys.has(group.key)
-                const currentTargets = group.targets.filter((target) => !target.retired_at)
-                const enabledCount = currentTargets.filter((target) => target.enabled).length
-                const autoBackfillCount = currentTargets.filter((target) => target.auto_backfill_enabled).length
-                return (
-                  <Collapsible key={group.key} open={groupExpanded} onOpenChange={(value) => setGroupExpanded(group.key, value)}>
-                    <div className="flex items-center gap-3 border-b border-border bg-muted/30 px-3 py-3">
-                      <Layers3 className="size-4 shrink-0 text-brand" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="truncate text-sm font-medium">{group.name}</p>
-                          <Badge variant="outline" className="text-[10px]">{currentTargets.length} 个当前渠道</Badge>
-                          <Badge variant="outline" className="text-[10px]">{enabledCount} 个监控中</Badge>
-                          {autoBackfillCount > 0 ? (
-                            <Badge variant="outline" className="border-primary/30 bg-primary/10 text-[10px] text-primary">
-                              {autoBackfillCount} 个自动补全
-                            </Badge>
-                          ) : null}
-                        </div>
-                        {group.targets.length > currentTargets.length ? (
-                          <p className="mt-0.5 text-[11px] text-muted-foreground">{group.targets.length - currentTargets.length} 个历史渠道</p>
-                        ) : null}
-                      </div>
-                      <CollapsibleTrigger asChild>
-                        <Button variant="ghost" size="icon" className="size-8" aria-label={`${group.name} 分组`}>
-                          <ChevronDown className={cn("size-4 transition-transform", groupExpanded && "rotate-180")} />
-                        </Button>
-                      </CollapsibleTrigger>
-                    </div>
-                    <CollapsibleContent>
-                      <div className="divide-y divide-border px-3">
-                        {group.targets.map((target) => {
-                          const overridden = targetHasOverride(target)
-                          const targetKey = `${group.key}:${target.id}`
-                          const expanded = expandedTargetKey === targetKey
-                          return (
-                            <Collapsible key={targetKey} open={expanded} onOpenChange={(value) => setExpandedTargetKey(value ? targetKey : null)}>
-                              <div className={cn("py-3", target.retired_at && "opacity-60")}>
-                      <div className="flex items-center gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <p className="truncate text-sm font-medium">{target.name}</p>
-                            {target.retired_at ? <Badge variant="outline" className="shrink-0 text-[10px]">历史</Badge> : null}
-                            <Badge variant="outline" className={cn("shrink-0 text-[10px]", overridden && "border-warning/30 bg-warning/10 text-warning")}>
-                              {overridden ? "已覆写" : "跟随全局"}
-                            </Badge>
-                            {target.auto_backfill_enabled ? (
-                              <Badge variant="outline" className="shrink-0 border-primary/30 bg-primary/10 text-[10px] text-primary">自动补全</Badge>
-                            ) : null}
-                          </div>
-                          <p className="truncate text-[11px] text-muted-foreground">
-                            #{target.downstream_channel_id} · {target.upstream_channel_name || "未绑定上游"} · {target.upstream_key_name || "无 Key"} · {pollInterval(target.poll_interval_seconds)}
-                          </p>
-                        </div>
-                        <Switch
-                          checked={target.enabled}
-                          disabled={Boolean(target.retired_at)}
-                          onCheckedChange={(enabled) => update(target.id, { enabled })}
-                          aria-label={`${target.name} 监控开关`}
-                        />
-                        <CollapsibleTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label={`${target.name} 配置`}>
-                            <ChevronDown className={cn("size-4 transition-transform", expanded && "rotate-180")} />
-                          </Button>
-                        </CollapsibleTrigger>
-                      </div>
-                      <CollapsibleContent>
-                        <div className="mt-3 space-y-4 border-l-2 border-border pl-4">
-                          <div className="mb-3 flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2 text-xs">
-                              <Switch checked={overridden} disabled={Boolean(target.retired_at)} onCheckedChange={(value) => setOverride(target.id, value)} aria-label={`${target.name} 覆写开关`} />
-                              <span>覆写此渠道</span>
-                            </div>
-                            {overridden ? (
-                              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => setOverride(target.id, false)}>
-                                <RotateCcw className="size-3.5" />
-                                恢复全局
-                              </Button>
-                            ) : null}
-                          </div>
-                          {overridden ? (
-                            <div className="space-y-4">
-                              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                                <NumberField label="上游补全延迟（秒）" value={target.backfill_delay_seconds} onChange={(value) => updateOverride(target.id, "backfill_delay_seconds", value)} />
-                                <NumberField label="采集间隔（秒）" value={target.poll_interval_seconds} min="10" step="5" onChange={(value) => updateOverride(target.id, "poll_interval_seconds", value)} />
-                              </div>
-                              <ThresholdEditor
-                                value={target.threshold_overrides ?? target.effective_thresholds}
-                                onChange={(value) => updateThresholdOverride(target.id, value)}
-                              />
-                            </div>
-                          ) : (
-                            <p className="text-xs text-muted-foreground">当前使用全局默认值</p>
-                          )}
-                          <div className="border-t border-border pt-4">
-                            <div className="flex items-center justify-between gap-3">
-                              <div>
-                                <Label className="text-xs font-medium">缺失数据自动补全</Label>
-                                <p className="mt-0.5 text-[11px] text-muted-foreground">
-                                  {target.upstream_channel_id && target.upstream_key_id
-                                    ? "下游超过补全延迟无数据时，按健康状态动态间隔使用绑定 Key 发起流式探测"
-                                    : "需先绑定上游渠道和 API Key"}
-                                </p>
-                              </div>
-                              <Switch
-                                checked={target.auto_backfill_enabled}
-                                disabled={Boolean(target.retired_at) || !target.upstream_channel_id || !target.upstream_key_id}
-                                onCheckedChange={(enabled) => update(target.id, {
-                                  auto_backfill_enabled: enabled,
-                                  backfill_api_format: enabled && !target.backfill_api_format ? "openai_chat" : target.backfill_api_format,
+
+                <div className="overflow-x-auto border-y border-border">
+                  <Table className="min-w-[860px] text-xs">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="w-10">
+                          <Checkbox
+                            checked={allFilteredSelected ? true : someFilteredSelected ? "indeterminate" : false}
+                            onCheckedChange={(checked) => toggleFilteredSelection(checked === true)}
+                            aria-label="选择当前渠道"
+                          />
+                        </TableHead>
+                        <TableHead>渠道</TableHead>
+                        <TableHead>当前绑定</TableHead>
+                        <TableHead className="w-64">主动健康探测</TableHead>
+                        <TableHead className="w-28">监控</TableHead>
+                        <TableHead className="w-20 text-right">策略</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {filteredTargets.length > 0 ? filteredTargets.map((target) => {
+                        const plan = plans.find((item) => item.id === target.probe_plan_id)
+                        return (
+                          <TableRow key={target.id}>
+                            <TableCell>
+                              <Checkbox
+                                checked={selectedTargetIDs.has(target.id)}
+                                onCheckedChange={(checked) => setSelectedTargetIDs((current) => {
+                                  const next = new Set(current)
+                                  if (checked === true) next.add(target.id)
+                                  else next.delete(target.id)
+                                  return next
                                 })}
-                                aria-label={`${target.name} 自动补全开关`}
+                                aria-label={`选择 ${target.name}`}
                               />
-                            </div>
-                            {target.auto_backfill_enabled ? (
-                              <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                                <div className="space-y-1">
-                                  <Label className="text-[11px] text-muted-foreground">探测模型</Label>
-                                  <Input
-                                    value={target.backfill_model}
-                                    onChange={(event) => update(target.id, { backfill_model: event.target.value })}
-                                    placeholder="例如 gpt-4.1-mini"
-                                    className="h-8 text-xs"
-                                  />
-                                </div>
-                                <div className="space-y-1">
-                                  <Label className="text-[11px] text-muted-foreground">API 格式</Label>
-                                  <Select
-                                    value={target.backfill_api_format || "openai_chat"}
-                                    onValueChange={(value) => update(target.id, { backfill_api_format: value as HealthBackfillAPIFormat })}
-                                  >
-                                    <SelectTrigger className="h-8 text-xs">
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
-                                      <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
-                                      <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
-                                    </SelectContent>
-                                  </Select>
-                                </div>
+                            </TableCell>
+                            <TableCell>
+                              <p className="max-w-56 truncate font-medium">{target.name}</p>
+                              <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">
+                                #{target.downstream_channel_id}{target.downstream_groups.length ? ` · ${target.downstream_groups.join(" / ")}` : ""}
+                              </p>
+                            </TableCell>
+                            <TableCell>
+                              <p className="max-w-56 truncate">{target.upstream_channel_name || "未绑定上游"}</p>
+                              <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">{target.upstream_key_name || "无 API Key"}</p>
+                            </TableCell>
+                            <TableCell>
+                              <Select
+                                value={target.probe_plan_id ? String(target.probe_plan_id) : "none"}
+                                onValueChange={(value) => assignTargets(new Set([target.id]), value)}
+                              >
+                                <SelectTrigger className="h-8">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="none">不主动探测</SelectItem>
+                                  {plans.map((item) => (
+                                    <SelectItem key={item.id} value={String(item.id)}>{item.name}{item.enabled ? "" : "（已停用）"}</SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              {plan ? (
+                                <p className="mt-1 truncate text-[10px] text-muted-foreground">
+                                  {plan.model} · {draft.filter((item) => item.probe_plan_id === plan.id).length} 个渠道共享
+                                </p>
+                              ) : null}
+                            </TableCell>
+                            <TableCell>
+                              <div className="flex items-center gap-2">
+                                <Switch checked={target.enabled} onCheckedChange={(enabled) => update(target.id, { enabled })} aria-label={`${target.name} 监控开关`} />
+                                <span>{target.enabled ? "开启" : "关闭"}</span>
                               </div>
-                            ) : null}
-                          </div>
-                        </div>
-                      </CollapsibleContent>
-                              </div>
-                            </Collapsible>
-                          )
-                        })}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className="h-8 px-2"
+                                onClick={() => setExpandedTargetID(expandedTargetID === target.id ? null : target.id)}
+                              >
+                                {targetHasOverride(target) ? "已覆写" : "默认"}
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        )
+                      }) : (
+                        <TableRow><TableCell colSpan={6} className="h-32 text-center text-muted-foreground">没有符合条件的渠道</TableCell></TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+
+                {expandedTarget ? (
+                  <section className="border-y border-border py-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-medium">{expandedTarget.name} 的独立策略</h4>
+                        <p className="mt-1 text-xs text-muted-foreground">仅在该渠道确实需要不同的判定节奏时启用。</p>
                       </div>
-                    </CollapsibleContent>
-                  </Collapsible>
-                )
-              })}
-            </div>
-          </section>
-            </>
+                      <div className="flex items-center gap-2 text-xs">
+                        <Switch checked={targetHasOverride(expandedTarget)} onCheckedChange={(enabled) => setOverride(expandedTarget.id, enabled)} />
+                        <span>覆写全局</span>
+                      </div>
+                    </div>
+                    {targetHasOverride(expandedTarget) ? (
+                      <div className="mt-4 space-y-4">
+                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                          <NumberField label="无请求多久后开始探测（秒）" value={expandedTarget.backfill_delay_seconds} onChange={(value) => updateOverride(expandedTarget.id, "backfill_delay_seconds", value)} />
+                          <NumberField label="采集间隔（秒）" value={expandedTarget.poll_interval_seconds} min="10" step="5" onChange={(value) => updateOverride(expandedTarget.id, "poll_interval_seconds", value)} />
+                        </div>
+                        <ThresholdEditor value={expandedTarget.threshold_overrides ?? expandedTarget.effective_thresholds} onChange={(value) => updateThresholdOverride(expandedTarget.id, value)} />
+                        <Button variant="ghost" size="sm" onClick={() => setOverride(expandedTarget.id, false)}>
+                          <RotateCcw className="size-4" />
+                          恢复全局策略
+                        </Button>
+                      </div>
+                    ) : (
+                      <p className="mt-4 text-xs text-muted-foreground">当前完整跟随高级策略中的全局设置。</p>
+                    )}
+                  </section>
+                ) : null}
+              </TabsContent>
+
+              <TabsContent value="plans" className="mt-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-medium">探测计划</h3>
+                    <p className="mt-1 text-xs text-muted-foreground">一个计划只发起一次实际请求，并把结果写给本轮到期的所有成员渠道。</p>
+                  </div>
+                  <Button size="sm" onClick={startCreatePlan}>
+                    <Plus className="size-4" />
+                    新建计划
+                  </Button>
+                </div>
+
+                <div className="overflow-x-auto border-y border-border">
+                  <Table className="min-w-[760px] text-xs">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>名称</TableHead>
+                        <TableHead>探测来源</TableHead>
+                        <TableHead>模型 / API</TableHead>
+                        <TableHead className="w-24">成员</TableHead>
+                        <TableHead className="w-24">状态</TableHead>
+                        <TableHead className="w-24 text-right">操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {plans.length > 0 ? plans.map((plan) => (
+                        <TableRow key={plan.id}>
+                          <TableCell className="font-medium">{plan.name}</TableCell>
+                          <TableCell>
+                            <p className="max-w-56 truncate">{plan.upstream_channel_name || `上游 #${plan.upstream_channel_id}`}</p>
+                            <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">{plan.upstream_key_name || `Key #${plan.upstream_key_id}`}</p>
+                          </TableCell>
+                          <TableCell>
+                            <p className="max-w-56 truncate">{plan.model}</p>
+                            <p className="mt-1 text-[10px] text-muted-foreground">{plan.api_format}</p>
+                          </TableCell>
+                          <TableCell>{draft.filter((target) => target.probe_plan_id === plan.id).length} 个</TableCell>
+                          <TableCell>
+                            <Badge variant="outline" className={plan.enabled ? "border-success/30 bg-success/10 text-success" : ""}>
+                              {plan.enabled ? "启用" : "停用"}
+                            </Badge>
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex justify-end gap-1">
+                              <Button variant="ghost" size="icon" className="size-8" onClick={() => startEditPlan(plan)} aria-label={`编辑 ${plan.name}`}>
+                                <Pencil className="size-4" />
+                              </Button>
+                              <Button variant="ghost" size="icon" className="size-8 text-danger" onClick={() => void deletePlan(plan)} aria-label={`删除 ${plan.name}`}>
+                                <Trash2 className="size-4" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )) : (
+                        <TableRow><TableCell colSpan={6} className="h-32 text-center text-muted-foreground">还没有探测计划。未分配计划的渠道只使用实际请求判断健康状态。</TableCell></TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+
+                {planDraft ? (
+                  <section className="border-y border-border py-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-medium">{editingPlanID === "new" ? "新建探测计划" : "编辑探测计划"}</h4>
+                        <p className="mt-1 text-xs text-muted-foreground">成员渠道独立判断是否到期，同一轮只执行一次物理探测。</p>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs">
+                        <Switch checked={planDraft.enabled} onCheckedChange={(enabled) => setPlanDraft((current) => current ? { ...current, enabled } : current)} />
+                        <span>{planDraft.enabled ? "启用" : "停用"}</span>
+                      </div>
+                    </div>
+                    <div className="mt-4 grid gap-3 md:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs">计划名称</Label>
+                        <Input value={planDraft.name} onChange={(event) => setPlanDraft({ ...planDraft, name: event.target.value })} placeholder="例如 OpenAI 主线路探测" />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">上游渠道与 API Key</Label>
+                        <Select
+                          value={`${planDraft.upstream_channel_id}:${planDraft.upstream_key_id}`}
+                          onValueChange={(value) => {
+                            const source = sourceOptions.find((item) => item.value === value)
+                            if (source) setPlanDraft({ ...planDraft, upstream_channel_id: source.upstreamChannelID, upstream_key_id: source.upstreamKeyID })
+                          }}
+                        >
+                          <SelectTrigger><SelectValue placeholder="选择实际探测来源" /></SelectTrigger>
+                          <SelectContent>
+                            {sourceOptions.map((source) => <SelectItem key={source.value} value={source.value}>{source.label}</SelectItem>)}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">探测模型</Label>
+                        <Input value={planDraft.model} onChange={(event) => setPlanDraft({ ...planDraft, model: event.target.value })} placeholder="例如 gpt-4.1-mini" />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">API 格式</Label>
+                        <Select value={planDraft.api_format} onValueChange={(value) => setPlanDraft({ ...planDraft, api_format: value as HealthBackfillAPIFormat })}>
+                          <SelectTrigger><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
+                            <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
+                            <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="mt-4 flex justify-end gap-2">
+                      <Button variant="outline" onClick={() => { setEditingPlanID(null); setPlanDraft(null) }}>取消</Button>
+                      <Button
+                        onClick={() => void savePlan()}
+                        disabled={savingPlan || !planDraft.name.trim() || !planDraft.model.trim() || !planDraft.upstream_channel_id || !planDraft.upstream_key_id}
+                      >
+                        {savingPlan ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
+                        保存计划
+                      </Button>
+                    </div>
+                  </section>
+                ) : null}
+              </TabsContent>
+
+              <TabsContent value="advanced" className="mt-5 space-y-6">
+                {defaults ? (
+                  <>
+                    <section className="border-b border-border pb-5">
+                      <h3 className="text-sm font-medium">采集节奏</h3>
+                      <p className="mt-1 text-xs text-muted-foreground">{currentTargets.filter((target) => !targetHasOverride(target)).length} 个渠道跟随这些设置。</p>
+                      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <NumberField label="无请求多久后开始探测（秒）" value={defaults.backfill_delay_seconds} onChange={(value) => updateDefault("backfill_delay_seconds", value)} />
+                        <NumberField label="健康数据采集间隔（秒）" value={defaults.poll_interval_seconds} min="10" step="5" onChange={(value) => updateDefault("poll_interval_seconds", value)} />
+                      </div>
+                      <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                        <NumberField label="健康探测间隔（秒）" value={defaults.backfill_interval_healthy_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_healthy_seconds", value)} />
+                        <NumberField label="降级探测间隔（秒）" value={defaults.backfill_interval_degraded_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_degraded_seconds", value)} />
+                        <NumberField label="故障探测间隔（秒）" value={defaults.backfill_interval_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_open_seconds", value)} />
+                        <NumberField label="恢复观察间隔（秒）" value={defaults.backfill_interval_half_open_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_half_open_seconds", value)} />
+                        <NumberField label="未知探测间隔（秒）" value={defaults.backfill_interval_unknown_seconds} min="10" max="3600" step="5" onChange={(value) => updateDefault("backfill_interval_unknown_seconds", value)} />
+                      </div>
+                    </section>
+                    <section className="border-b border-border pb-5">
+                      <h3 className="text-sm font-medium">执行限制</h3>
+                      <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                        <NumberField label="同时执行的探测计划（1–10）" value={defaults.probe_concurrency} min="1" max="10" onChange={(value) => updateDefault("probe_concurrency", value)} />
+                        <NumberField label="单计划超时（秒，5–120）" value={defaults.probe_timeout_seconds} min="5" max="120" step="5" onChange={(value) => updateDefault("probe_timeout_seconds", value)} />
+                        <NumberField label="整轮采集超时（秒，60–900）" value={defaults.collect_timeout_seconds} min="60" max="900" step="30" onChange={(value) => updateDefault("collect_timeout_seconds", value)} />
+                      </div>
+                    </section>
+                    <section>
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-medium">状态判定阈值</h3>
+                          <p className="mt-1 text-xs text-muted-foreground">只有修改这一部分时，保存前才需要预演状态影响。</p>
+                        </div>
+                        {thresholdsChanged ? <Badge variant="outline" className="border-warning/30 bg-warning/10 text-warning">待预演</Badge> : null}
+                      </div>
+                      <div className="mt-4">
+                        <ThresholdEditor value={defaults.thresholds} onChange={updateDefaultThresholds} />
+                      </div>
+                    </section>
+                  </>
+                ) : null}
+              </TabsContent>
+            </Tabs>
           )}
         </div>
         {preview ? (
@@ -1192,10 +1447,12 @@ function TargetSettingsSheet({
           </div>
         ) : null}
         <SheetFooter className="mt-5 border-t border-border pt-4">
-          <Button variant="outline" onClick={() => void runPreview()} disabled={loading || saving || previewing || !defaults || draft.length === 0}>
-            {previewing ? <Loader2 className="animate-spin" /> : <ShieldAlert />}
-            预演影响
-          </Button>
+          {activeTab === "advanced" && thresholdsChanged ? (
+            <Button variant="outline" onClick={() => void runPreview()} disabled={loading || saving || previewing || !defaults || draft.length === 0}>
+              {previewing ? <Loader2 className="animate-spin" /> : <ShieldAlert />}
+              预演阈值影响
+            </Button>
+          ) : null}
           <Button onClick={() => void save()} disabled={loading || saving || previewing || !defaults || draft.length === 0}>
             {saving ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
             保存配置
@@ -1396,14 +1653,14 @@ export default function HealthPage() {
     }
   }
 
-  async function syncTargets() {
+  async function openHealthSettings() {
     setSettingsOpen(true)
     setSettingsLoading(true)
     try {
-      const settings = await apiFetch<HealthSettings>("/health/settings?sync=true")
+      const settings = await apiFetch<HealthSettings>("/health/settings")
       setHealthSettings(settings)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "同步渠道失败")
+      toast.error(error instanceof Error ? error.message : "加载健康配置失败")
     } finally {
       setSettingsLoading(false)
     }
@@ -1411,6 +1668,8 @@ export default function HealthPage() {
 
   const summary = overview.data?.summary
   const activeStates = (summary?.healthy ?? 0) + (summary?.degraded ?? 0) + (summary?.open ?? 0) + (summary?.half_open ?? 0)
+  const probeConsumption = overview.data?.probe_consumption
+  const probePlans = probeConsumption?.plans ?? []
 
   return (
     <section className="space-y-4">
@@ -1444,7 +1703,7 @@ export default function HealthPage() {
               variant="outline"
               size="sm"
               className="border-primary/40 bg-primary/5 text-primary hover:bg-primary/10"
-              onClick={() => void syncTargets()}
+              onClick={() => void openHealthSettings()}
               disabled={settingsLoading}
               title="配置健康采集参数、全局状态阈值和单渠道阈值覆写"
             >
@@ -1468,7 +1727,7 @@ export default function HealthPage() {
           variant="ghost"
           size="sm"
           className="h-7 px-2 text-xs text-primary hover:bg-primary/10"
-          onClick={() => void syncTargets()}
+          onClick={() => void openHealthSettings()}
           disabled={settingsLoading}
         >
           打开设置
@@ -1479,21 +1738,31 @@ export default function HealthPage() {
         <div className="border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">{overview.error}</div>
       ) : null}
 
-      <div className="grid overflow-hidden rounded-md border border-border bg-card sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid overflow-hidden rounded-md border border-border bg-card sm:grid-cols-2 lg:grid-cols-6">
         <Metric label="健康渠道" value={String(summary?.healthy ?? 0)} detail={`${activeStates} 个启用监控`} tone="text-success" />
         <Metric label="降级 / 恢复" value={`${summary?.degraded ?? 0} / ${summary?.half_open ?? 0}`} detail="性能下降或恢复观察" tone="text-warning" />
         <Metric label="故障渠道" value={String(summary?.open ?? 0)} detail={`${summary?.unknown ?? 0} 个状态未知`} tone={(summary?.open ?? 0) > 0 ? "text-danger" : undefined} />
-        <Metric label="请求数" value={(summary?.request_count ?? 0).toLocaleString("en-US")} detail={`${window} 统计窗口`} />
-        <Metric label="可用率" value={percent(summary?.availability)} detail="优先采用下游请求结果" />
+        <Metric label="实际请求数" value={(summary?.request_count ?? 0).toLocaleString("en-US")} detail={`${window} 统计窗口`} />
+        <Metric label="总可用率" value={percent(summary?.availability)} detail="实际成功请求 / 实际有效请求" />
+        <Metric
+          label="主动探测消耗"
+          value={tokenCount(probeConsumption?.total.total_tokens)}
+          detail={`${(probeConsumption?.total.request_count ?? 0).toLocaleString("en-US")} 次实际探测`}
+        />
       </div>
 
       <div className="grid gap-4 border-b border-border pb-4 lg:grid-cols-2">
         <section className="min-w-0 lg:border-r lg:border-border lg:pr-4">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-sm font-medium"><CheckCircle2 className="size-4 text-success" />可用率趋势</h2>
-            <span className="text-[11px] text-muted-foreground">{overview.data?.trend.reduce((sum, point) => sum + point.request_count, 0) ?? 0} 个样本</span>
+            <h2 className="flex items-center gap-2 text-sm font-medium"><CheckCircle2 className="size-4 text-success" />总可用率</h2>
+            <span className="text-[11px] text-muted-foreground">{overview.data?.total_availability_trend?.reduce((sum, point) => sum + point.request_count, 0) ?? 0} 个实际请求</span>
           </div>
-          <TrendChart data={overview.data?.trend ?? []} window={window} mode="availability" />
+          <TrendChart
+            data={overview.data?.total_availability_trend ?? []}
+            window={window}
+            mode="availability"
+            availabilityLabel="总可用率"
+          />
         </section>
         <section className="min-w-0">
           <div className="mb-2 flex items-center justify-between">
@@ -1503,6 +1772,59 @@ export default function HealthPage() {
           <TrendChart data={overview.data?.trend ?? []} window={window} mode="performance" />
         </section>
       </div>
+
+      <section className="border-b border-border pb-4">
+        <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <h2 className="text-sm font-medium">探测消费</h2>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
+              按实际发出的主动探测请求统计，共享计划的渠道观测不会重复计费；重试按每次实际请求计入
+            </p>
+          </div>
+          <div className="text-right text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">{tokenCount(probeConsumption?.total.total_tokens)}</span> Token
+            <span className="mx-1">·</span>
+            {tokenCount(probeConsumption?.total.request_count)} 次请求
+          </div>
+        </div>
+        {probePlans.length === 0 ? (
+          <div className="flex h-24 items-center justify-center rounded-md border border-border text-xs text-muted-foreground">
+            当前窗口暂无可归属的主动探测请求
+          </div>
+        ) : (
+          <div className="rounded-md border border-border">
+            <Table className="min-w-[760px] text-xs">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>探测计划</TableHead>
+                  <TableHead className="text-right">实际请求</TableHead>
+                  <TableHead className="text-right">成功</TableHead>
+                  <TableHead className="text-right">Prompt</TableHead>
+                  <TableHead className="text-right">Completion</TableHead>
+                  <TableHead className="text-right">总 Token</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {probePlans.map((plan) => (
+                  <TableRow key={plan.probe_plan_id ?? "unassigned"}>
+                    <TableCell className="font-medium">{plan.name}</TableCell>
+                    <TableCell className="text-right tabular-nums">{plan.request_count.toLocaleString("en-US")}</TableCell>
+                    <TableCell className="text-right tabular-nums">{plan.success_count.toLocaleString("en-US")}</TableCell>
+                    <TableCell className="text-right tabular-nums">{tokenCount(plan.prompt_tokens)}</TableCell>
+                    <TableCell className="text-right tabular-nums">{tokenCount(plan.completion_tokens)}</TableCell>
+                    <TableCell className="text-right font-medium tabular-nums">{tokenCount(plan.total_tokens)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {(probeConsumption?.legacy_observation_count ?? 0) > 0 ? (
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            另有 {probeConsumption?.legacy_observation_count.toLocaleString("en-US")} 条历史探测观测缺少物理请求标识，未纳入上述消费合计。
+          </p>
+        ) : null}
+      </section>
 
       <section>
         <div className="mb-3 flex items-center justify-between gap-3">

@@ -101,6 +101,9 @@ type healthService interface {
 	Targets(includeRetired bool) ([]storage.HealthTarget, error)
 	Settings(includeRetired bool) (*healthservice.SettingsView, error)
 	UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error
+	CreateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error)
+	UpdateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error)
+	DeleteProbePlan(id uint) error
 	PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*healthservice.ThresholdPreview, error)
 	CollectNow(ctx context.Context) error
 	UpdateTargets(updates []storage.HealthTargetUpdate) error

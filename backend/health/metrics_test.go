@@ -170,6 +170,113 @@ func TestOverviewAggregatesGroupsFromActualRequestGroup(t *testing.T) {
 	}
 }
 
+func TestOverviewCalculatesTotalAvailabilityFromActualRequests(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(5 * time.Minute).Add(4 * time.Minute)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{
+		{DownstreamChannelID: 10, Name: "busy", RemoteStatus: 1, Enabled: true},
+		{DownstreamChannelID: 20, Name: "quiet", RemoteStatus: 1, Enabled: true},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetByChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		targetByChannel[target.DownstreamChannelID] = target
+	}
+	for index := 0; index < 9; index++ {
+		if err := repo.SaveObservation(&storage.HealthObservation{
+			TargetID: targetByChannel[10].ID, Source: "downstream",
+			SourceRecordID:      "success-" + time.Duration(index).String(),
+			DownstreamChannelID: 10, Success: true,
+			StartedAt: now.Add(-time.Duration(20-index) * time.Second), CollectedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := []storage.HealthObservation{
+		{
+			TargetID: targetByChannel[20].ID, Source: "downstream", SourceRecordID: "failure",
+			DownstreamChannelID: 20, Success: false,
+			StartedAt: now.Add(-10 * time.Second), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[20].ID, Source: "upstream", SourceRecordID: "probe",
+			DownstreamChannelID: 20, Success: true, MatchConfidence: "active_probe",
+			StartedAt: now.Add(-5 * time.Second), CollectedAt: now,
+		},
+	}
+	for index := range rows {
+		if err := repo.SaveObservation(&rows[index]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overview, err := NewService(repo, nil, nil, nil).Overview(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overview.Summary.RequestCount != 10 || overview.Summary.Availability == nil ||
+		math.Abs(*overview.Summary.Availability-0.9) > 0.0001 {
+		t.Fatalf("summary = %#v, want 9 successful actual requests out of 10", overview.Summary)
+	}
+	if len(overview.TotalAvailabilityTrend) != 1 {
+		t.Fatalf("total availability trend = %#v, want one bucket", overview.TotalAvailabilityTrend)
+	}
+	point := overview.TotalAvailabilityTrend[0]
+	if point.RequestCount != 10 || point.Availability == nil ||
+		math.Abs(*point.Availability-0.9) > 0.0001 {
+		t.Fatalf("total availability point = %#v, want 0.9 from actual requests", point)
+	}
+}
+
+func TestAggregateProbeConsumptionDeduplicatesFanOutAndCountsRetries(t *testing.T) {
+	planAID, planBID := uint(11), uint(22)
+	rows := []storage.HealthObservation{
+		{
+			ProbeRequestID: "request-a-1", ProbePlanID: &planAID, Success: true,
+			PromptTokens: int64Ptr(10), CompletionTokens: int64Ptr(5),
+		},
+		{
+			ProbeRequestID: "request-a-1", ProbePlanID: &planAID, Success: true,
+			PromptTokens: int64Ptr(10), CompletionTokens: int64Ptr(5),
+		},
+		{
+			ProbeRequestID: "request-a-2", ProbePlanID: &planAID, Success: false,
+			PromptTokens: int64Ptr(3),
+		},
+		{
+			ProbeRequestID: "request-b-1", ProbePlanID: &planBID, Success: true,
+			PromptTokens: int64Ptr(7), CompletionTokens: int64Ptr(2), CacheTokens: int64Ptr(1),
+		},
+		{Success: true},
+	}
+	got := aggregateProbeConsumption(rows, []storage.HealthProbePlan{
+		{ID: planAID, Name: "计划 A"},
+		{ID: planBID, Name: "计划 B"},
+	})
+
+	if got.Total.RequestCount != 3 || got.Total.SuccessCount != 2 ||
+		got.Total.PromptTokens != 20 || got.Total.CompletionTokens != 7 ||
+		got.Total.CacheTokens != 1 || got.Total.TotalTokens != 28 {
+		t.Fatalf("total probe consumption = %#v", got.Total)
+	}
+	if got.LegacyObservationCount != 1 || len(got.Plans) != 2 {
+		t.Fatalf("probe consumption overview = %#v", got)
+	}
+	if got.Plans[0].Name != "计划 A" || got.Plans[0].RequestCount != 2 ||
+		got.Plans[0].SuccessCount != 1 || got.Plans[0].TotalTokens != 18 {
+		t.Fatalf("plan A consumption = %#v", got.Plans[0])
+	}
+	if got.Plans[1].Name != "计划 B" || got.Plans[1].RequestCount != 1 ||
+		got.Plans[1].SuccessCount != 1 || got.Plans[1].TotalTokens != 10 {
+		t.Fatalf("plan B consumption = %#v", got.Plans[1])
+	}
+}
+
 func TestOverviewPreservesLegacyObservationsWithoutRequestGroup(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now().Truncate(time.Second)
