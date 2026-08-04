@@ -22,6 +22,7 @@ const (
 	ScopeEventsSubscribe = "events:subscribe"
 	ScopeDownstreamRead  = "downstream:read"
 	ScopeRatesRead       = "rates:read"
+	ScopeHealthRead      = "health:read"
 )
 
 type ScopeDefinition struct {
@@ -34,6 +35,7 @@ var supportedScopes = []ScopeDefinition{
 	{Scope: ScopeEventsSubscribe, Name: "事件订阅", Description: "通过 WebSocket 订阅事件"},
 	{Scope: ScopeDownstreamRead, Name: "下游只读", Description: "读取下游实例和渠道绑定信息"},
 	{Scope: ScopeRatesRead, Name: "倍率只读", Description: "读取倍率分组和倍率变化历史"},
+	{Scope: ScopeHealthRead, Name: "健康只读", Description: "读取渠道健康概览、趋势和探测消费"},
 }
 
 func ScopeDefinitions() []ScopeDefinition {

@@ -142,12 +142,15 @@ export function ExternalAPIClientsPanel() {
             外部 API 客户端
           </div>
           <p className="max-w-3xl text-sm leading-6 text-muted-foreground">
-            为外部程序创建独立机器凭据，通过{" "}
+            为外部程序创建独立机器凭据，可调用只读 REST API 或通过{" "}
             <code className="rounded bg-muted px-1 py-0.5 text-xs">
               /v1/events/ws
             </code>{" "}
-            管理外部程序使用的独立机器凭据。API Key 只负责身份鉴权，具体调用能力由各 API 自己定义。
-            WebSocket 的事件类型、来源、级别和聚合过滤由连接订阅消息决定。
+            订阅事件。健康数据可从{" "}
+            <code className="rounded bg-muted px-1 py-0.5 text-xs">
+              /v1/health/overview
+            </code>{" "}
+            获取，具体调用能力由客户端权限决定。
           </p>
         </div>
         <Button
@@ -591,6 +594,11 @@ const defaultScopeDefinitions = [
     scope: "rates:read",
     name: "倍率只读",
     description: "读取倍率分组和倍率变化历史",
+  },
+  {
+    scope: "health:read",
+    name: "健康只读",
+    description: "读取渠道健康概览、趋势和探测消费",
   },
 ]
 

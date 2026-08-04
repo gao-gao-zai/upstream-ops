@@ -14,6 +14,7 @@ WebSocket 事件订阅：GET /v1/events/ws
 下游渠道只读：GET /v1/downstream/channels
 倍率分组只读：GET /v1/rate-groups
 倍率变化历史：GET /v1/rate-changes
+健康数据只读：GET /v1/health/overview
 ```
 
 外部程序可以按事件类型、来源、级别和业务对象订阅事件，也可以使用 `*` 接收
@@ -30,7 +31,7 @@ WebSocket 事件订阅：GET /v1/events/ws
 | 默认端口 | `8420` | `8418` |
 | 鉴权 | 独立 API Key | WebUI 登录 Token |
 | 路径 | `/v1/*` | `/api/*` |
-| 当前能力 | WebSocket 事件订阅、下游及倍率只读查询 | 系统管理与业务操作 |
+| 当前能力 | WebSocket 事件订阅、下游、倍率及健康数据只读查询 | 系统管理与业务操作 |
 
 外部 API Key 不能访问 `/api/*`，WebUI 登录 Token 也不能用于连接
 `/v1/events/ws`。
@@ -128,6 +129,7 @@ API Key 权限由 scope 控制：
 events:subscribe
 downstream:read
 rates:read
+health:read
 ```
 
 | scope | 允许访问 |
@@ -135,6 +137,7 @@ rates:read
 | `events:subscribe` | `/v1/events/ws` |
 | `downstream:read` | `/v1/downstream`、`/v1/downstream/channels` |
 | `rates:read` | `/v1/rate-groups`、`/v1/rate-changes` |
+| `health:read` | `/v1/health/overview` |
 
 WebUI 可以为每个客户端选择 scope。新建客户端默认勾选当前已知的全部 scope；
 已有客户端不会自动提权。事件 API 本身不保存事件类型、来源或级别限制，具体过滤
@@ -199,6 +202,30 @@ GET /v1/rate-changes?scope=bound&page=1&page_size=50&channel_id=7
   }
 }
 ```
+
+### 6.5 健康概览
+
+```text
+GET /v1/health/overview?window=24h
+```
+
+需要 `health:read`。默认查询最近 `1h`，`window` 支持 `15m`、`1h`、`6h`、
+`24h`、`7d` 和 `30d`。也可以使用 Unix 秒指定时间范围：
+
+```text
+GET /v1/health/overview?start=1785751200&end=1785837600
+```
+
+自定义查询范围最大为 31 天。响应包含：
+
+- 全部渠道的健康状态和基于实际请求计算的总可用率。
+- 按下游分组聚合的健康状态、指标和趋势。
+- 各渠道的健康状态、指标和上游渠道归属。
+- 健康指标趋势和基于实际请求的总可用率趋势。
+- 全部及各探测计划的请求数、成功数和 Token 消费。
+
+外部响应不会返回上游 Key ID 或名称、探测模型、API 格式、阈值配置和其他健康
+监控内部配置。
 
 ## 7. 建立 WebSocket 连接
 

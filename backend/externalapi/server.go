@@ -15,6 +15,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/health"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"golang.org/x/net/websocket"
 )
@@ -36,6 +37,7 @@ type Server struct {
 	log              *slog.Logger
 	downstreamReader DownstreamReader
 	ratesReader      RatesReader
+	healthReader     HealthReader
 
 	connectionsMu sync.Mutex
 	connections   map[uint]int
@@ -82,9 +84,18 @@ type RatesReader interface {
 	ListChangeViewsPage(uint, storage.RateScope, int, int) ([]storage.RateChangeView, int64, error)
 }
 
-func (s *Server) SetReadDependencies(downstreamReader DownstreamReader, ratesReader RatesReader) {
+type HealthReader interface {
+	Overview(start, end time.Time) (*health.Overview, error)
+}
+
+func (s *Server) SetReadDependencies(
+	downstreamReader DownstreamReader,
+	ratesReader RatesReader,
+	healthReader HealthReader,
+) {
 	s.downstreamReader = downstreamReader
 	s.ratesReader = ratesReader
+	s.healthReader = healthReader
 }
 
 func (s *Server) Handler() http.Handler {
@@ -94,6 +105,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/downstream/channels", s.serveDownstreamChannels)
 	mux.HandleFunc("/v1/rate-groups", s.serveRateGroups)
 	mux.HandleFunc("/v1/rate-changes", s.serveRateChanges)
+	mux.HandleFunc("/v1/health/overview", s.serveHealthOverview)
 	return mux
 }
 

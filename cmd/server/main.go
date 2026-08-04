@@ -246,7 +246,7 @@ func main() {
 			ReplayLimit:      cfg.ExternalAPI.ReplayLimit,
 			AllowedOrigins:   cfg.ExternalAPI.AllowedOrigins,
 		}, events, externalAuth, externalCatalog, log)
-		externalEventServer.SetReadDependencies(downstreamSvc, rates)
+		externalEventServer.SetReadDependencies(downstreamSvc, rates, healthSvc)
 		externalHTTPServer = &http.Server{
 			Addr:              net.JoinHostPort(cfg.ExternalAPI.Host, fmt.Sprint(cfg.ExternalAPI.Port)),
 			Handler:           externalEventServer.Handler(),
@@ -258,7 +258,12 @@ func main() {
 				os.Exit(1)
 			}
 		}()
-		log.Info("external API server listening", "addr", externalHTTPServer.Addr, "websocket", "/v1/events/ws")
+		log.Info(
+			"external API server listening",
+			"addr", externalHTTPServer.Addr,
+			"websocket", "/v1/events/ws",
+			"health_overview", "/v1/health/overview",
+		)
 	} else {
 		log.Info("external API server disabled")
 	}

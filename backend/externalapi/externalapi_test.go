@@ -9,12 +9,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/health"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"golang.org/x/net/websocket"
 )
@@ -524,12 +526,61 @@ func (f *fakeRatesReader) ListChangeViewsPage(_ uint, scope storage.RateScope, p
 	}}}, 51, nil
 }
 
+type fakeHealthReader struct {
+	start time.Time
+	end   time.Time
+}
+
+func (f *fakeHealthReader) Overview(start, end time.Time) (*health.Overview, error) {
+	f.start, f.end = start, end
+	availability := 0.75
+	return &health.Overview{
+		Start: start,
+		End:   end,
+		Summary: health.OverviewSummary{
+			Healthy: 1, Degraded: 1, RequestCount: 4, Availability: &availability,
+		},
+		Groups: []health.GroupOverview{{
+			Key: "downstream:default", Name: "默认组", State: storage.HealthStateDegraded,
+			ChannelCount: 2, EnabledChannelCount: 2,
+			Metrics: health.Metrics{RequestCount: 4, SuccessCount: 3, FailureCount: 1},
+			Trend:   []health.TrendPoint{{Time: start, Availability: &availability, RequestCount: 4}},
+		}},
+		Channels: []health.ChannelOverview{{
+			Target: storage.HealthTarget{
+				ID: 7, DownstreamChannelID: 9, Name: "channel-a",
+				Enabled: true, RemoteStatus: 1, UpstreamChannelID: 3,
+				UpstreamChannelName: "upstream-a", UpstreamGroup: "group-a",
+				UpstreamKeyID: 88, UpstreamKeyName: "key-secret",
+				ProbePlanID:       func() *uint { value := uint(4); return &value }(),
+				BackfillModel:     "probe-secret-model",
+				BackfillAPIFormat: "private-format",
+			},
+			DownstreamGroups: []string{"默认组"}, State: storage.HealthStateHealthy,
+			Metrics:                  health.Metrics{RequestCount: 2, SuccessCount: 2, Availability: &availability},
+			DownstreamFailureMatched: 1,
+		}},
+		Trend:                  []health.TrendPoint{{Time: start, Availability: &availability, RequestCount: 4}},
+		TotalAvailabilityTrend: []health.TrendPoint{{Time: start, Availability: &availability, RequestCount: 3}},
+		ProbeConsumption: health.ProbeConsumptionOverview{
+			Total: health.ProbeConsumption{RequestCount: 2, SuccessCount: 2, TotalTokens: 10},
+			Plans: []health.ProbePlanConsumption{{
+				ProbePlanID: func() *uint { value := uint(4); return &value }(),
+				Name:        "默认探测计划",
+				ProbeConsumption: health.ProbeConsumption{
+					RequestCount: 2, SuccessCount: 2, TotalTokens: 10,
+				},
+			}},
+		},
+	}, nil
+}
+
 func TestExternalReadAPIsAuthenticateAndProjectData(t *testing.T) {
 	env := newExternalTestEnv(t)
 	credential, err := env.auth.Create(ClientInput{
 		Name:    "readonly",
 		Enabled: true,
-		Scopes:  []string{ScopeDownstreamRead, ScopeRatesRead},
+		Scopes:  []string{ScopeDownstreamRead, ScopeRatesRead, ScopeHealthRead},
 	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -544,6 +595,7 @@ func TestExternalReadAPIsAuthenticateAndProjectData(t *testing.T) {
 	}
 
 	var fakeRates fakeRatesReader
+	var fakeHealth fakeHealthReader
 	serverImpl := NewServer(ServerConfig{}, env.bus, env.auth, env.catalog, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	serverImpl.SetReadDependencies(
 		fakeDownstreamReader{
@@ -561,6 +613,7 @@ func TestExternalReadAPIsAuthenticateAndProjectData(t *testing.T) {
 			}},
 		},
 		&fakeRates,
+		&fakeHealth,
 	)
 	server := httptest.NewServer(serverImpl.Handler())
 	defer server.Close()
@@ -608,5 +661,51 @@ func TestExternalReadAPIsAuthenticateAndProjectData(t *testing.T) {
 	}
 	if response = request("/v1/rate-changes?page_size=101", credential.APIKey); response.Code != http.StatusBadRequest {
 		t.Fatalf("invalid page_size status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	if response = request("/v1/health/overview", ""); response.Code != http.StatusUnauthorized {
+		t.Fatalf("health missing key status=%d body=%s", response.Code, response.Body.String())
+	}
+	if response = request("/v1/health/overview", eventOnly.APIKey); response.Code != http.StatusForbidden {
+		t.Fatalf("health missing scope status=%d body=%s", response.Code, response.Body.String())
+	}
+	response = request("/v1/health/overview?window=24h", credential.APIKey)
+	if response.Code != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", response.Code, response.Body.String())
+	}
+	body = response.Body.String()
+	for _, expected := range []string{
+		`"summary"`, `"groups"`, `"channels"`, `"trend"`,
+		`"total_availability_trend"`, `"probe_consumption"`,
+		`downstream:default`,
+	} {
+		if !strings.Contains(body, expected) {
+			t.Fatalf("health response missing %q: %s", expected, body)
+		}
+	}
+	for _, forbidden := range []string{
+		"key-secret", "probe-secret-model", "private-format",
+		"effective_thresholds", "threshold_overrides",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("health response leaked %q: %s", forbidden, body)
+		}
+	}
+	if fakeHealth.end.Sub(fakeHealth.start) != 24*time.Hour {
+		t.Fatalf("health window = %s", fakeHealth.end.Sub(fakeHealth.start))
+	}
+
+	start := time.Unix(1_700_000_000, 0)
+	end := start.Add(2 * time.Hour)
+	response = request(
+		"/v1/health/overview?start="+strconv.FormatInt(start.Unix(), 10)+"&end="+strconv.FormatInt(end.Unix(), 10),
+		credential.APIKey,
+	)
+	if response.Code != http.StatusOK || !fakeHealth.start.Equal(start) || !fakeHealth.end.Equal(end) {
+		t.Fatalf("health range status=%d start=%s end=%s body=%s",
+			response.Code, fakeHealth.start, fakeHealth.end, response.Body.String())
+	}
+	if response = request("/v1/health/overview?window=2h", credential.APIKey); response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid health window status=%d body=%s", response.Code, response.Body.String())
 	}
 }
