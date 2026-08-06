@@ -37,10 +37,27 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { Switch } from "@/components/ui/switch"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -48,9 +65,11 @@ import { apiFetch } from "@/lib/api"
 import type {
   HealthChannelOverview,
   HealthBackfillAPIFormat,
+  HealthDedicatedProbePlanResult,
   HealthGroupOverview,
   HealthObservation,
   ChannelAPIKey,
+  ChannelAPIKeyGroup,
   HealthProbePlan,
   HealthProbeSource,
   HealthSettings,
@@ -729,6 +748,110 @@ type HealthProbePlanDraft = Pick<
   "name" | "enabled" | "probe_only" | "upstream_channel_id" | "upstream_key_id" | "model" | "api_format"
 >
 
+type ProbeSourceOption = {
+  value: string
+  upstreamChannelID: number
+  upstreamChannelName: string
+  upstreamKeyID: number
+  upstreamKeyName: string
+  upstreamGroupKey: string
+  upstreamGroupName: string
+  upstreamGroupDescription?: string
+  upstreamGroupRatio?: number
+  status?: string
+}
+
+type DownstreamTargetGroup = {
+  key: string
+  name: string
+  targets: HealthTarget[]
+}
+
+type DedicatedProbePlanDraft = {
+  targetID: number
+  name: string
+  upstreamChannelID: number
+  upstreamChannelName: string
+  upstreamGroupKey: string
+  upstreamGroupName: string
+  model: string
+  apiFormat: HealthBackfillAPIFormat
+}
+
+const createDedicatedProbePlanValue = "__create_dedicated_probe_plan__"
+
+function upstreamKeyGroupKey(key: ChannelAPIKey) {
+  if (key.group_id != null) return `id:${key.group_id}`
+  const code = key.group?.trim()
+  if (code) return `code:${code}`
+  const name = key.group_name?.trim()
+  if (name) return `name:${name}`
+  return "default"
+}
+
+function upstreamKeyGroupName(key: ChannelAPIKey) {
+  return key.group_name?.trim() ||
+    key.group?.trim() ||
+    (key.group_id != null ? `分组 #${key.group_id}` : "默认上游分组")
+}
+
+function upstreamAPIKeyGroupKey(group: ChannelAPIKeyGroup) {
+  if (group.id != null) return `id:${group.id}`
+  const name = group.name.trim()
+  return name ? `code:${name}` : "default"
+}
+
+function downstreamTargetGroup(target: HealthTarget) {
+  const names = Array.from(new Set(target.downstream_groups.map((name) => name.trim()).filter(Boolean)))
+    .sort((left, right) => left.localeCompare(right, "zh-CN"))
+  return {
+    key: names.length > 0 ? names.join("\u0000") : "__ungrouped__",
+    name: names.length > 0 ? names.join(" / ") : "未分组",
+  }
+}
+
+function targetUpstreamGroup(target: HealthTarget, probeSources: HealthProbeSource[]) {
+  const source = probeSources.find((item) => item.channel_id === target.upstream_channel_id)
+  const targetGroupName = target.upstream_group?.trim()
+  if (!source) {
+    return targetGroupName && targetGroupName !== "未知"
+      ? { key: `name:${targetGroupName}`, name: targetGroupName }
+      : null
+  }
+
+  const boundKey = source.keys.find((key) => key.id === target.upstream_key_id)
+  if (boundKey) {
+    const groupKey = upstreamKeyGroupKey(boundKey)
+    const boundGroupName = upstreamKeyGroupName(boundKey)
+    const metadata = source.groups.find((group) =>
+      upstreamAPIKeyGroupKey(group) === groupKey || group.name.trim() === boundGroupName,
+    )
+    return {
+      key: metadata ? upstreamAPIKeyGroupKey(metadata) : groupKey,
+      name: metadata?.name.trim() || boundGroupName,
+    }
+  }
+
+  const groupName = targetGroupName
+  if (!groupName) return null
+  const metadata = source.groups.find((group) => group.name.trim() === groupName)
+  if (metadata) {
+    return {
+      key: upstreamAPIKeyGroupKey(metadata),
+      name: metadata.name.trim(),
+    }
+  }
+  const groupKey = source.keys.find((key) =>
+    key.group_name?.trim() === groupName || key.group?.trim() === groupName,
+  )
+  return groupKey ? {
+    key: upstreamKeyGroupKey(groupKey),
+    name: upstreamKeyGroupName(groupKey),
+  } : groupName !== "未知"
+    ? { key: `name:${groupName}`, name: groupName }
+    : null
+}
+
 function thresholdSettingsSignature(defaults: HealthSettings["defaults"], targets: HealthTarget[]) {
   return JSON.stringify({
     defaults: defaults.thresholds,
@@ -764,7 +887,10 @@ function TargetSettingsSheet({
   const [selectedTargetIDs, setSelectedTargetIDs] = useState<Set<number>>(new Set())
   const [editingPlanID, setEditingPlanID] = useState<number | "new" | null>(null)
   const [planDraft, setPlanDraft] = useState<HealthProbePlanDraft | null>(null)
+  const [selectedProbeGroup, setSelectedProbeGroup] = useState("")
   const [savingPlan, setSavingPlan] = useState(false)
+  const [dedicatedPlanDraft, setDedicatedPlanDraft] = useState<DedicatedProbePlanDraft | null>(null)
+  const [creatingDedicatedPlan, setCreatingDedicatedPlan] = useState(false)
   const [search, setSearch] = useState("")
   const [initialThresholds, setInitialThresholds] = useState("")
   const { confirm, dialog } = useConfirm()
@@ -792,6 +918,9 @@ function TargetSettingsSheet({
     setSelectedTargetIDs(new Set())
     setEditingPlanID(null)
     setPlanDraft(null)
+    setSelectedProbeGroup("")
+    setDedicatedPlanDraft(null)
+    setCreatingDedicatedPlan(false)
     setSearch("")
     setInitialThresholds(thresholdSettingsSignature(nextDefaults, targets))
   }, [settings, open])
@@ -815,13 +944,7 @@ function TargetSettingsSheet({
   }, [currentTargets, plans, search])
 
   const sourceOptions = useMemo(() => {
-    const options = new Map<string, {
-      value: string
-      upstreamChannelID: number
-      upstreamKeyID: number
-      label: string
-      status?: string
-    }>()
+    const options = new Map<string, ProbeSourceOption>()
     for (const source of probeSources) {
       for (const key of source.keys) {
         if (key.status && key.status !== "active") continue
@@ -829,8 +952,13 @@ function TargetSettingsSheet({
         options.set(value, {
           value,
           upstreamChannelID: source.channel_id,
+          upstreamChannelName: source.channel_name,
           upstreamKeyID: key.id,
-          label: `${source.channel_name} · ${key.name || `Key #${key.id}`}`,
+          upstreamKeyName: key.name || `Key #${key.id}`,
+          upstreamGroupKey: upstreamKeyGroupKey(key),
+          upstreamGroupName: upstreamKeyGroupName(key),
+          upstreamGroupDescription: key.group_description,
+          upstreamGroupRatio: key.group_ratio,
           status: key.status,
         })
       }
@@ -842,12 +970,151 @@ function TargetSettingsSheet({
       options.set(value, {
         value,
         upstreamChannelID: target.upstream_channel_id,
+        upstreamChannelName: target.upstream_channel_name || `上游 #${target.upstream_channel_id}`,
         upstreamKeyID: target.upstream_key_id,
-        label: `${target.upstream_channel_name || `上游 #${target.upstream_channel_id}`} · ${target.upstream_key_name || `Key #${target.upstream_key_id}`}`,
+        upstreamKeyName: target.upstream_key_name || `Key #${target.upstream_key_id}`,
+        upstreamGroupKey: target.upstream_group?.trim() ? `name:${target.upstream_group.trim()}` : "default",
+        upstreamGroupName: target.upstream_group?.trim() || "默认上游分组",
       })
     }
     return Array.from(options.values())
   }, [currentTargets, probeSources])
+
+  const sourceChannels = useMemo(() => {
+    const channels = new Map<number, string>()
+    for (const source of probeSources) {
+      channels.set(source.channel_id, source.channel_name)
+    }
+    for (const source of sourceOptions) {
+      channels.set(source.upstreamChannelID, source.upstreamChannelName)
+    }
+    return Array.from(channels, ([id, name]) => ({ id, name }))
+      .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"))
+  }, [probeSources, sourceOptions])
+
+  const upstreamGroupOptions = useMemo(() => {
+    const groups = new Map<string, {
+      key: string
+      name: string
+      description?: string
+      ratio?: number
+      keyCount: number
+    }>()
+    const channelGroups = probeSources.find(
+      (source) => source.channel_id === planDraft?.upstream_channel_id,
+    )?.groups ?? []
+    for (const group of channelGroups) {
+      const key = upstreamAPIKeyGroupKey(group)
+      groups.set(key, {
+        key,
+        name: group.name,
+        description: group.description,
+        ratio: group.ratio,
+        keyCount: 0,
+      })
+    }
+    for (const source of sourceOptions) {
+      if (source.upstreamChannelID !== planDraft?.upstream_channel_id) continue
+      const existing = groups.get(source.upstreamGroupKey)
+      if (existing) {
+        existing.keyCount++
+        continue
+      }
+      groups.set(source.upstreamGroupKey, {
+        key: source.upstreamGroupKey,
+        name: source.upstreamGroupName,
+        description: source.upstreamGroupDescription,
+        ratio: source.upstreamGroupRatio,
+        keyCount: 1,
+      })
+    }
+    return Array.from(groups.values())
+      .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"))
+  }, [planDraft?.upstream_channel_id, probeSources, sourceOptions])
+
+  const selectedGroupKeys = useMemo(
+    () => sourceOptions
+      .filter((source) =>
+        source.upstreamChannelID === planDraft?.upstream_channel_id &&
+        source.upstreamGroupKey === selectedProbeGroup,
+      )
+      .sort((left, right) => left.upstreamKeyName.localeCompare(right.upstreamKeyName, "zh-CN")),
+    [planDraft?.upstream_channel_id, selectedProbeGroup, sourceOptions],
+  )
+
+  const selectedProbeSource = useMemo(
+    () => sourceOptions.find((source) =>
+      source.upstreamChannelID === planDraft?.upstream_channel_id &&
+      source.upstreamKeyID === planDraft?.upstream_key_id,
+    ) ?? null,
+    [planDraft?.upstream_channel_id, planDraft?.upstream_key_id, sourceOptions],
+  )
+
+  const groupedFilteredTargets = useMemo(() => {
+    const groups = new Map<string, DownstreamTargetGroup>()
+    for (const target of filteredTargets) {
+      const group = downstreamTargetGroup(target)
+      const existing = groups.get(group.key)
+      if (existing) {
+        existing.targets.push(target)
+      } else {
+        groups.set(group.key, { ...group, targets: [target] })
+      }
+    }
+    return Array.from(groups.values()).sort((left, right) => {
+      if (left.key === "__ungrouped__") return 1
+      if (right.key === "__ungrouped__") return -1
+      return left.name.localeCompare(right.name, "zh-CN")
+    })
+  }, [filteredTargets])
+
+  const planSourceOptions = useMemo(() => {
+    const options = new Map<number, ProbeSourceOption>()
+    for (const plan of plans) {
+      const source = sourceOptions.find((item) =>
+        item.upstreamChannelID === plan.upstream_channel_id &&
+        item.upstreamKeyID === plan.upstream_key_id,
+      )
+      if (source) options.set(plan.id, source)
+    }
+    return options
+  }, [plans, sourceOptions])
+
+  const groupedProbePlans = useMemo(() => {
+    const groups = new Map<string, {
+      key: string
+      upstreamChannelName: string
+      upstreamGroupName: string
+      plans: HealthProbePlan[]
+    }>()
+    for (const plan of plans) {
+      const source = planSourceOptions.get(plan.id)
+      const upstreamChannelName = source?.upstreamChannelName ||
+        plan.upstream_channel_name ||
+        `上游 #${plan.upstream_channel_id}`
+      const upstreamGroupName = source?.upstreamGroupName || "分组未知"
+      const key = `${plan.upstream_channel_id}:${source?.upstreamGroupKey || "unknown"}`
+      const existing = groups.get(key)
+      if (existing) {
+        existing.plans.push(plan)
+      } else {
+        groups.set(key, { key, upstreamChannelName, upstreamGroupName, plans: [plan] })
+      }
+    }
+    return Array.from(groups.values()).sort((left, right) => {
+      const channelOrder = left.upstreamChannelName.localeCompare(right.upstreamChannelName, "zh-CN")
+      return channelOrder || left.upstreamGroupName.localeCompare(right.upstreamGroupName, "zh-CN")
+    })
+  }, [planSourceOptions, plans])
+
+  useEffect(() => {
+    if (!planDraft?.upstream_channel_id || !planDraft.upstream_key_id || selectedProbeGroup) return
+    const source = sourceOptions.find((item) =>
+      item.upstreamChannelID === planDraft.upstream_channel_id &&
+      item.upstreamKeyID === planDraft.upstream_key_id,
+    )
+    if (source) setSelectedProbeGroup(source.upstreamGroupKey)
+  }, [planDraft?.upstream_channel_id, planDraft?.upstream_key_id, selectedProbeGroup, sourceOptions])
 
   const expandedTarget = draft.find((target) => target.id === expandedTargetID) ?? null
   const allFilteredSelected = filteredTargets.length > 0 &&
@@ -945,6 +1212,72 @@ function TargetSettingsSheet({
       : target))
   }
 
+  function startCreateDedicatedPlan(target: HealthTarget) {
+    if (!target.upstream_channel_id) {
+      toast.error("该渠道尚未绑定上游渠道")
+      return
+    }
+    const group = targetUpstreamGroup(target, probeSources)
+    if (!group) {
+      toast.error("无法从当前绑定中识别上游分组，请刷新上游 Key 后重试")
+      return
+    }
+    const currentPlan = plans.find((plan) => plan.id === target.probe_plan_id)
+    const matchingPlan = plans.find((plan) => {
+      const source = planSourceOptions.get(plan.id)
+      return plan.upstream_channel_id === target.upstream_channel_id &&
+        source?.upstreamGroupKey === group.key
+    })
+    const sameChannelPlan = plans.find(
+      (plan) => plan.upstream_channel_id === target.upstream_channel_id,
+    )
+    const suggestedPlan = currentPlan || matchingPlan || sameChannelPlan
+    const upstreamChannelName = probeSources.find(
+      (source) => source.channel_id === target.upstream_channel_id,
+    )?.channel_name || target.upstream_channel_name || `上游 #${target.upstream_channel_id}`
+    setDedicatedPlanDraft({
+      targetID: target.id,
+      name: `${upstreamChannelName} · ${group.name}`,
+      upstreamChannelID: target.upstream_channel_id,
+      upstreamChannelName,
+      upstreamGroupKey: group.key,
+      upstreamGroupName: group.name,
+      model: target.backfill_model.trim() || suggestedPlan?.model || "",
+      apiFormat: target.backfill_api_format || suggestedPlan?.api_format || "openai_chat",
+    })
+  }
+
+  async function createDedicatedPlan() {
+    if (!dedicatedPlanDraft) return
+    setCreatingDedicatedPlan(true)
+    try {
+      const result = await apiFetch<HealthDedicatedProbePlanResult>("/health/probe-plans/dedicated", {
+        method: "POST",
+        body: JSON.stringify({
+          name: dedicatedPlanDraft.name,
+          channel_id: dedicatedPlanDraft.upstreamChannelID,
+          group_key: dedicatedPlanDraft.upstreamGroupKey,
+          model: dedicatedPlanDraft.model,
+          api_format: dedicatedPlanDraft.apiFormat,
+        }),
+      })
+      setProbeSources((items) => items.map((source) =>
+        source.channel_id === dedicatedPlanDraft.upstreamChannelID
+          ? { ...source, keys: [...source.keys, result.key] }
+          : source,
+      ))
+      setPlans((items) => [...items, result.plan]
+        .sort((left, right) => left.name.localeCompare(right.name, "zh-CN")))
+      assignTargets(new Set([dedicatedPlanDraft.targetID]), String(result.plan.id))
+      setDedicatedPlanDraft(null)
+      toast.success(`已创建专用探测 Key“${result.key.name}”并选中计划；点击“保存配置”保存渠道分配`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "创建专用探测 Key 失败")
+    } finally {
+      setCreatingDedicatedPlan(false)
+    }
+  }
+
   function settingsPayload() {
     if (!defaults) return null
     return {
@@ -1023,20 +1356,24 @@ function TargetSettingsSheet({
   }
 
   function startCreatePlan() {
-    const source = sourceOptions[0]
     setEditingPlanID("new")
     setPlanDraft({
       name: "",
       enabled: true,
       probe_only: true,
-      upstream_channel_id: source?.upstreamChannelID ?? 0,
-      upstream_key_id: source?.upstreamKeyID ?? 0,
+      upstream_channel_id: 0,
+      upstream_key_id: 0,
       model: "",
       api_format: "openai_chat",
     })
+    setSelectedProbeGroup("")
   }
 
   function startEditPlan(plan: HealthProbePlan) {
+    const source = sourceOptions.find((item) =>
+      item.upstreamChannelID === plan.upstream_channel_id &&
+      item.upstreamKeyID === plan.upstream_key_id,
+    )
     setEditingPlanID(plan.id)
     setPlanDraft({
       name: plan.name,
@@ -1047,11 +1384,16 @@ function TargetSettingsSheet({
       model: plan.model,
       api_format: plan.api_format,
     })
+    setSelectedProbeGroup(source?.upstreamGroupKey ?? "")
   }
 
   async function generateProbeKey() {
     if (!planDraft?.upstream_channel_id) {
       toast.error("请先选择上游渠道")
+      return
+    }
+    if (!selectedProbeGroup) {
+      toast.error("请先选择上游分组")
       return
     }
     setSavingPlan(true)
@@ -1063,7 +1405,7 @@ function TargetSettingsSheet({
         method: "POST",
         body: JSON.stringify({
           channel_id: planDraft.upstream_channel_id,
-          source_key_id: planDraft.upstream_key_id,
+          group_key: selectedProbeGroup,
           name,
         }),
       })
@@ -1075,7 +1417,8 @@ function TargetSettingsSheet({
         upstream_key_id: key.id,
         probe_only: true,
       } : current)
-      toast.success(`已生成专用探测 Key：${key.name}`)
+      setSelectedProbeGroup(upstreamKeyGroupKey(key))
+      toast.success(`已在“${upstreamKeyGroupName(key)}”生成专用探测 Key：${key.name}`)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "生成探测 Key 失败")
     } finally {
@@ -1184,8 +1527,16 @@ function TargetSettingsSheet({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="none">不主动探测</SelectItem>
-                        {plans.map((plan) => (
-                          <SelectItem key={plan.id} value={String(plan.id)}>{plan.name}{plan.enabled ? "" : "（已停用）"}</SelectItem>
+                        {groupedProbePlans.map((group, index) => (
+                          <SelectGroup key={group.key}>
+                            {index > 0 ? <SelectSeparator /> : null}
+                            <SelectLabel>上游渠道：{group.upstreamChannelName} · 上游分组：{group.upstreamGroupName}</SelectLabel>
+                            {group.plans.map((plan) => (
+                              <SelectItem key={plan.id} value={String(plan.id)}>
+                                {plan.name}{plan.enabled ? "" : "（已停用）"}
+                              </SelectItem>
+                            ))}
+                          </SelectGroup>
                         ))}
                       </SelectContent>
                     </Select>
@@ -1203,18 +1554,29 @@ function TargetSettingsSheet({
                             aria-label="选择当前渠道"
                           />
                         </TableHead>
-                        <TableHead>渠道</TableHead>
-                        <TableHead>当前绑定</TableHead>
+                        <TableHead>下游渠道</TableHead>
+                        <TableHead>上游绑定</TableHead>
                         <TableHead className="w-64">主动健康探测</TableHead>
                         <TableHead className="w-28">监控</TableHead>
                         <TableHead className="w-20 text-right">策略</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {filteredTargets.length > 0 ? filteredTargets.map((target) => {
-                        const plan = plans.find((item) => item.id === target.probe_plan_id)
-                        return (
-                          <TableRow key={target.id}>
+                      {groupedFilteredTargets.length > 0 ? groupedFilteredTargets.flatMap((group) => [
+                        <TableRow key={`downstream-group:${group.key}`} className="border-y border-border bg-muted/50 hover:bg-muted/50">
+                          <TableCell colSpan={6} className="px-3 py-2">
+                            <div className="flex items-center gap-2">
+                              <Layers3 className="size-4 text-primary" />
+                              <Badge variant="outline" className="border-primary/30 bg-primary/10 text-primary">下游分组</Badge>
+                              <span className="font-medium">{group.name}</span>
+                              <span className="text-muted-foreground">{group.targets.length} 个渠道</span>
+                            </div>
+                          </TableCell>
+                        </TableRow>,
+                        ...group.targets.map((target) => {
+                          const plan = plans.find((item) => item.id === target.probe_plan_id)
+                          return (
+                            <TableRow key={`target:${target.id}`}>
                             <TableCell>
                               <Checkbox
                                 checked={selectedTargetIDs.has(target.id)}
@@ -1230,26 +1592,48 @@ function TargetSettingsSheet({
                             <TableCell>
                               <p className="max-w-56 truncate font-medium">{target.name}</p>
                               <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">
-                                #{target.downstream_channel_id}{target.downstream_groups.length ? ` · ${target.downstream_groups.join(" / ")}` : ""}
+                                下游渠道 #{target.downstream_channel_id}
                               </p>
                             </TableCell>
                             <TableCell>
-                              <p className="max-w-56 truncate">{target.upstream_channel_name || "未绑定上游"}</p>
-                              <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">{target.upstream_key_name || "无 API Key"}</p>
+                              <p className="max-w-56 truncate"><span className="text-muted-foreground">上游渠道：</span>{target.upstream_channel_name || "未绑定"}</p>
+                              <p className="mt-1 max-w-56 truncate text-[10px]"><span className="text-muted-foreground">上游分组：</span>{target.upstream_group || "未知"}</p>
+                              <p className="mt-1 max-w-56 truncate text-[10px]"><span className="text-muted-foreground">API Key：</span>{target.upstream_key_name || "无"}</p>
                             </TableCell>
                             <TableCell>
                               <Select
                                 value={target.probe_plan_id ? String(target.probe_plan_id) : "none"}
-                                onValueChange={(value) => assignTargets(new Set([target.id]), value)}
+                                onValueChange={(value) => {
+                                  if (value === createDedicatedProbePlanValue) {
+                                    startCreateDedicatedPlan(target)
+                                    return
+                                  }
+                                  assignTargets(new Set([target.id]), value)
+                                }}
                               >
                                 <SelectTrigger className="h-8">
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
                                   <SelectItem value="none">不主动探测</SelectItem>
-                                  {plans.map((item) => (
-                                    <SelectItem key={item.id} value={String(item.id)}>{item.name}{item.enabled ? "" : "（已停用）"}</SelectItem>
+                                  {groupedProbePlans.map((group, index) => (
+                                    <SelectGroup key={group.key}>
+                                      {index > 0 ? <SelectSeparator /> : null}
+                                      <SelectLabel>上游渠道：{group.upstreamChannelName} · 上游分组：{group.upstreamGroupName}</SelectLabel>
+                                      {group.plans.map((item) => (
+                                        <SelectItem key={item.id} value={String(item.id)}>
+                                          {item.name}{item.enabled ? "" : "（已停用）"}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectGroup>
                                   ))}
+                                  <SelectSeparator />
+                                  <SelectItem value={createDedicatedProbePlanValue}>
+                                    <span className="flex items-center gap-2">
+                                      <KeyRound className="size-4 text-warning" />
+                                      创建当前分组专用 Key
+                                    </span>
+                                  </SelectItem>
                                 </SelectContent>
                               </Select>
                               {plan ? (
@@ -1275,8 +1659,9 @@ function TargetSettingsSheet({
                               </Button>
                             </TableCell>
                           </TableRow>
-                        )
-                      }) : (
+                          )
+                        }),
+                      ]) : (
                         <TableRow><TableCell colSpan={6} className="h-32 text-center text-muted-foreground">没有符合条件的渠道</TableCell></TableRow>
                       )}
                     </TableBody>
@@ -1339,36 +1724,64 @@ function TargetSettingsSheet({
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {plans.length > 0 ? plans.map((plan) => (
-                        <TableRow key={plan.id}>
-                          <TableCell className="font-medium">{plan.name}</TableCell>
-                          <TableCell>
-                            <p className="max-w-56 truncate">{plan.upstream_channel_name || `上游 #${plan.upstream_channel_id}`}</p>
-                            <p className="mt-1 max-w-56 truncate text-[10px] text-muted-foreground">{plan.upstream_key_name || `Key #${plan.upstream_key_id}`}</p>
-                            {plan.probe_only ? <Badge variant="outline" className="mt-1 border-warning/30 bg-warning/10 text-warning">专用 Key</Badge> : null}
-                          </TableCell>
-                          <TableCell>
-                            <p className="max-w-56 truncate">{plan.model}</p>
-                            <p className="mt-1 text-[10px] text-muted-foreground">{plan.api_format}</p>
-                          </TableCell>
-                          <TableCell>{draft.filter((target) => target.probe_plan_id === plan.id).length} 个</TableCell>
-                          <TableCell>
-                            <Badge variant="outline" className={plan.enabled ? "border-success/30 bg-success/10 text-success" : ""}>
-                              {plan.enabled ? "启用" : "停用"}
-                            </Badge>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex justify-end gap-1">
-                              <Button variant="ghost" size="icon" className="size-8" onClick={() => startEditPlan(plan)} aria-label={`编辑 ${plan.name}`}>
-                                <Pencil className="size-4" />
-                              </Button>
-                              <Button variant="ghost" size="icon" className="size-8 text-danger" onClick={() => void deletePlan(plan)} aria-label={`删除 ${plan.name}`}>
-                                <Trash2 className="size-4" />
-                              </Button>
+                      {groupedProbePlans.length > 0 ? groupedProbePlans.flatMap((group) => [
+                        <TableRow key={`upstream-group:${group.key}`} className="border-y border-border bg-muted/50 hover:bg-muted/50">
+                          <TableCell colSpan={6} className="px-3 py-2">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <div className="flex items-center gap-2">
+                                <KeyRound className="size-4 text-warning" />
+                                <Badge variant="outline" className="border-warning/30 bg-warning/10 text-warning">上游分组</Badge>
+                                <span className="font-medium">{group.upstreamGroupName}</span>
+                              </div>
+                              <span className="text-muted-foreground">上游渠道：{group.upstreamChannelName}</span>
+                              <span className="text-muted-foreground">{group.plans.length} 个计划</span>
                             </div>
                           </TableCell>
-                        </TableRow>
-                      )) : (
+                        </TableRow>,
+                        ...group.plans.map((plan) => {
+                          const source = planSourceOptions.get(plan.id)
+                          const members = draft.filter((target) => target.probe_plan_id === plan.id)
+                          const downstreamGroups = Array.from(new Set(
+                            members.flatMap((target) => target.downstream_groups.map((name) => name.trim()).filter(Boolean)),
+                          )).sort((left, right) => left.localeCompare(right, "zh-CN"))
+                          return (
+                            <TableRow key={`plan:${plan.id}`}>
+                              <TableCell className="font-medium">{plan.name}</TableCell>
+                              <TableCell>
+                                <p className="max-w-56 truncate"><span className="text-muted-foreground">上游渠道：</span>{source?.upstreamChannelName || plan.upstream_channel_name || `#${plan.upstream_channel_id}`}</p>
+                                <p className="mt-1 max-w-56 truncate text-[10px]"><span className="text-muted-foreground">上游分组：</span>{source?.upstreamGroupName || "未知"}</p>
+                                <p className="mt-1 max-w-56 truncate text-[10px]"><span className="text-muted-foreground">API Key：</span>{source?.upstreamKeyName || plan.upstream_key_name || `#${plan.upstream_key_id}`}</p>
+                                {plan.probe_only ? <Badge variant="outline" className="mt-1 border-warning/30 bg-warning/10 text-warning">专用 Key</Badge> : null}
+                              </TableCell>
+                              <TableCell>
+                                <p className="max-w-56 truncate">{plan.model}</p>
+                                <p className="mt-1 text-[10px] text-muted-foreground">{plan.api_format}</p>
+                              </TableCell>
+                              <TableCell>
+                                <p>{members.length} 个渠道</p>
+                                <p className="mt-1 max-w-48 truncate text-[10px] text-muted-foreground">
+                                  下游分组：{downstreamGroups.length > 0 ? downstreamGroups.join(" / ") : "未分配"}
+                                </p>
+                              </TableCell>
+                              <TableCell>
+                                <Badge variant="outline" className={plan.enabled ? "border-success/30 bg-success/10 text-success" : ""}>
+                                  {plan.enabled ? "启用" : "停用"}
+                                </Badge>
+                              </TableCell>
+                              <TableCell>
+                                <div className="flex justify-end gap-1">
+                                  <Button variant="ghost" size="icon" className="size-8" onClick={() => startEditPlan(plan)} aria-label={`编辑 ${plan.name}`}>
+                                    <Pencil className="size-4" />
+                                  </Button>
+                                  <Button variant="ghost" size="icon" className="size-8 text-danger" onClick={() => void deletePlan(plan)} aria-label={`删除 ${plan.name}`}>
+                                    <Trash2 className="size-4" />
+                                  </Button>
+                                </div>
+                              </TableCell>
+                            </TableRow>
+                          )
+                        }),
+                      ]) : (
                         <TableRow><TableCell colSpan={6} className="h-32 text-center text-muted-foreground">还没有探测计划。未分配计划的渠道只使用实际请求判断健康状态。</TableCell></TableRow>
                       )}
                     </TableBody>
@@ -1393,25 +1806,83 @@ function TargetSettingsSheet({
                         <Input value={planDraft.name} onChange={(event) => setPlanDraft({ ...planDraft, name: event.target.value })} placeholder="例如 OpenAI 主线路探测" />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-xs">上游渠道与 API Key</Label>
+                        <Label className="text-xs">上游渠道</Label>
+                        <Select
+                          value={planDraft.upstream_channel_id ? String(planDraft.upstream_channel_id) : undefined}
+                          onValueChange={(value) => {
+                            setSelectedProbeGroup("")
+                            setPlanDraft({ ...planDraft, upstream_channel_id: Number(value), upstream_key_id: 0 })
+                          }}
+                        >
+                          <SelectTrigger><SelectValue placeholder={probeSourcesLoading ? "正在加载上游渠道" : "选择上游渠道"} /></SelectTrigger>
+                          <SelectContent>
+                            {sourceChannels.map((source) => (
+                              <SelectItem key={source.id} value={String(source.id)}>{source.name}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">上游分组</Label>
+                        <Select
+                          value={selectedProbeGroup || undefined}
+                          disabled={!planDraft.upstream_channel_id}
+                          onValueChange={(value) => {
+                            setSelectedProbeGroup(value)
+                            setPlanDraft({ ...planDraft, upstream_key_id: 0 })
+                          }}
+                        >
+                          <SelectTrigger><SelectValue placeholder={planDraft.upstream_channel_id ? "选择上游 Key 分组" : "先选择上游渠道"} /></SelectTrigger>
+                          <SelectContent>
+                            {upstreamGroupOptions.map((group) => (
+                              <SelectItem key={group.key} value={group.key}>
+                                {group.name} · {group.keyCount} 个 Key
+                                {group.ratio != null && group.ratio > 0 ? ` · 倍率 ${decimal(group.ratio, 3)}` : ""}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {upstreamGroupOptions.find((group) => group.key === selectedProbeGroup)?.description ? (
+                          <p className="text-[10px] text-muted-foreground">
+                            {upstreamGroupOptions.find((group) => group.key === selectedProbeGroup)?.description}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">上游 API Key（可选，或直接生成专用 Key）</Label>
                         <div className="flex gap-2">
                           <Select
-                            value={`${planDraft.upstream_channel_id}:${planDraft.upstream_key_id}`}
-                            onValueChange={(value) => {
-                              const source = sourceOptions.find((item) => item.value === value)
-                              if (source) setPlanDraft({ ...planDraft, upstream_channel_id: source.upstreamChannelID, upstream_key_id: source.upstreamKeyID })
-                            }}
+                            value={planDraft.upstream_key_id ? String(planDraft.upstream_key_id) : undefined}
+                            disabled={!planDraft.upstream_channel_id || !selectedProbeGroup}
+                            onValueChange={(value) => setPlanDraft({ ...planDraft, upstream_key_id: Number(value) })}
                           >
-                            <SelectTrigger className="min-w-0 flex-1"><SelectValue placeholder={probeSourcesLoading ? "正在加载上游 Key" : "选择实际探测来源"} /></SelectTrigger>
+                            <SelectTrigger className="min-w-0 flex-1"><SelectValue placeholder={selectedProbeGroup ? "选择该分组中的 API Key" : "先选择上游分组"} /></SelectTrigger>
                             <SelectContent>
-                              {sourceOptions.map((source) => <SelectItem key={source.value} value={source.value}>{source.label}</SelectItem>)}
+                              <SelectGroup>
+                                <SelectLabel>上游分组：{upstreamGroupOptions.find((group) => group.key === selectedProbeGroup)?.name || "未选择"}</SelectLabel>
+                                {selectedGroupKeys.map((source) => (
+                                  <SelectItem key={source.value} value={String(source.upstreamKeyID)}>{source.upstreamKeyName}</SelectItem>
+                                ))}
+                              </SelectGroup>
                             </SelectContent>
                           </Select>
-                          <Button type="button" variant="outline" size="sm" onClick={() => void generateProbeKey()} disabled={savingPlan || !planDraft.upstream_channel_id} title="在当前上游渠道生成专用探测 Key">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => void generateProbeKey()}
+                            disabled={savingPlan || !planDraft.upstream_channel_id || !selectedProbeGroup}
+                            title="在所选上游分组中生成专用探测 Key"
+                          >
                             <KeyRound className="size-4" />
                             生成专用 Key
                           </Button>
                         </div>
+                        {selectedProbeSource ? (
+                          <p className="text-[10px] text-muted-foreground">
+                            当前来源：上游渠道“{selectedProbeSource.upstreamChannelName}” / 上游分组“{selectedProbeSource.upstreamGroupName}” / Key“{selectedProbeSource.upstreamKeyName}”
+                          </p>
+                        ) : null}
                         <div className="flex items-center gap-2 pt-1">
                           <Checkbox
                             id="probe-only"
@@ -1533,6 +2004,101 @@ function TargetSettingsSheet({
             保存配置
           </Button>
         </SheetFooter>
+        <Dialog
+          open={dedicatedPlanDraft != null}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen && !creatingDedicatedPlan) setDedicatedPlanDraft(null)
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>创建专用探测 Key</DialogTitle>
+              <DialogDescription>
+                同时创建专用 Key 和主动探测计划，并为当前渠道选中该计划。
+              </DialogDescription>
+            </DialogHeader>
+            {dedicatedPlanDraft ? (
+              <form
+                className="space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void createDedicatedPlan()
+                }}
+              >
+                <div className="grid gap-3 rounded-md border border-border bg-muted/30 p-3 text-xs sm:grid-cols-2">
+                  <div className="min-w-0">
+                    <p className="text-muted-foreground">上游渠道</p>
+                    <p className="mt-1 truncate font-medium">{dedicatedPlanDraft.upstreamChannelName}</p>
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-muted-foreground">上游分组</p>
+                    <p className="mt-1 truncate font-medium">{dedicatedPlanDraft.upstreamGroupName}</p>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="dedicated-plan-name" className="text-xs">计划名称</Label>
+                  <Input
+                    id="dedicated-plan-name"
+                    value={dedicatedPlanDraft.name}
+                    onChange={(event) => setDedicatedPlanDraft({
+                      ...dedicatedPlanDraft,
+                      name: event.target.value,
+                    })}
+                    autoFocus
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="dedicated-plan-model" className="text-xs">探测模型</Label>
+                  <Input
+                    id="dedicated-plan-model"
+                    value={dedicatedPlanDraft.model}
+                    onChange={(event) => setDedicatedPlanDraft({
+                      ...dedicatedPlanDraft,
+                      model: event.target.value,
+                    })}
+                    placeholder="例如 gpt-4.1-mini"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">API 格式</Label>
+                  <Select
+                    value={dedicatedPlanDraft.apiFormat}
+                    onValueChange={(value) => setDedicatedPlanDraft({
+                      ...dedicatedPlanDraft,
+                      apiFormat: value as HealthBackfillAPIFormat,
+                    })}
+                  >
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="openai_chat">OpenAI Chat Completions</SelectItem>
+                      <SelectItem value="openai_responses">OpenAI Responses</SelectItem>
+                      <SelectItem value="anthropic_messages">Anthropic Messages</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={creatingDedicatedPlan}
+                    onClick={() => setDedicatedPlanDraft(null)}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={creatingDedicatedPlan ||
+                      !dedicatedPlanDraft.name.trim() ||
+                      !dedicatedPlanDraft.model.trim()}
+                  >
+                    {creatingDedicatedPlan ? <Loader2 className="animate-spin" /> : <KeyRound />}
+                    创建并选中
+                  </Button>
+                </DialogFooter>
+              </form>
+            ) : null}
+          </DialogContent>
+        </Dialog>
         {dialog}
       </SheetContent>
     </Sheet>

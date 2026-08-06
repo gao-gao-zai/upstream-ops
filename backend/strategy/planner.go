@@ -56,6 +56,9 @@ type pendingAction struct {
 	risk                  int
 	scopeType             string
 	scopeID               string
+	executionGroup        string
+	affectedGroups        []string
+	affectedChannels      []int64
 	reason                string
 	before                map[string]any
 	after                 map[string]any
@@ -132,7 +135,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				"costed_channel_count":      candidateResult.costedChannels,
 				"health_excluded":           candidateResult.healthExcluded,
 			}
-			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, reason: reason, blockedReason: blocked, impact: impact})
+			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, affectedGroups: []string{group}, reason: reason, blockedReason: blocked, impact: impact})
 			groupSummaries = append(groupSummaries, map[string]any{
 				"group": group, "confidence": confidence, "current_margin": *currentMargin,
 				"current_ratio": currentRatio, "blocked": true, "blocked_reason": blocked,
@@ -308,7 +311,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			action := pendingAction{
 				actionType: "set_group_ratio", risk: risk,
 				scopeType: "group", scopeID: group, reason: "margin_band_control",
-				before: map[string]any{"ratio": currentRatio}, after: map[string]any{"ratio": proposedRatio},
+				affectedGroups: []string{group},
+				before:         map[string]any{"ratio": currentRatio}, after: map[string]any{"ratio": proposedRatio},
 				impact: impact, blockedReason: blockReason, manualOverrideAllowed: manualOverrideAllowed,
 			}
 			if proposedRatio > currentRatio {
@@ -356,6 +360,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	pending = append(pending, routingActions...)
 	pending = append(pending, ratioLowers...)
 	pending = append(pending, notices...)
+	pending = assignPendingExecutionGroups(pending)
 	actions := make([]storage.RecommendationAction, 0, len(pending))
 	executable, blocked := 0, 0
 	for index, action := range pending {
@@ -376,7 +381,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			return nil, nil, nil, marshalErr
 		}
 		row := storage.RecommendationAction{
-			Sequence: index + 1, ActionType: action.actionType, Status: status,
+			Sequence: index + 1, ExecutionGroup: action.executionGroup, ActionType: action.actionType, Status: status,
 			RiskLevel: action.risk, ScopeType: action.scopeType, ScopeID: action.scopeID,
 			ReasonCode: action.reason, BeforeJSON: beforeJSON, AfterJSON: afterJSON,
 			ImpactJSON: impactJSON, AutoEligible: action.autoEligible,
@@ -1140,7 +1145,7 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			}
 			value, consistent := uniqueInt(values)
 			if !consistent {
-				out = append(out, pendingAction{actionType: "notify_only", scopeType: "channel", scopeID: strconv.FormatInt(id, 10), reason: "cross_group_priority_conflict", blockedReason: "共享渠道在不同分组中需要不同 Priority", impact: map[string]any{"channel": channel.Name, "groups": groups, "proposals": values}})
+				out = append(out, pendingAction{actionType: "notify_only", scopeType: "channel", scopeID: strconv.FormatInt(id, 10), affectedGroups: groups, affectedChannels: []int64{id}, reason: "cross_group_priority_conflict", blockedReason: "共享渠道在不同分组中需要不同 Priority", impact: map[string]any{"channel": channel.Name, "groups": groups, "proposals": values}})
 			} else if value != channel.Priority {
 				change := ensureChange(id, channel)
 				change.before["priority"], change.after["priority"] = channel.Priority, value
@@ -1163,7 +1168,7 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 			}
 			value, consistent := uniqueInt(values)
 			if !consistent {
-				out = append(out, pendingAction{actionType: "notify_only", scopeType: "channel", scopeID: strconv.FormatInt(id, 10), reason: "cross_group_weight_conflict", blockedReason: "共享渠道在不同分组中需要不同 Weight", impact: map[string]any{"channel": channel.Name, "groups": groups, "proposals": values}})
+				out = append(out, pendingAction{actionType: "notify_only", scopeType: "channel", scopeID: strconv.FormatInt(id, 10), affectedGroups: groups, affectedChannels: []int64{id}, reason: "cross_group_weight_conflict", blockedReason: "共享渠道在不同分组中需要不同 Weight", impact: map[string]any{"channel": channel.Name, "groups": groups, "proposals": values}})
 			} else if value != channel.Weight {
 				change := ensureChange(id, channel)
 				change.before["weight"], change.after["weight"] = channel.Weight, value
@@ -1269,6 +1274,7 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 		out = append(out, pendingAction{
 			actionType: "set_group_routing", risk: authorization.risk,
 			scopeType: "group", scopeID: strings.Join(groups, ", "), reason: authorization.reason,
+			affectedGroups: groups, affectedChannels: channelIDs,
 			before: map[string]any{"channels": before}, after: map[string]any{"channels": after},
 			impact: map[string]any{
 				"groups": groups, "channel_count": len(channelIDs),

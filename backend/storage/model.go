@@ -611,6 +611,7 @@ type RecommendationAction struct {
 	ID                    uint       `gorm:"primaryKey" json:"id"`
 	PlanID                uint       `gorm:"not null;index:idx_plan_action_sequence" json:"plan_id"`
 	Sequence              int        `gorm:"not null;index:idx_plan_action_sequence" json:"sequence"`
+	ExecutionGroup        string     `gorm:"size:64;not null;default:'';index" json:"execution_group,omitempty"`
 	ActionType            string     `gorm:"size:32;not null;index" json:"action_type"`
 	Status                string     `gorm:"size:32;not null;default:'pending';index" json:"status"`
 	RiskLevel             int        `gorm:"not null" json:"risk_level"`

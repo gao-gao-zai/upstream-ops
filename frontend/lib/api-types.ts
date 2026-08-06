@@ -581,10 +581,16 @@ export interface HealthProbePlan {
   updated_at: string
 }
 
+export interface HealthDedicatedProbePlanResult {
+  plan: HealthProbePlan
+  key: ChannelAPIKey
+}
+
 export interface HealthProbeSource {
   channel_id: number
   channel_name: string
   channel_type: ChannelType
+  groups: ChannelAPIKeyGroup[]
   keys: ChannelAPIKey[]
   error?: string
 }
@@ -934,6 +940,7 @@ export interface StrategyAction {
   id: number
   plan_id: number
   sequence: number
+  execution_group?: string
   action_type: string
   status: string
   risk_level: number

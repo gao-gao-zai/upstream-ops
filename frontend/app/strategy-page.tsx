@@ -36,6 +36,7 @@ const statusText: Record<string, string> = {
   approved: "已批准",
   executing: "执行中",
   applied: "已应用",
+  applied_with_blocks: "带阻断完成",
   partially_applied: "部分已执行",
   pending: "待执行",
   no_change: "无需变更",
@@ -68,7 +69,7 @@ function healthClass(state: string) {
 
 function statusClass(status: string) {
   if (status === "applied" || status === "ready" || status === "approved") return "border-success/30 bg-success/10 text-success"
-  if (["approval_required", "executing", "running", "partially_applied", "pending"].includes(status)) return "border-warning/30 bg-warning/10 text-warning"
+  if (["approval_required", "executing", "running", "partially_applied", "applied_with_blocks", "pending"].includes(status)) return "border-warning/30 bg-warning/10 text-warning"
   if (["blocked", "conflicted", "failed", "verification_failed"].includes(status)) return "border-danger/30 bg-danger/10 text-danger"
   return "border-border bg-muted text-muted-foreground"
 }
@@ -158,14 +159,14 @@ function routingChangeDetails(action: StrategyAction) {
 }
 
 function canExecuteAction(plan: StrategyPlan, action: StrategyAction) {
-  return ["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(plan.status)
+  return ["ready", "approved", "approval_required", "partially_applied", "applied_with_blocks", "failed", "compensated"].includes(plan.status)
     && action.action_type !== "notify_only"
     && !action.blocked_reason
     && action.status !== "applied"
 }
 
 function canConfirmAction(plan: StrategyPlan, action: StrategyAction) {
-  return ["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(plan.status)
+  return ["ready", "approved", "approval_required", "partially_applied", "applied_with_blocks", "failed", "compensated"].includes(plan.status)
     && action.action_type !== "notify_only"
     && Boolean(action.blocked_reason)
     && action.manual_override_allowed
@@ -332,11 +333,11 @@ export default function StrategyPage() {
   }
 
   async function execute(plan: StrategyPlan) {
-    const ok = await confirm({ title: "执行推荐计划", description: "系统将按计划逐步修改下游 NewAPI，并在每一步读回验证。", confirmLabel: "开始执行" })
+    const ok = await confirm({ title: "执行推荐计划", description: "系统只执行未阻断的完整策略组。组内任一动作被阻断时整组跳过，并在每一步写入后读回验证。", confirmLabel: "开始执行" })
     if (!ok) return
     try {
       await apiFetch(`/strategy/plans/${plan.id}/execute`, { method: "POST", body: JSON.stringify({ actor: "operator" }) })
-      toast.success("计划执行完成")
+      toast.success("可安全执行的策略组已完成")
       setSelected(null)
       refreshAll()
       setTab("executions")
@@ -344,12 +345,18 @@ export default function StrategyPage() {
   }
 
   async function executeAction(plan: StrategyPlan, action: StrategyAction) {
-    const ok = await confirm({ title: "执行单个动作", description: `${actionLabel(action)}：${actionChange(action)}。系统会写入下游 NewAPI 并立即读回验证。`, confirmLabel: "执行此动作" })
+    const groupSize = actionGroupSize(action)
+    const grouped = groupSize > 1
+    const ok = await confirm({
+      title: grouped ? "执行联动策略组" : "执行动作",
+      description: `${actionLabel(action)}：${actionChange(action)}。${grouped ? `该动作与另外 ${groupSize - 1} 个动作必须整体执行。` : ""}系统会写入下游 NewAPI 并立即读回验证。`,
+      confirmLabel: grouped ? "执行整个策略组" : "执行此动作",
+    })
     if (!ok) return
     setExecutingActionId(action.id)
     try {
       await apiFetch(`/strategy/plans/${plan.id}/actions/${action.id}/execute`, { method: "POST", body: JSON.stringify({ actor: "operator" }) })
-      toast.success("动作执行完成")
+      toast.success(grouped ? "联动策略组执行完成" : "动作执行完成")
       setSelected(await apiFetch<StrategyPlan>(`/strategy/plans/${plan.id}`))
       refreshAll()
     } catch (error) {
@@ -407,6 +414,7 @@ export default function StrategyPage() {
   const pending = overview.data?.pending_approvals ?? 0
   const selectedActions = selected?.actions ?? []
   const selectedScenarios = selected?.scenarios ?? []
+  const actionGroupSize = (action: StrategyAction) => selectedActions.filter((item) => item.execution_group && item.execution_group === action.execution_group && item.action_type !== "notify_only" && item.status !== "applied").length
 
   return (
     <div className="mx-auto w-full max-w-7xl space-y-3">
@@ -420,7 +428,7 @@ export default function StrategyPage() {
           <Metric label="控制模式" value={policy?.mode === "execute" ? "自动执行" : policy?.mode === "observe" ? "仅观察" : "人工审批"} detail={`策略版本 ${policy?.version ?? "-"}`} />
           <Metric label="待审批" value={String(pending)} detail="需要人工决定的计划" tone={pending > 0 ? "text-warning" : undefined} />
           <Metric label="目标毛利带" value={`${percent(policy?.band_low)} - ${percent(policy?.band_high)}`} detail={`中心 ${percent(policy?.target_margin)}`} />
-          <Metric label="建议后毛利" value={percent(latest?.expected_margin)} detail={`最差 ${percent(latest?.worst_margin)}`} tone={(latest?.worst_margin ?? 1) < (policy?.hard_floor ?? 0) ? "text-danger" : "text-success"} />
+          <Metric label="目标方案毛利" value={percent(latest?.expected_margin)} detail={latest && ["partially_applied", "applied_with_blocks"].includes(latest.status) ? "完整方案未全部应用" : `最差 ${percent(latest?.worst_margin)}`} tone={(latest?.worst_margin ?? 1) < (policy?.hard_floor ?? 0) ? "text-danger" : "text-success"} />
           <Metric label="最近计划" value={statusText[latestStatus] || latestStatus} detail={latest ? `${relativeTime(latest.created_at)} · ${latest.summary.action_count ?? latest.actions?.length ?? 0} 个动作` : "尚未评估"} />
         </div>
       </div>
@@ -450,7 +458,7 @@ export default function StrategyPage() {
         <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
           <SheetHeader><SheetTitle>推荐计划 {selected ? `#${selected.id}` : ""}</SheetTitle><SheetDescription>{selected ? `${dateTime(selected.observation_at)} · ${selected.confidence} 可信度` : ""}</SheetDescription></SheetHeader>
           {detailLoading ? <div className="flex flex-1 items-center justify-center"><Loader2 className="animate-spin" /></div> : selected ? <div className="space-y-5 px-4 pb-4">
-            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2"><StatusBadge status={selected.status} /><div className="text-right"><p className="text-sm font-semibold">{percent(selected.expected_margin)}</p><p className="text-xs text-muted-foreground">最差 {percent(selected.worst_margin)}</p></div></div>
+            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2"><StatusBadge status={selected.status} /><div className="text-right"><p className="text-sm font-semibold">{percent(selected.expected_margin)}</p><p className="text-xs text-muted-foreground">{["partially_applied", "applied_with_blocks"].includes(selected.status) ? "完整目标方案预期，当前未全部应用" : `目标方案最差 ${percent(selected.worst_margin)}`}</p></div></div>
             {selected.blocked_reason ? <div className="flex gap-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning"><AlertTriangle className="mt-0.5 size-4 shrink-0" />{selected.blocked_reason}</div> : null}
             <section>
               <h3 className="mb-2 text-sm font-semibold">动作</h3>
@@ -462,6 +470,7 @@ export default function StrategyPage() {
                         <p className="text-sm font-medium">{actionLabel(action)}</p>
                         <StatusBadge status={action.status || "pending"} />
                         <Badge variant="outline">L{action.risk_level}</Badge>
+                        {actionGroupSize(action) > 1 ? <Badge variant="outline">联动 {actionGroupSize(action)}</Badge> : null}
                         {action.auto_eligible ? <Badge variant="outline" className="border-success/30 text-success">可自动</Badge> : null}
                       </div>
                       <p className="mt-1 text-xs text-muted-foreground">{action.scope_type} · {action.scope_id}</p>
@@ -473,7 +482,7 @@ export default function StrategyPage() {
                     {canExecuteAction(selected, action) ? (
                       <Button size="sm" variant="outline" disabled={executingActionId !== null} onClick={() => void executeAction(selected, action)}>
                         {executingActionId === action.id ? <Loader2 className="animate-spin" /> : <Play />}
-                        执行
+                        {actionGroupSize(action) > 1 ? "执行策略组" : "执行"}
                       </Button>
                     ) : canConfirmAction(selected, action) ? (
                       <Button size="sm" variant="outline" disabled={executingActionId !== null} onClick={() => openActionConfirmation(action)}>
@@ -487,7 +496,7 @@ export default function StrategyPage() {
             </section>
             <section><h3 className="mb-2 text-sm font-semibold">压力场景</h3><div className="overflow-x-auto rounded-md border border-border"><Table><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>场景</TableHead><TableHead>毛利率</TableHead><TableHead>结果</TableHead></TableRow></TableHeader><TableBody>{selectedScenarios.map((scenario) => <TableRow key={scenario.id}><TableCell>{scenario.scope_id}</TableCell><TableCell>{scenario.scenario_code}</TableCell><TableCell>{percent(scenario.margin)}</TableCell><TableCell>{scenario.passed ? <Check className="size-4 text-success" /> : <X className="size-4 text-danger" />}</TableCell></TableRow>)}</TableBody></Table></div></section>
           </div> : null}
-          {selected ? <SheetFooter className="border-t border-border"><div className="flex flex-wrap justify-end gap-2">{["ready", "approval_required"].includes(selected.status) ? <Button variant="outline" onClick={() => void approve(selected)}><Check />批准</Button> : null}{["ready", "approved", "approval_required", "partially_applied", "failed", "compensated"].includes(selected.status) && selectedActions.some((action) => canExecuteAction(selected, action)) ? <Button onClick={() => void execute(selected)}><Play />执行全部剩余动作</Button> : null}{!["applied", "executing", "rejected", "partially_applied"].includes(selected.status) ? <Button variant="ghost" className="text-danger" onClick={() => void reject(selected)}><X />拒绝</Button> : null}</div></SheetFooter> : null}
+          {selected ? <SheetFooter className="border-t border-border"><div className="flex flex-wrap justify-end gap-2">{["ready", "approval_required"].includes(selected.status) ? <Button variant="outline" onClick={() => void approve(selected)}><Check />批准</Button> : null}{["ready", "approved", "approval_required", "partially_applied", "applied_with_blocks", "failed", "compensated"].includes(selected.status) && selectedActions.some((action) => canExecuteAction(selected, action)) ? <Button onClick={() => void execute(selected)}><Play />执行全部安全策略组</Button> : null}{!["applied", "executing", "rejected", "partially_applied", "applied_with_blocks"].includes(selected.status) ? <Button variant="ghost" className="text-danger" onClick={() => void reject(selected)}><X />拒绝</Button> : null}</div></SheetFooter> : null}
         </SheetContent>
       </Sheet>
       <AlertDialog open={Boolean(confirmationAction)} onOpenChange={(open) => { if (!open && executingActionId === null) setConfirmationAction(null) }}>
@@ -495,7 +504,7 @@ export default function StrategyPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>人工确认并执行</AlertDialogTitle>
             <AlertDialogDescription>
-              该动作被健康门禁阻断。确认只放行当前动作，系统仍会校验计划有效期、下游配置版本并在写入后读回验证。
+              该动作所属策略组被门禁阻断。确认后将整体放行该原子策略组，系统仍会校验计划有效期、下游配置版本和压力场景，并在写入后读回验证。
             </AlertDialogDescription>
           </AlertDialogHeader>
           {confirmationAction ? <div className="space-y-3 text-sm">

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,16 +240,17 @@ func newBlockedExecutionFixture(t *testing.T, validUntil time.Time, baseHash str
 			ManualOverrideAllowed: manualOverrideAllowed,
 		},
 		{
-			Sequence:   2,
-			ActionType: "set_priority",
-			Status:     "pending",
-			RiskLevel:  2,
-			ScopeType:  "downstream_channel",
-			ScopeID:    "12",
-			ReasonCode: "test",
-			BeforeJSON: `{"priority":11}`,
-			AfterJSON:  `{"priority":12}`,
-			ImpactJSON: `{}`,
+			Sequence:     2,
+			ActionType:   "set_priority",
+			Status:       "pending",
+			RiskLevel:    2,
+			ScopeType:    "downstream_channel",
+			ScopeID:      "12",
+			ReasonCode:   "test",
+			BeforeJSON:   `{"priority":11}`,
+			AfterJSON:    `{"priority":12}`,
+			ImpactJSON:   `{}`,
+			AutoEligible: true,
 		},
 	}
 	if err := repo.CreatePlan(plan, actions, nil); err != nil {
@@ -457,51 +459,109 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Status != "applied" || len(run.Steps) == 0 {
-		t.Fatalf("execution = %#v", run)
-	}
-	partial, err := service.Plan(plan.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if partial.Status != "partially_applied" {
-		t.Fatalf("plan status after one action = %s", partial.Status)
-	}
-	routingApplied := false
-	for _, action := range partial.Actions {
-		if action.ID == routingAction.ID {
-			routingApplied = action.Status == "applied" && action.ExecutedBy == "test" && action.ExecutionRunID != nil
+	bundleActionCount := 0
+	for _, action := range plan.Actions {
+		if action.ExecutionGroup == routingAction.ExecutionGroup && action.ActionType != "notify_only" {
+			bundleActionCount++
 		}
 	}
-	if !routingApplied {
-		t.Fatal("action execution audit was not persisted")
-	}
-	oldWeight := control.state.Channels[0].Weight
-	control.state.Channels[0].Weight++
-	if _, err := service.Execute(context.Background(), plan.ID, "test"); err == nil {
-		t.Fatal("expected state conflict between individual actions")
-	}
-	conflicted, err := service.Plan(plan.ID)
-	if err != nil || conflicted.Status != "conflicted" {
-		t.Fatalf("conflicted plan = %#v, err = %v", conflicted, err)
-	}
-	control.state.Channels[0].Weight = oldWeight
-	if err := repo.UpdatePlanStatus(plan.ID, "partially_applied", ""); err != nil {
-		t.Fatal(err)
-	}
-	remaining, err := service.Execute(context.Background(), plan.ID, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if remaining.Status != "applied" {
-		t.Fatalf("remaining execution = %#v", remaining)
+	if run.Status != "applied" || len(run.Steps) != bundleActionCount {
+		t.Fatalf("execution = %#v", run)
 	}
 	completed, err := service.Plan(plan.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if completed.Status != "applied" {
-		t.Fatalf("completed plan status = %s", completed.Status)
+		t.Fatalf("plan status after atomic execution = %s", completed.Status)
+	}
+	for _, action := range completed.Actions {
+		if action.ExecutionGroup == routingAction.ExecutionGroup && action.ActionType != "notify_only" {
+			if action.Status != "applied" || action.ExecutedBy != "test" || action.ExecutionRunID == nil {
+				t.Fatalf("atomic action execution audit was not persisted: %#v", action)
+			}
+		}
+	}
+}
+
+func TestExecuteSkipsBlockedIndependentBundle(t *testing.T) {
+	service, repo, control, planID, blockedActionID, otherActionID := newBlockedExecutionFixture(t, time.Now().Add(time.Hour), "", true)
+
+	run, err := service.Execute(context.Background(), planID, "scheduler")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != "applied" || len(run.Steps) != 1 {
+		t.Fatalf("execution = %#v", run)
+	}
+	if control.state.Channels[0].Weight != 50 || control.state.Channels[1].Priority != 12 {
+		t.Fatalf("independent bundle execution changed unexpected state: %#v", control.state)
+	}
+	blockedAction, err := repo.Action(planID, blockedActionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAction, err := repo.Action(planID, otherActionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockedAction.Status == "applied" || otherAction.Status != "applied" {
+		t.Fatalf("action states = blocked %#v, other %#v", blockedAction, otherAction)
+	}
+	plan, err := repo.Plan(planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Status != "applied_with_blocks" {
+		t.Fatalf("plan status = %s, want applied_with_blocks", plan.Status)
+	}
+}
+
+func TestAutomaticExecutionRetriesReusedPlanAfterCooldown(t *testing.T) {
+	service, repo, control, planID, _, _ := newBlockedExecutionFixture(t, time.Now().Add(time.Hour), "", true)
+	policy := storage.DefaultStrategyPolicy()
+	policy.Mode = "execute"
+	policy.CooldownMinutes = 30
+	now := time.Now()
+	finishedAt := now
+	previous := &storage.StrategyExecutionRun{
+		PlanID:           planID + 1000,
+		Status:           "applied",
+		StartedAt:        now.Add(-time.Minute),
+		FinishedAt:       &finishedAt,
+		InitialStateHash: "previous",
+	}
+	if err := repo.CreateRun(previous); err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := service.Plan(planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deferred := service.maybeExecuteAutomatically(context.Background(), policy, detail, now)
+	if deferred.Status != "approval_required" || control.state.Channels[1].Priority != 11 {
+		t.Fatalf("cooldown did not defer automatic execution: plan=%#v state=%#v", deferred, control.state)
+	}
+	if !strings.Contains(deferred.BlockedReason, "1 个动作被门禁阻止") || !strings.Contains(deferred.BlockedReason, "自动执行冷却至") {
+		t.Fatalf("cooldown reason did not preserve strategy block: %q", deferred.BlockedReason)
+	}
+
+	finishedAt = now.Add(-31 * time.Minute)
+	previous.FinishedAt = &finishedAt
+	if err := repo.SaveRun(previous); err != nil {
+		t.Fatal(err)
+	}
+	reused, err := service.Plan(planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied := service.maybeExecuteAutomatically(context.Background(), policy, reused, now)
+	if applied.Status != "applied_with_blocks" || control.state.Channels[1].Priority != 12 {
+		t.Fatalf("reused plan was not executed after cooldown: plan=%#v state=%#v", applied, control.state)
+	}
+	if applied.BlockedReason != "1 个动作被门禁阻止" {
+		t.Fatalf("stale cooldown reason remained after execution: %q", applied.BlockedReason)
 	}
 }
 

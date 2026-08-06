@@ -53,7 +53,7 @@ func (s *Service) Reject(planID uint, reason string) error {
 	if err != nil {
 		return err
 	}
-	if plan.Status == "executing" || plan.Status == "applied" || plan.Status == "partially_applied" {
+	if plan.Status == "executing" || plan.Status == "applied" || plan.Status == "partially_applied" || plan.Status == "applied_with_blocks" {
 		return errors.New("执行中或已有动作执行的计划不能拒绝")
 	}
 	if reason == "" {
@@ -75,14 +75,14 @@ func (s *Service) Reject(planID uint, reason string) error {
 }
 
 func (s *Service) Execute(ctx context.Context, planID uint, actor string) (*ExecutionDetail, error) {
-	return s.execute(ctx, planID, 0, actor, false, "")
+	return s.execute(ctx, planID, 0, actor, false, "", false)
 }
 
 func (s *Service) ExecuteAction(ctx context.Context, planID, actionID uint, actor string) (*ExecutionDetail, error) {
 	if actionID == 0 {
 		return nil, errors.New("动作 ID 无效")
 	}
-	return s.execute(ctx, planID, actionID, actor, false, "")
+	return s.execute(ctx, planID, actionID, actor, false, "", false)
 }
 
 func (s *Service) ConfirmAndExecuteAction(ctx context.Context, planID, actionID uint, actor, reason string) (*ExecutionDetail, error) {
@@ -93,10 +93,10 @@ func (s *Service) ConfirmAndExecuteAction(ctx context.Context, planID, actionID 
 	if reason == "" {
 		return nil, errors.New("请填写人工确认理由")
 	}
-	return s.execute(ctx, planID, actionID, actor, true, reason)
+	return s.execute(ctx, planID, actionID, actor, true, reason, false)
 }
 
-func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string, confirmBlocked bool, confirmationReason string) (*ExecutionDetail, error) {
+func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string, confirmBlocked bool, confirmationReason string, automatic bool) (*ExecutionDetail, error) {
 	s.executeMu.Lock()
 	defer s.executeMu.Unlock()
 
@@ -109,8 +109,8 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 	}
 	if time.Now().After(plan.ValidUntil) {
 		status := "superseded"
-		if plan.Status == "partially_applied" {
-			status = "partially_applied"
+		if plan.Status == "partially_applied" || plan.Status == "applied_with_blocks" {
+			status = plan.Status
 		}
 		_ = s.repo.UpdatePlanStatus(planID, status, "剩余动作已过期，请重新评估")
 		return nil, errors.New("计划已过期，请重新评估")
@@ -122,56 +122,13 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 	if actor == "" {
 		actor = "operator"
 	}
-	var confirmationAction *storage.RecommendationAction
-	if confirmBlocked {
-		for index := range actions {
-			if actions[index].ID != actionID {
-				continue
-			}
-			confirmationAction = &actions[index]
-			break
-		}
-		if confirmationAction == nil {
-			return nil, errors.New("动作不存在")
-		}
-		if confirmationAction.ActionType == "notify_only" {
-			return nil, errors.New("仅告警动作不能执行")
-		}
-		if confirmationAction.Status == "applied" {
-			return nil, errors.New("该动作已经执行")
-		}
-		if confirmationAction.BlockedReason == "" {
-			return nil, errors.New("该动作没有阻断，无需人工确认")
-		}
-		if !confirmationAction.ManualOverrideAllowed {
-			return nil, errors.New("该动作触发不可覆盖的策略门禁，不能人工确认执行")
-		}
+	selection, err := selectExecutionActions(actions, actionID, confirmBlocked, automatic)
+	if err != nil {
+		return nil, err
 	}
-	executable := make([]storage.RecommendationAction, 0, len(actions))
-	for _, action := range actions {
-		if actionID != 0 && action.ID != actionID {
-			continue
-		}
-		allowedBlockedAction := confirmBlocked && action.ID == actionID && action.ManualOverrideAllowed
-		if action.ActionType != "notify_only" && (action.BlockedReason == "" || allowedBlockedAction) && action.Status != "applied" {
-			executable = append(executable, action)
-		}
-	}
-	if len(executable) == 0 {
-		if actionID != 0 {
-			if action, actionErr := s.repo.Action(planID, actionID); actionErr != nil {
-				return nil, actionErr
-			} else if action.Status == "applied" {
-				return nil, errors.New("该动作已经执行")
-			} else if action.BlockedReason != "" {
-				if action.ManualOverrideAllowed {
-					return nil, errors.New("该动作被健康门禁阻断，需要人工确认后执行")
-				}
-				return nil, fmt.Errorf("该动作被不可覆盖的策略门禁阻断：%s", action.BlockedReason)
-			}
-			return nil, errors.New("该动作不可执行")
-		}
-		return nil, errors.New("计划没有可执行动作")
+	executable := selection.actions
+	if err := s.validateExecutionScenarios(planID, executable); err != nil {
+		return nil, err
 	}
 	state, err := s.control.ReadControlState(ctx)
 	if err != nil {
@@ -185,7 +142,7 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 		_ = s.repo.UpdatePlanStatus(planID, "conflicted", "下游配置已变化")
 		return nil, errors.New("下游配置已变化，请重新生成建议")
 	}
-	if confirmationAction != nil {
+	for _, confirmationAction := range selection.confirmations {
 		confirmedAt := time.Now()
 		if err := s.repo.ConfirmAction(confirmationAction.ID, actor, confirmationReason, confirmedAt); err != nil {
 			return nil, err
@@ -312,7 +269,7 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 
 func canExecutePlan(status string) bool {
 	switch status {
-	case "ready", "approved", "approval_required", "partially_applied", "failed", "compensated":
+	case "ready", "approved", "approval_required", "partially_applied", "applied_with_blocks", "failed", "compensated":
 		return true
 	default:
 		return false
@@ -324,23 +281,53 @@ func (s *Service) syncPlanStatus(planID uint, fallback string, at time.Time) {
 	if err != nil {
 		return
 	}
-	executable, applied := 0, 0
+	actions = normalizeRecommendationActions(actions)
+	total, applied, pending, blocked := 0, 0, 0, 0
 	for _, action := range actions {
-		if action.ActionType == "notify_only" || (action.BlockedReason != "" && action.ConfirmedAt == nil && action.Status != "applied") {
+		if action.ActionType == "notify_only" {
 			continue
 		}
-		executable++
+		total++
 		if action.Status == "applied" {
 			applied++
+		} else if action.BlockedReason != "" && action.ConfirmedAt == nil {
+			blocked++
+		} else {
+			pending++
 		}
 	}
 	status := fallback
-	if executable > 0 && applied == executable {
+	if total > 0 && applied == total {
 		status = "applied"
+	} else if applied > 0 && pending == 0 && blocked > 0 {
+		status = "applied_with_blocks"
 	} else if applied > 0 {
 		status = "partially_applied"
 	}
 	_ = s.repo.MarkPlanExecuted(planID, status, at)
+	_ = s.repo.UpdatePlanStatus(planID, status, intrinsicPlanBlockedReason(actions))
+}
+
+func (s *Service) validateExecutionScenarios(planID uint, actions []storage.RecommendationAction) error {
+	groups := map[string]struct{}{}
+	for _, action := range actions {
+		for _, group := range recommendationActionGroups(action) {
+			groups[group] = struct{}{}
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	scenarios, err := s.repo.Scenarios(planID)
+	if err != nil {
+		return err
+	}
+	for _, scenario := range scenarios {
+		if _, selected := groups[scenario.ScopeID]; selected && !scenario.Passed {
+			return fmt.Errorf("策略组 %s 的压力场景 %s 未通过，不能执行", scenario.ScopeID, scenario.ScenarioCode)
+		}
+	}
+	return nil
 }
 
 func (s *Service) executeAction(ctx context.Context, runID uint, action storage.RecommendationAction) (*storage.StrategyExecutionStep, error) {

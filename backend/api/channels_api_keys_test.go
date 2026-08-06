@@ -184,6 +184,80 @@ func TestDownstreamKeyOptionsReturnsPartialResultsAfterChannelTimeout(t *testing
 	}
 }
 
+func TestDownstreamKeyOptionsExcludeProbeOnlyKeys(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	for _, item := range []storage.Channel{
+		{Name: "one", Type: storage.ChannelTypeNewAPI, SiteURL: "https://one.example.com", Username: "u", PasswordCipher: "x"},
+		{Name: "two", Type: storage.ChannelTypeNewAPI, SiteURL: "https://two.example.com", Username: "u", PasswordCipher: "x"},
+	} {
+		if err := channels.Create(&item); err != nil {
+			t.Fatalf("create channel %s: %v", item.Name, err)
+		}
+	}
+	if err := db.Create(&storage.HealthProbePlan{
+		Name: "dedicated", ProbeOnly: true, UpstreamChannelID: 1, UpstreamKeyID: 11,
+		Model: "gpt-test", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}).Error; err != nil {
+		t.Fatalf("create probe plan: %v", err)
+	}
+	if err := db.Create(&storage.HealthProbePlan{
+		Name: "shared", ProbeOnly: false, UpstreamChannelID: 1, UpstreamKeyID: 12,
+		Model: "gpt-test", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}).Error; err != nil {
+		t.Fatalf("create shared plan: %v", err)
+	}
+
+	stub := &apiKeyChannelServiceStub{
+		list: func(_ context.Context, channelID uint, _ connector.APIKeyQuery) (*connector.APIKeyPage, error) {
+			items := []connector.APIKey{{ID: 11, Name: "same-id-business", Key: "secret", Status: "active"}}
+			if channelID == 1 {
+				items = []connector.APIKey{
+					{ID: 11, Name: "dedicated", Key: "secret", Status: "active"},
+					{ID: 12, Name: "shared", Key: "secret", Status: "active"},
+				}
+			}
+			return &connector.APIKeyPage{
+				Items: items, Total: int64(len(items)), Page: 1, PageSize: 100, Pages: 1,
+			}, nil
+		},
+	}
+	router := gin.New()
+	registerDownstream(router.Group("/api"), &Deps{DB: db, Channels: channels, ChannelSvc: stub})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/downstream/key-options", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Items []downstreamKeyOption `json:"items"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Data.Items) != 2 {
+		t.Fatalf("items=%#v", response.Data.Items)
+	}
+	got := map[[2]int64]string{}
+	for _, option := range response.Data.Items {
+		if option.Key.Key != "" {
+			t.Fatalf("plaintext key leaked: %#v", option)
+		}
+		got[[2]int64{int64(option.UpstreamChannelID), option.Key.ID}] = option.Key.Name
+	}
+	if _, exists := got[[2]int64{1, 11}]; exists {
+		t.Fatalf("probe-only key was returned: %#v", got)
+	}
+	if got[[2]int64{1, 12}] != "shared" || got[[2]int64{2, 11}] != "same-id-business" {
+		t.Fatalf("unexpected options: %#v", got)
+	}
+}
+
 func TestChannelAPIKeyEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

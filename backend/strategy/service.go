@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 7
+const plannerVersion = 8
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -187,7 +187,7 @@ func (s *Service) Overview() (*Overview, error) {
 	}
 	overview := &Overview{Policy: policy}
 	for _, plan := range plans {
-		if plan.Status == "approval_required" || plan.Status == "approved" || plan.Status == "partially_applied" {
+		if plan.Status == "approval_required" || plan.Status == "approved" || plan.Status == "partially_applied" || plan.Status == "applied_with_blocks" {
 			overview.PendingApprovals++
 		}
 	}
@@ -208,6 +208,7 @@ func (s *Service) ListPlans(limit int) ([]RecommendationPlanSummary, error) {
 	out := make([]RecommendationPlanSummary, 0, len(plans))
 	for _, plan := range plans {
 		actions, _ := s.repo.Actions(plan.ID)
+		actions = normalizeRecommendationActions(actions)
 		executable, blocked := 0, 0
 		for _, action := range actions {
 			if action.ActionType != "notify_only" && action.Status != "applied" && (action.BlockedReason == "" || action.ConfirmedAt != nil) {
@@ -237,6 +238,7 @@ func (s *Service) Plan(id uint) (*PlanDetail, error) {
 	if err != nil {
 		return nil, err
 	}
+	actions = normalizeRecommendationActions(actions)
 	scenarios, err := s.repo.Scenarios(id)
 	if err != nil {
 		return nil, err
@@ -302,7 +304,7 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if existing, existingErr := s.preparePlanDigest(plan, now); existingErr != nil {
 		return nil, existingErr
 	} else if existing != nil {
-		return existing, nil
+		return s.maybeExecuteAutomatically(ctx, *policy, existing, now), nil
 	}
 	if err := s.repo.CreatePlan(plan, actions, scenarios); err != nil {
 		return nil, err
@@ -325,17 +327,38 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err != nil {
 		return nil, err
 	}
-	if policy.Mode == "execute" && plan.Status == "ready" && allAutoEligible(actions) {
-		if cooldownReason := s.automaticCooldownReason(*policy, now); cooldownReason != "" {
-			_ = s.repo.UpdatePlanStatus(plan.ID, "approval_required", cooldownReason)
-			detail, _ = s.Plan(plan.ID)
-		} else if _, execErr := s.Execute(ctx, plan.ID, "scheduler"); execErr != nil {
-			s.log.Warn("automatic strategy execution failed", "plan", plan.ID, "err", execErr)
-		} else {
-			detail, _ = s.Plan(plan.ID)
+	return s.maybeExecuteAutomatically(ctx, *policy, detail, now), nil
+}
+
+func (s *Service) maybeExecuteAutomatically(ctx context.Context, policy storage.StrategyPolicy, detail *PlanDetail, now time.Time) *PlanDetail {
+	if detail == nil || policy.Mode != "execute" {
+		return detail
+	}
+	actions, err := s.repo.Actions(detail.ID)
+	if err != nil {
+		return detail
+	}
+	actions = normalizeRecommendationActions(actions)
+	if !hasAutomaticExecution(actions) {
+		return detail
+	}
+	if cooldownReason := s.automaticCooldownReason(policy, now); cooldownReason != "" {
+		reason := mergePlanBlockedReasons(intrinsicPlanBlockedReason(actions), cooldownReason)
+		_ = s.repo.UpdatePlanStatus(detail.ID, "approval_required", reason)
+		if refreshed, err := s.Plan(detail.ID); err == nil {
+			return refreshed
+		}
+		return detail
+	}
+	if _, err := s.execute(ctx, detail.ID, 0, "scheduler", false, "", true); err != nil {
+		if s.log != nil {
+			s.log.Warn("automatic strategy execution failed", "plan", detail.ID, "err", err)
 		}
 	}
-	return detail, nil
+	if refreshed, err := s.Plan(detail.ID); err == nil {
+		return refreshed
+	}
+	return detail
 }
 
 func (s *Service) preparePlanDigest(plan *storage.RecommendationPlan, now time.Time) (*PlanDetail, error) {
@@ -498,6 +521,33 @@ func allAutoEligible(actions []storage.RecommendationAction) bool {
 		}
 	}
 	return count > 0
+}
+
+func intrinsicPlanBlockedReason(actions []storage.RecommendationAction) string {
+	blocked := 0
+	for _, action := range normalizeRecommendationActions(actions) {
+		if action.Status == "applied" || action.ConfirmedAt != nil {
+			continue
+		}
+		if action.ActionType == "notify_only" || action.BlockedReason != "" {
+			blocked++
+		}
+	}
+	if blocked == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d 个动作被门禁阻止", blocked)
+}
+
+func mergePlanBlockedReasons(reasons ...string) string {
+	merged := []string{}
+	for _, reason := range reasons {
+		reason = strings.TrimSpace(reason)
+		if reason != "" && !containsString(merged, reason) {
+			merged = append(merged, reason)
+		}
+	}
+	return strings.Join(merged, "；")
 }
 
 func decodeMap(raw string) map[string]any {

@@ -153,6 +153,18 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		for _, binding := range bindings {
 			counts[[2]int64{int64(binding.UpstreamChannelID), binding.UpstreamKeyID}]++
 		}
+		var probeOnlyPlans []storage.HealthProbePlan
+		if err := d.DB.
+			Select("upstream_channel_id", "upstream_key_id").
+			Where("probe_only = ?", true).
+			Find(&probeOnlyPlans).Error; err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		probeOnlyKeys := make(map[[2]int64]struct{}, len(probeOnlyPlans))
+		for _, plan := range probeOnlyPlans {
+			probeOnlyKeys[[2]int64{int64(plan.UpstreamChannelID), plan.UpstreamKeyID}] = struct{}{}
+		}
 		options := make([]downstreamKeyOption, 0)
 		errorsByChannel := make(map[string]string)
 		for _, upstream := range channels {
@@ -174,11 +186,15 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 						KeyID: key.ID, KeyName: key.Name, KeyStatus: key.Status,
 						GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio,
 					})
+					keyRef := [2]int64{int64(upstream.ID), key.ID}
+					if _, probeOnly := probeOnlyKeys[keyRef]; probeOnly {
+						continue
+					}
 					key.Key = ""
 					options = append(options, downstreamKeyOption{
 						UpstreamChannelID: upstream.ID, UpstreamChannelName: upstream.Name,
 						UpstreamType: string(upstream.Type), Key: key,
-						BoundChannelCount: counts[[2]int64{int64(upstream.ID), key.ID}],
+						BoundChannelCount: counts[keyRef],
 					})
 				}
 				if d.Rates != nil {

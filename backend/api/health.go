@@ -66,17 +66,55 @@ type healthProbePlanInput struct {
 }
 
 type healthProbeKeyInput struct {
-	ChannelID   uint   `json:"channel_id" binding:"required"`
-	SourceKeyID int64  `json:"source_key_id"`
-	Name        string `json:"name"`
+	ChannelID uint   `json:"channel_id" binding:"required"`
+	GroupKey  string `json:"group_key" binding:"required"`
+	Name      string `json:"name"`
+}
+
+type healthDedicatedProbePlanInput struct {
+	Name      string `json:"name"`
+	ChannelID uint   `json:"channel_id"`
+	GroupKey  string `json:"group_key"`
+	Model     string `json:"model"`
+	APIFormat string `json:"api_format"`
+}
+
+func validateHealthProbeKeyInput(input healthProbeKeyInput) error {
+	if input.ChannelID == 0 {
+		return errors.New("必须选择上游渠道")
+	}
+	if strings.TrimSpace(input.GroupKey) == "" {
+		return errors.New("必须选择上游分组")
+	}
+	return nil
+}
+
+func validateHealthDedicatedProbePlanInput(input healthDedicatedProbePlanInput) error {
+	if strings.TrimSpace(input.Name) == "" {
+		return errors.New("探测计划名称不能为空")
+	}
+	if err := validateHealthProbeKeyInput(healthProbeKeyInput{
+		ChannelID: input.ChannelID,
+		GroupKey:  input.GroupKey,
+	}); err != nil {
+		return err
+	}
+	if strings.TrimSpace(input.Model) == "" {
+		return errors.New("探测模型不能为空")
+	}
+	if !connector.ValidHealthProbeAPIFormat(strings.TrimSpace(input.APIFormat)) {
+		return errors.New("探测 API 格式无效")
+	}
+	return nil
 }
 
 type healthProbeSource struct {
-	ChannelID   uint                `json:"channel_id"`
-	ChannelName string              `json:"channel_name"`
-	ChannelType storage.ChannelType `json:"channel_type"`
-	Keys        []connector.APIKey  `json:"keys"`
-	Error       string              `json:"error,omitempty"`
+	ChannelID   uint                    `json:"channel_id"`
+	ChannelName string                  `json:"channel_name"`
+	ChannelType storage.ChannelType     `json:"channel_type"`
+	Groups      []connector.APIKeyGroup `json:"groups"`
+	Keys        []connector.APIKey      `json:"keys"`
+	Error       string                  `json:"error,omitempty"`
 }
 
 func prepareHealthSettings(settings *storage.HealthSettings) {
@@ -261,6 +299,141 @@ func healthProbeKeyUsable(key *connector.APIKey) bool {
 	return status == "" || status == "active"
 }
 
+func healthProbeAPIKeyGroupKey(key connector.APIKey) string {
+	if key.GroupID != nil {
+		return fmt.Sprintf("id:%d", *key.GroupID)
+	}
+	if group := strings.TrimSpace(key.Group); group != "" {
+		return "code:" + group
+	}
+	if group := strings.TrimSpace(key.GroupName); group != "" {
+		return "name:" + group
+	}
+	return "default"
+}
+
+func healthProbeAPIKeyGroupOptionKey(group connector.APIKeyGroup) string {
+	if group.ID != nil {
+		return fmt.Sprintf("id:%d", *group.ID)
+	}
+	if name := strings.TrimSpace(group.Name); name != "" {
+		return "code:" + name
+	}
+	return "default"
+}
+
+func resolveHealthProbeGroup(
+	ctx context.Context,
+	d *Deps,
+	channelID uint,
+	groupKey string,
+) (string, *int64, error) {
+	groupKey = strings.TrimSpace(groupKey)
+	if channelID == 0 || groupKey == "" {
+		return "", nil, errors.New("必须选择上游渠道和分组")
+	}
+	groupName := ""
+	if strings.HasPrefix(groupKey, "name:") {
+		groupName = strings.TrimSpace(strings.TrimPrefix(groupKey, "name:"))
+	}
+	groups, groupErr := d.ChannelSvc.ListAPIKeyGroups(ctx, channelID)
+	if groupErr == nil {
+		for _, group := range groups {
+			if healthProbeAPIKeyGroupOptionKey(group) != groupKey &&
+				(groupName == "" || strings.TrimSpace(group.Name) != groupName) {
+				continue
+			}
+			if group.ID != nil {
+				return "", group.ID, nil
+			}
+			return strings.TrimSpace(group.Name), nil, nil
+		}
+	}
+	for page := 1; ; page++ {
+		keys, err := d.ChannelSvc.ListAPIKeys(ctx, channelID, connector.APIKeyQuery{
+			Page: page, PageSize: 100,
+		})
+		if err != nil {
+			if groupErr != nil {
+				return "", nil, groupErr
+			}
+			return "", nil, err
+		}
+		if keys == nil {
+			break
+		}
+		for _, key := range keys.Items {
+			if !healthProbeKeyUsable(&key) {
+				continue
+			}
+			matches := healthProbeAPIKeyGroupKey(key) == groupKey
+			if groupName != "" {
+				matches = matches ||
+					strings.TrimSpace(key.Group) == groupName ||
+					strings.TrimSpace(key.GroupName) == groupName
+			}
+			if !matches {
+				continue
+			}
+			group := strings.TrimSpace(key.Group)
+			if group == "" && key.GroupID == nil {
+				group = strings.TrimSpace(key.GroupName)
+			}
+			return group, key.GroupID, nil
+		}
+		if len(keys.Items) == 0 || page >= keys.Pages ||
+			(keys.PageSize > 0 && int64(page*keys.PageSize) >= keys.Total) {
+			break
+		}
+	}
+	if groupErr != nil {
+		return "", nil, groupErr
+	}
+	return "", nil, errors.New("选择的上游分组已不可用")
+}
+
+func createHealthProbeAPIKey(
+	ctx context.Context,
+	d *Deps,
+	input healthProbeKeyInput,
+) (*connector.APIKey, error) {
+	if err := validateHealthProbeKeyInput(input); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		name = fmt.Sprintf("health-probe-%s", time.Now().Format("20060102-150405"))
+	}
+	group, groupID, err := resolveHealthProbeGroup(ctx, d, input.ChannelID, input.GroupKey)
+	if err != nil {
+		return nil, err
+	}
+	key, err := d.ChannelSvc.CreateAPIKey(ctx, input.ChannelID, connector.APIKeyCreateRequest{
+		Name:    name,
+		Group:   group,
+		GroupID: groupID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if key == nil || key.ID <= 0 {
+		return nil, errors.New("上游未返回有效的 API Key")
+	}
+	if strings.TrimSpace(key.Name) == "" {
+		key.Name = name
+	}
+	if key.GroupID == nil && groupID != nil {
+		key.GroupID = groupID
+	}
+	if strings.TrimSpace(key.Group) == "" && strings.TrimSpace(group) != "" {
+		key.Group = group
+	}
+	if strings.TrimSpace(key.GroupName) == "" && strings.TrimSpace(group) != "" {
+		key.GroupName = group
+	}
+	return key, nil
+}
+
 func resolveHealthProbeSource(
 	ctx context.Context,
 	d *Deps,
@@ -310,12 +483,21 @@ func listHealthProbeSources(c *gin.Context, d *Deps) {
 	for _, channel := range channels {
 		source := healthProbeSource{
 			ChannelID: channel.ID, ChannelName: channel.Name, ChannelType: channel.Type,
-			Keys: []connector.APIKey{},
+			Groups: []connector.APIKeyGroup{}, Keys: []connector.APIKey{},
+		}
+		groups, groupErr := d.ChannelSvc.ListAPIKeyGroups(c.Request.Context(), channel.ID)
+		if groupErr != nil {
+			source.Error = groupErr.Error()
+		} else {
+			source.Groups = groups
 		}
 		for page := 1; ; page++ {
 			keys, listErr := d.ChannelSvc.ListAPIKeys(c.Request.Context(), channel.ID, connector.APIKeyQuery{Page: page, PageSize: 100})
 			if listErr != nil {
-				source.Error = listErr.Error()
+				if source.Error != "" {
+					source.Error += "; "
+				}
+				source.Error += listErr.Error()
 				break
 			}
 			if keys == nil {
@@ -337,30 +519,77 @@ func createHealthProbeKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	name := strings.TrimSpace(input.Name)
-	if name == "" {
-		name = fmt.Sprintf("health-probe-%s", time.Now().Format("20060102-150405"))
-	}
-	request := connector.APIKeyCreateRequest{Name: name}
-	if input.SourceKeyID > 0 {
-		source, err := d.ChannelSvc.FindAPIKey(c.Request.Context(), input.ChannelID, input.SourceKeyID)
-		if err != nil {
-			fail(c, http.StatusBadRequest, err)
-			return
-		}
-		if !healthProbeKeyUsable(source) {
-			fail(c, http.StatusBadRequest, errors.New("源 API Key 未启用"))
-			return
-		}
-		request.Group = source.Group
-		request.GroupID = source.GroupID
-	}
-	key, err := d.ChannelSvc.CreateAPIKey(c.Request.Context(), input.ChannelID, request)
+	key, err := createHealthProbeAPIKey(c.Request.Context(), d, input)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"data": key})
+}
+
+func createDedicatedHealthProbePlan(c *gin.Context, d *Deps) {
+	var input healthDedicatedProbePlanInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := validateHealthDedicatedProbePlanInput(input); err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if d.Channels == nil {
+		fail(c, http.StatusInternalServerError, errors.New("上游渠道存储未配置"))
+		return
+	}
+	channel, err := d.Channels.FindByID(input.ChannelID)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			status = http.StatusBadRequest
+		}
+		fail(c, status, fmt.Errorf("上游渠道不存在: %w", err))
+		return
+	}
+
+	key, err := createHealthProbeAPIKey(c.Request.Context(), d, healthProbeKeyInput{
+		ChannelID: input.ChannelID,
+		GroupKey:  input.GroupKey,
+		Name:      "health-probe-" + strings.TrimSpace(input.Name),
+	})
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+
+	plan := storage.HealthProbePlan{
+		Name:                strings.TrimSpace(input.Name),
+		Enabled:             true,
+		ProbeOnly:           true,
+		UpstreamChannelID:   input.ChannelID,
+		UpstreamChannelName: strings.TrimSpace(channel.Name),
+		UpstreamKeyID:       key.ID,
+		UpstreamKeyName:     strings.TrimSpace(key.Name),
+		Model:               strings.TrimSpace(input.Model),
+		APIFormat:           strings.TrimSpace(input.APIFormat),
+	}
+	created, err := d.HealthSvc.CreateProbePlan(plan)
+	if err == nil && (created == nil || created.ID == 0) {
+		err = errors.New("探测计划服务未返回有效计划")
+	}
+	if err != nil {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		rollbackErr := d.ChannelSvc.DeleteAPIKey(rollbackCtx, input.ChannelID, key.ID)
+		if rollbackErr != nil {
+			err = fmt.Errorf("创建探测计划失败: %w；回滚专用 Key 失败: %v", err, rollbackErr)
+		}
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
+		"plan": created,
+		"key":  key,
+	}})
 }
 
 type healthProbeGroupConfig struct {
@@ -482,6 +711,7 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 	})
 	h.GET("/probe-sources", func(c *gin.Context) { listHealthProbeSources(c, d) })
 	h.POST("/probe-keys", func(c *gin.Context) { createHealthProbeKey(c, d) })
+	h.POST("/probe-plans/dedicated", func(c *gin.Context) { createDedicatedHealthProbePlan(c, d) })
 	h.POST("/probe-plans", func(c *gin.Context) {
 		var input healthProbePlanInput
 		if err := c.ShouldBindJSON(&input); err != nil {
