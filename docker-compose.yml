@@ -1,6 +1,22 @@
 name: upstream-ops
 
 services:
+  flaresolverr:
+    image: flaresolverr/flaresolverr:turnstile-wait-local
+    build:
+      context: ./deploy/flaresolverr
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:8191:8191"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8191/ >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
   app:
     image: ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}
     restart: unless-stopped

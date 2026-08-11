@@ -65,6 +65,8 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
 
   const isEdit = !!config
 
+  const requiresAPIKey = form.type !== "flaresolverr"
+
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     setError(null)
@@ -88,7 +90,7 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
           body: JSON.stringify(body),
         })
       } else {
-        if (!form.api_key) {
+        if (requiresAPIKey && !form.api_key) {
           throw new Error("新建时必须填写 API Key")
         }
         await apiFetch(`/captcha-configs`, {
@@ -112,6 +114,7 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
     capsolver: { key: "CapSolver clientKey", endpoint: "https://api.capsolver.com（留空走默认）" },
     anticaptcha: { key: "Anti-Captcha clientKey", endpoint: "https://api.anti-captcha.com（留空走默认）" },
     yescaptcha: { key: "YesCaptcha clientKey", endpoint: "https://api.yescaptcha.com（留空走默认）" },
+    flaresolverr: { key: "FlareSolverr 无需 API Key", endpoint: "http://flaresolverr:8191（留空走默认）" },
   }
 
   return (
@@ -141,7 +144,13 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
             <Label htmlFor="captcha-type">平台</Label>
             <Select
               value={form.type}
-              onValueChange={(v) => setForm({ ...form, type: v as CaptchaProviderType })}
+              onValueChange={(v) =>
+                setForm({
+                  ...form,
+                  type: v as CaptchaProviderType,
+                  proxy_enabled: v === "flaresolverr" ? false : form.proxy_enabled,
+                })
+              }
               disabled={submitting}
             >
               <SelectTrigger id="captcha-type" className="w-full">
@@ -152,6 +161,7 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
                 <SelectItem value="capsolver">CapSolver</SelectItem>
                 <SelectItem value="anticaptcha">AntiCaptcha</SelectItem>
                 <SelectItem value="yescaptcha">YesCaptcha</SelectItem>
+                <SelectItem value="flaresolverr">FlareSolverr</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -166,10 +176,12 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
               placeholder={placeholders[form.type].key}
               value={form.api_key}
               onChange={(e) => setForm({ ...form, api_key: e.target.value })}
-              required={!isEdit}
-              disabled={submitting}
+              required={!isEdit && requiresAPIKey}
+              disabled={submitting || !requiresAPIKey}
             />
-            <p className="text-[11px] text-muted-foreground">{"从打码平台后台获取，加密存储后不会回显。"}</p>
+            <p className="text-[11px] text-muted-foreground">
+              {requiresAPIKey ? "从打码平台后台获取，加密存储后不会回显。" : "FlareSolverr 默认不需要鉴权。"}
+            </p>
           </div>
 
           <div className="space-y-1.5">
@@ -198,12 +210,16 @@ export function CaptchaFormDialog({ open, onOpenChange, config }: CaptchaFormDia
           <div className="flex items-start justify-between gap-3 rounded-lg border border-border px-3 py-2">
             <div>
               <p className="text-sm font-medium">启用代理 IP</p>
-              <p className="text-xs text-muted-foreground">全局代理启用后，此打码平台请求走系统代理配置</p>
+              <p className="text-xs text-muted-foreground">
+                {form.type === "flaresolverr"
+                  ? "FlareSolverr 浏览器自动沿用渠道的代理出口"
+                  : "全局代理启用后，此打码平台请求走系统代理配置"}
+              </p>
             </div>
             <Switch
               checked={form.proxy_enabled}
               onCheckedChange={(v) => setForm({ ...form, proxy_enabled: v })}
-              disabled={submitting}
+              disabled={submitting || form.type === "flaresolverr"}
             />
           </div>
 

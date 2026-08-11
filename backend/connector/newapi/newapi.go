@@ -91,6 +91,12 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 		SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
 		SetBody(body)
+	if ch.TurnstileUserAgent != "" {
+		req.SetHeader("User-Agent", ch.TurnstileUserAgent)
+	}
+	if ch.TurnstileCookie != "" {
+		req.SetHeader("Cookie", ch.TurnstileCookie)
+	}
 	if ch.TurnstileToken != "" {
 		req.SetQueryParam("turnstile", ch.TurnstileToken)
 	}
@@ -119,12 +125,13 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 		return nil, errors.New("newapi account requires 2FA; please disable it for monitoring accounts")
 	}
 
-	cookie := joinCookies(resp.Cookies())
+	cookie := connector.MergeCookieHeaders(ch.TurnstileCookie, joinCookies(resp.Cookies()))
 	if cookie == "" {
 		return nil, errors.New("newapi login: no session cookie returned")
 	}
 	if data.ID == 0 {
 		// 用户 id 是后续 New-Api-User 头的必需值；缺失说明响应格式不对。
+		UserAgent: ch.TurnstileUserAgent,
 		return nil, errors.New("newapi login: missing user id in response")
 	}
 	// NewAPI session 默认有效期较长，保守按 7 天估算；CheckAuth 会兜底失效检测。
@@ -166,6 +173,9 @@ func applyNewAPIAuth(req *resty.Request, session *connector.AuthSession) {
 	}
 	if strings.TrimSpace(session.Cookie) != "" {
 		req.SetHeader("Cookie", session.Cookie)
+	if strings.TrimSpace(session.UserAgent) != "" {
+		req.SetHeader("User-Agent", session.UserAgent)
+	}
 	} else if token := strings.TrimSpace(session.AccessToken); token != "" {
 		// NewAPI middleware 会自动去掉 "Bearer " 前缀，这里直接给裸 token，行为最贴近 dashboard。
 		req.SetHeader("Authorization", token)

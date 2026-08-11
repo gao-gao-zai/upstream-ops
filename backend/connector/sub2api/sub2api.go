@@ -88,11 +88,18 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 		body["turnstile_token"] = ch.TurnstileToken
 	}
 
-	resp, err := c.http.R().
+	req := c.http.R().
 		SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
-		SetBody(body).
-		Post(site + "/api/v1/auth/login")
+		SetBody(body)
+	if ch.TurnstileUserAgent != "" {
+		req.SetHeader("User-Agent", ch.TurnstileUserAgent)
+	}
+	if ch.TurnstileCookie != "" {
+		req.SetHeader("Cookie", ch.TurnstileCookie)
+	}
+
+	resp, err := req.Post(site + "/api/v1/auth/login")
 	if err != nil {
 		return nil, fmt.Errorf("sub2api login http: %w", err)
 	}
@@ -130,6 +137,8 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	return &connector.AuthSession{
 		AccessToken:  data.AccessToken,
 		RefreshToken: data.RefreshToken,
+		Cookie:       ch.TurnstileCookie,
+		UserAgent:    ch.TurnstileUserAgent,
 		ExpiresAt:    expires,
 	}, nil
 }
@@ -179,6 +188,8 @@ func (c *Client) RefreshSession(ctx context.Context, ch *connector.Channel, sess
 	return &connector.AuthSession{
 		AccessToken:  strings.TrimSpace(data.AccessToken),
 		RefreshToken: refreshToken,
+		Cookie:       session.Cookie,
+		UserAgent:    session.UserAgent,
 		ExpiresAt:    expires,
 	}, nil
 }
@@ -851,9 +862,7 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 
 func (c *Client) getJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
 	req := c.http.R().SetContext(ctx)
-	if session != nil && session.AccessToken != "" {
-		req.SetHeader("Authorization", "Bearer "+session.AccessToken)
-	}
+	applySub2APIAuth(req, session)
 	resp, err := req.Get(url)
 	if err != nil {
 		return nil, err
@@ -869,6 +878,21 @@ func (c *Client) getJSON(ctx context.Context, url string, session *connector.Aut
 		return nil, errors.New(wrapped.Message)
 	}
 	return wrapped.Data, nil
+}
+
+func applySub2APIAuth(req *resty.Request, session *connector.AuthSession) {
+	if session == nil {
+		return
+	}
+	if session.AccessToken != "" {
+		req.SetHeader("Authorization", "Bearer "+session.AccessToken)
+	}
+	if session.Cookie != "" {
+		req.SetHeader("Cookie", session.Cookie)
+	}
+	if session.UserAgent != "" {
+		req.SetHeader("User-Agent", session.UserAgent)
+	}
 }
 
 type sub2MethodLimit struct {

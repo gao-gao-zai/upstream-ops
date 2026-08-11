@@ -25,6 +25,8 @@ type BalanceRefreshResult struct {
 	Error  error
 }
 
+var ErrBalanceUnsupported = errors.New("captcha provider does not expose a balance API")
+
 type balanceResp struct {
 	ErrorID          int      `json:"errorId"`
 	ErrorCode        string   `json:"errorCode"`
@@ -39,6 +41,9 @@ func FetchBalance(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string
 func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string, proxyURL string) (*BalanceResult, error) {
 	if cfg == nil {
 		return nil, errors.New("captcha config is nil")
+	}
+	if cfg.Type == storage.CaptchaFlareSolver {
+		return nil, ErrBalanceUnsupported
 	}
 	if apiKey == "" {
 		return nil, fmt.Errorf("%s: api key is empty", cfg.Type)
@@ -81,6 +86,9 @@ func RefreshBalance(ctx context.Context, repo *storage.Captchas, cipher *crypto.
 }
 
 func RefreshBalanceWithProxy(ctx context.Context, repo *storage.Captchas, cipher *crypto.Cipher, cfg *storage.CaptchaConfig, proxyCfg config.ProxyConfig) (*storage.CaptchaConfig, error) {
+	if cfg != nil && cfg.Type == storage.CaptchaFlareSolver {
+		return cfg, nil
+	}
 	apiKey, err := cipher.Decrypt(cfg.APIKeyCipher)
 	if err != nil {
 		return cfg, err

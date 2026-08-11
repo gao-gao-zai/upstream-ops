@@ -113,6 +113,21 @@ func TestResolveAppliesProxyOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestTurnstilePageURLUsesRenderedLoginPage(t *testing.T) {
+	tests := []struct {
+		channel *storage.Channel
+		want    string
+	}{
+		{channel: &storage.Channel{Type: storage.ChannelTypeSub2API, SiteURL: "https://sub.example/"}, want: "https://sub.example/auth/login"},
+		{channel: &storage.Channel{Type: storage.ChannelTypeNewAPI, SiteURL: "https://new.example/"}, want: "https://new.example/login"},
+	}
+	for _, tt := range tests {
+		if got := turnstilePageURL(tt.channel); got != tt.want {
+			t.Errorf("turnstilePageURL(%q) = %q, want %q", tt.channel.Type, got, tt.want)
+		}
+	}
+}
+
 func TestResolveSkipsProxyWhenGlobalProxyDisabled(t *testing.T) {
 	svc, cipher := testService(t)
 	svc.UpdateProxyConfig(config.ProxyConfig{
@@ -242,6 +257,7 @@ func TestPersistSessionStoresRefreshToken(t *testing.T) {
 	session := &connector.AuthSession{
 		AccessToken:  "access",
 		RefreshToken: "refresh",
+		UserAgent:    "solver-agent",
 		ExpiresAt:    time.Now().Add(time.Hour),
 	}
 	if err := svc.persistSession(7, session); err != nil {
@@ -265,6 +281,9 @@ func TestPersistSessionStoresRefreshToken(t *testing.T) {
 	}
 	if decrypted.RefreshToken != "refresh" {
 		t.Fatalf("refresh token = %q, want refresh", decrypted.RefreshToken)
+	}
+	if decrypted.UserAgent != "solver-agent" {
+		t.Fatalf("user agent = %q, want solver-agent", decrypted.UserAgent)
 	}
 }
 

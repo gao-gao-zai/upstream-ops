@@ -40,7 +40,9 @@ type Channel struct {
 	RechargeMultiplier     *float64
 	RechargeMultiplierMode string
 	// TurnstileToken 由调用方在 Login 前预先求解打码后填入；为空则直接发起登录。
-	TurnstileToken string
+	TurnstileToken     string
+	TurnstileUserAgent string
+	TurnstileCookie    string
 }
 
 const (
@@ -80,7 +82,33 @@ type AuthSession struct {
 	RefreshToken string
 	Cookie       string
 	CSRFToken    string
+	UserAgent    string
 	ExpiresAt    time.Time
+}
+
+// MergeCookieHeaders merges Cookie header values from left to right. Later
+// values replace cookies with the same name while preserving stable ordering.
+func MergeCookieHeaders(headers ...string) string {
+	order := make([]string, 0)
+	values := make(map[string]string)
+	for _, header := range headers {
+		for _, part := range strings.Split(header, ";") {
+			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+			name = strings.TrimSpace(name)
+			if !ok || name == "" {
+				continue
+			}
+			if _, exists := values[name]; !exists {
+				order = append(order, name)
+			}
+			values[name] = value
+		}
+	}
+	parts := make([]string, 0, len(order))
+	for _, name := range order {
+		parts = append(parts, name+"="+values[name])
+	}
+	return strings.Join(parts, "; ")
 }
 
 // BalanceResult 一次余额采集结果。Balance 已经换算成显示单位（一般是 USD 等值）。

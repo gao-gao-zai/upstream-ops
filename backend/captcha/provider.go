@@ -1,4 +1,4 @@
-// Package captcha 提供 Cloudflare Turnstile 打码统一接口与 CapSolver / 2Captcha / AntiCaptcha / YesCaptcha 四种实现。
+// Package captcha 提供 Cloudflare Turnstile 打码统一接口与远程打码平台、FlareSolverr 浏览器实现。
 //
 // 后续若要拆为子包，仅需把每种实现迁出，通过 init() 调用 Register 即可。
 package captcha
@@ -19,6 +19,30 @@ import (
 //	SolveTurnstile(siteKey, pageURL) (token, error)
 type Provider interface {
 	SolveTurnstile(ctx context.Context, siteKey, pageURL string) (string, error)
+}
+
+// SolveRequest describes the page and browser context used to solve Turnstile.
+// BrowserProxyURL is the proxy that the target login request should share with
+// the solver browser. Providers that call a remote paid solver may ignore it.
+type SolveRequest struct {
+	SiteKey         string
+	PageURL         string
+	BrowserProxyURL string
+}
+
+// Solution is an optional richer result for providers that create a browser
+// context (for example FlareSolverr). Cookie is formatted for an HTTP Cookie
+// header and should be used together with UserAgent for the following request.
+type Solution struct {
+	Token     string
+	UserAgent string
+	Cookie    string
+}
+
+// ContextProvider can return the browser context associated with a token. The
+// legacy Provider interface remains in place for existing solver integrations.
+type ContextProvider interface {
+	SolveTurnstileWithContext(ctx context.Context, req SolveRequest) (*Solution, error)
 }
 
 type ProxySetter interface {

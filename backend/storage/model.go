@@ -75,6 +75,7 @@ type AuthSession struct {
 	RefreshTokenCipher string     `gorm:"type:text" json:"-"`
 	CookieCipher       string     `gorm:"type:text" json:"-"`
 	CSRFTokenCipher    string     `gorm:"size:1024" json:"-"`
+	UserAgent          string     `gorm:"size:512" json:"-"`
 	ExpiresAt          *time.Time `json:"expires_at,omitempty"`
 	LastLoginAt        *time.Time `json:"last_login_at,omitempty"`
 	UpdatedAt          time.Time  `json:"updated_at"`
@@ -90,6 +91,7 @@ const (
 	CaptchaTwoCaptcha  CaptchaProviderType = "2captcha"
 	CaptchaAntiCaptcha CaptchaProviderType = "anticaptcha"
 	CaptchaYesCaptcha  CaptchaProviderType = "yescaptcha"
+	CaptchaFlareSolver CaptchaProviderType = "flaresolverr"
 )
 
 // CaptchaConfig 打码平台配置。APIKeyCipher 加密保存，Extra 存放各平台差异化 JSON。

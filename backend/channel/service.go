@@ -693,41 +693,71 @@ func (s *Service) prepareTurnstile(
 		progress.OK(ctx, progress.StageCaptcha, "上游未开启 Turnstile，跳过")
 		return nil
 	}
-	token, err := s.solveCaptcha(ctx, *c.CaptchaConfigID, siteKey, c.SiteURL)
+	solution, err := s.solveCaptcha(ctx, *c.CaptchaConfigID, siteKey, turnstilePageURL(c), resolved.ProxyURL)
 	if err != nil {
 		progress.Fail(ctx, progress.StageCaptcha, err.Error())
 		return fmt.Errorf("solve captcha: %w", err)
 	}
-	resolved.TurnstileToken = token
+	if solution == nil || solution.Token == "" {
+		err := errors.New("captcha provider returned an empty token")
+		progress.Fail(ctx, progress.StageCaptcha, err.Error())
+		return fmt.Errorf("solve captcha: %w", err)
+	}
+	resolved.TurnstileToken = solution.Token
+	resolved.TurnstileUserAgent = solution.UserAgent
+	resolved.TurnstileCookie = solution.Cookie
 	progress.OK(ctx, progress.StageCaptcha, "打码完成")
 	return nil
 }
 
-func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pageURL string) (string, error) {
+func turnstilePageURL(c *storage.Channel) string {
+	base := strings.TrimRight(c.SiteURL, "/")
+	switch c.Type {
+	case storage.ChannelTypeSub2API:
+		return base + "/auth/login"
+	case storage.ChannelTypeNewAPI:
+		return base + "/login"
+	default:
+		return c.SiteURL
+	}
+}
+
+func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pageURL, browserProxyURL string) (*captcha.Solution, error) {
 	cfg, err := s.Captchas.FindByID(captchaID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if !cfg.Enabled {
-		return "", errors.New("captcha config disabled")
+		return nil, errors.New("captcha config disabled")
 	}
 	apiKey, err := s.Cipher.Decrypt(cfg.APIKeyCipher)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	proxyURL := ""
 	if cfg.ProxyEnabled {
 		var proxyErr error
 		proxyURL, proxyErr = s.proxyURL()
 		if proxyErr != nil {
-			return "", proxyErr
+			return nil, proxyErr
 		}
 	}
 	provider, err := captcha.BuildWithProxy(cfg, apiKey, proxyURL)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return provider.SolveTurnstile(ctx, siteKey, pageURL)
+	if contextual, ok := provider.(captcha.ContextProvider); ok {
+		return contextual.SolveTurnstileWithContext(ctx, captcha.SolveRequest{
+			SiteKey:         siteKey,
+			PageURL:         pageURL,
+			BrowserProxyURL: browserProxyURL,
+		})
+	}
+	token, err := provider.SolveTurnstile(ctx, siteKey, pageURL)
+	if err != nil {
+		return nil, err
+	}
+	return &captcha.Solution{Token: token}, nil
 }
 
 // EnsureSession 优先复用未过期的 session，否则重新登录并加密回写。
@@ -1041,6 +1071,7 @@ func (s *Service) persistSession(channelID uint, session *connector.AuthSession)
 		RefreshTokenCipher: refresh,
 		CookieCipher:       cookie,
 		CSRFTokenCipher:    csrf,
+		UserAgent:          session.UserAgent,
 		ExpiresAt:          &expires,
 		LastLoginAt:        &now,
 	})
@@ -1073,6 +1104,7 @@ func (s *Service) decryptSession(saved *storage.AuthSession) (*connector.AuthSes
 		RefreshToken: refresh,
 		Cookie:       cookie,
 		CSRFToken:    csrf,
+		UserAgent:    saved.UserAgent,
 		ExpiresAt:    expires,
 	}, nil
 }

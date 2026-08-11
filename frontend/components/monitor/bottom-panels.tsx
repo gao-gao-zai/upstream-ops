@@ -496,6 +496,7 @@ const captchaTypeLabel: Record<string, string> = {
   "2captcha": "2Captcha",
   anticaptcha: "AntiCaptcha",
   yescaptcha: "YesCaptcha",
+  flaresolverr: "FlareSolverr",
 }
 
 export function CaptchaStatus() {
@@ -579,21 +580,27 @@ export function CaptchaStatus() {
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {captchaTypeLabel[p.type] ?? p.type}
                   </span>
-                  <span className="shrink-0 text-xs font-medium text-foreground">
-                    {formatCaptchaBalance(p)}
-                  </span>
-                  <span
-                    className={cn(
-                      "truncate text-xs",
-                      p.balance_error ? "text-destructive" : "text-muted-foreground",
-                    )}
-                  >
-                    {p.balance_error
-                      ? p.balance_error
-                      : p.balance_at
-                        ? `更新于 ${relativeTime(p.balance_at)}`
-                        : "未更新"}
-                  </span>
+                  {p.type === "flaresolverr" ? (
+                    <span className="shrink-0 text-xs text-muted-foreground">浏览器求解</span>
+                  ) : (
+                    <>
+                      <span className="shrink-0 text-xs font-medium text-foreground">
+                        {formatCaptchaBalance(p)}
+                      </span>
+                      <span
+                        className={cn(
+                          "truncate text-xs",
+                          p.balance_error ? "text-destructive" : "text-muted-foreground",
+                        )}
+                      >
+                        {p.balance_error
+                          ? p.balance_error
+                          : p.balance_at
+                            ? `更新于 ${relativeTime(p.balance_at)}`
+                            : "未更新"}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   <span
@@ -604,15 +611,17 @@ export function CaptchaStatus() {
                   >
                     {p.enabled ? "已启用" : "已禁用"}
                   </span>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-7 w-7"
-                    disabled={busy === p.id}
-                    onClick={() => handleRefreshBalance(p)}
-                  >
-                    <RefreshCw className={cn("size-3.5", busy === p.id ? "animate-spin" : "")} />
-                  </Button>
+                  {p.type !== "flaresolverr" ? (
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      disabled={busy === p.id}
+                      onClick={() => handleRefreshBalance(p)}
+                    >
+                      <RefreshCw className={cn("size-3.5", busy === p.id ? "animate-spin" : "")} />
+                    </Button>
+                  ) : null}
                   <Button
                     size="icon"
                     variant="ghost"

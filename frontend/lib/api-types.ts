@@ -23,6 +23,7 @@ export type CaptchaProviderType =
   | "2captcha"
   | "anticaptcha"
   | "yescaptcha"
+  | "flaresolverr"
 
 export type MonitorJob = "login" | "balance" | "rates"
 

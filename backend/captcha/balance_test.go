@@ -2,12 +2,20 @@ package captcha
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+func TestFetchBalanceRejectsUnsupportedProvider(t *testing.T) {
+	_, err := FetchBalance(context.Background(), &storage.CaptchaConfig{Type: storage.CaptchaFlareSolver}, "")
+	if !errors.Is(err, ErrBalanceUnsupported) {
+		t.Fatalf("error = %v, want ErrBalanceUnsupported", err)
+	}
+}
 
 func TestFetchBalance(t *testing.T) {
 	var gotPath string
