@@ -73,6 +73,9 @@ type downstreamService interface {
 	Test(ctx context.Context) (*downstream.ProbeResult, error)
 	Summary(ctx context.Context, days int) (*downstream.Summary, error)
 	ListChannels(ctx context.Context) ([]downstream.RemoteChannel, error)
+	ListTemporaryGroupRatios() ([]storage.TemporaryGroupRatio, error)
+	ApplyTemporaryGroupRatio(ctx context.Context, group string, input downstream.TemporaryGroupRatioInput) (*storage.TemporaryGroupRatio, error)
+	CancelTemporaryGroupRatio(ctx context.Context, group string) (*storage.TemporaryGroupRatio, error)
 	BindChannel(ctx context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error)
 	SetBindingRatioOverride(downstreamChannelID int64, ratio *float64, mode string, currentRatio float64) (*storage.DownstreamKeyBinding, error)
 	UnbindChannel(ctx context.Context, downstreamChannelID int64) error

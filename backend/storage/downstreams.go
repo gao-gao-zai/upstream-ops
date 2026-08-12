@@ -1,6 +1,10 @@
 package storage
 
-import "gorm.io/gorm"
+import (
+	"errors"
+
+	"gorm.io/gorm"
+)
 
 type Downstreams struct{ db *gorm.DB }
 
@@ -28,6 +32,38 @@ func (r *Downstreams) Create(item *Downstream) error {
 }
 
 func (r *Downstreams) Update(item *Downstream) error { return r.db.Save(item).Error }
+
+func (r *Downstreams) ListTemporaryGroupRatios(downstreamID uint, activeOnly bool) ([]TemporaryGroupRatio, error) {
+	list := make([]TemporaryGroupRatio, 0)
+	query := r.db.Where("downstream_id = ?", downstreamID)
+	if activeOnly {
+		query = query.Where("status = ?", "active")
+	}
+	err := query.Order("group_name ASC").Find(&list).Error
+	return list, err
+}
+
+func (r *Downstreams) TemporaryGroupRatio(downstreamID uint, group string) (*TemporaryGroupRatio, error) {
+	var item TemporaryGroupRatio
+	err := r.db.Where("downstream_id = ? AND group_name = ?", downstreamID, group).First(&item).Error
+	return &item, err
+}
+
+func (r *Downstreams) SaveTemporaryGroupRatio(item *TemporaryGroupRatio) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var current TemporaryGroupRatio
+		err := tx.Where("downstream_id = ? AND group_name = ?", item.DownstreamID, item.GroupName).First(&current).Error
+		if err == nil {
+			item.ID = current.ID
+			item.CreatedAt = current.CreatedAt
+			return tx.Save(item).Error
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		return tx.Create(item).Error
+	})
+}
 
 func (r *Downstreams) ListKeyBindings(downstreamID uint) ([]DownstreamKeyBinding, error) {
 	var list []DownstreamKeyBinding
@@ -124,6 +160,9 @@ func EffectiveUpstreamRatio(binding DownstreamKeyBinding, current float64) float
 
 func (r *Downstreams) Delete() error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(&TemporaryGroupRatio{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("1 = 1").Delete(&DownstreamKeyBinding{}).Error; err != nil {
 			return err
 		}

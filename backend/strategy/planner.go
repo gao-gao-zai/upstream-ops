@@ -91,6 +91,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	planConfidence := "high"
 
 	for _, group := range mapKeysSorted(groups24) {
+		targetMargin, bandLow, bandHigh := storage.StrategyMarginBandForGroup(policy, group)
 		rows24 := groups24[group]
 		aggregate24 := storage.AggregateMargins(rows24)
 		aggregate1 := storage.AggregateMargins(groups1[group])
@@ -138,6 +139,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, affectedGroups: []string{group}, reason: reason, blockedReason: blocked, impact: impact})
 			groupSummaries = append(groupSummaries, map[string]any{
 				"group": group, "confidence": confidence, "current_margin": *currentMargin,
+				"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
 				"current_ratio": currentRatio, "blocked": true, "blocked_reason": blocked,
 				"required_models": sortedModelKeys(requiredModels), "missing_models": candidateResult.eligibleMissingModels,
 			})
@@ -205,12 +207,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if currentRouteMargin != nil {
 			pricingMargin = *currentRouteMargin
 		}
-		allowLower := confidence == "high" && aggregate1.GrossMarginRate != nil && *aggregate1.GrossMarginRate > policy.BandHigh &&
-			*currentMargin > policy.BandHigh && currentRouteMargin != nil && *currentRouteMargin > policy.BandHigh
+		allowLower := confidence == "high" && aggregate1.GrossMarginRate != nil && *aggregate1.GrossMarginRate > bandHigh &&
+			*currentMargin > bandHigh && currentRouteMargin != nil && *currentRouteMargin > bandHigh
 		ratioPrecision := optimizer.NormalizeRatioPrecision(policy.RatioPrecision)
 		rawProposedRatio := optimizer.ProposeRatioRaw(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: pricingMargin, WeightedCost: weightedCostBase,
-			TargetMargin: policy.TargetMargin, BandLow: policy.BandLow, BandHigh: policy.BandHigh,
+			TargetMargin: targetMargin, BandLow: bandLow, BandHigh: bandHigh,
 			Gain: policy.PriceGain, MaxRaisePct: policy.MaxRaisePct, MaxLowerPct: policy.MaxLowerPct, AllowLower: allowLower,
 		})
 		minimumRatio := currentRatio * (1 - policy.MaxLowerPct)
@@ -270,6 +272,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 
 		impact := map[string]any{
 			"group": group, "current_margin": *currentMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
+			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
 			"model_routes":         modelRoutes,
 			"model_scenarios":      modelScenarios,
 			"model_data_warning":   modelDataBlockedReason,
@@ -343,6 +346,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		}
 		groupSummaries = append(groupSummaries, map[string]any{
 			"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
+			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
 			"required_models": sortedModelKeys(requiredModels), "model_routes": modelRoutes, "model_scenarios": modelScenarios,
 			"newapi_managed_models": candidateResult.eligibleMissingModels,
 			"current_route_margin":  currentRouteMargin,

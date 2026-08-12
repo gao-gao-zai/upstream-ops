@@ -105,6 +105,52 @@ func TestPlanReturnsEmptyCollectionsInsteadOfNull(t *testing.T) {
 	}
 }
 
+func defaultPolicyUpdate(policy storage.StrategyPolicy) PolicyUpdate {
+	return PolicyUpdate{
+		Enabled: policy.Enabled, Mode: policy.Mode,
+		TargetMargin: policy.TargetMargin, BandLow: policy.BandLow,
+		BandHigh: policy.BandHigh, HardFloor: policy.HardFloor,
+		MaxPrimaryShare: policy.MaxPrimaryShare, MinPrimaryChannels: policy.MinPrimaryChannels,
+		MaxRaisePct: policy.MaxRaisePct, MaxLowerPct: policy.MaxLowerPct,
+		PriceGain: policy.PriceGain, RatioPrecision: policy.RatioPrecision,
+		AutoWeight: policy.AutoWeight, AutoPriority: policy.AutoPriority,
+		AutoHealthFailover: policy.AutoHealthFailover,
+		AutoRaisePrice:     policy.AutoRaisePrice, AutoLowerPrice: policy.AutoLowerPrice,
+		CooldownMinutes: policy.CooldownMinutes,
+		EventTriggers:   policy.EventTriggers, EventDebounceSecs: policy.EventDebounceSecs,
+		GroupTargetMargins: policy.GroupTargetMargins,
+		GroupBandLows:      policy.GroupBandLows, GroupBandHighs: policy.GroupBandHighs,
+	}
+}
+
+func TestUpdatePolicyValidatesAndPersistsGroupTargetMargins(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	policy, err := repo.EnsureDefaultPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := defaultPolicyUpdate(*policy)
+	input.GroupTargetMargins = map[string]float64{" vip ": 0.25}
+	input.GroupBandLows = map[string]float64{" vip ": 0.20}
+	input.GroupBandHighs = map[string]float64{" vip ": 0.30}
+	updated, err := (&Service{repo: repo}).UpdatePolicy(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.GroupTargetMargins) != 1 || updated.GroupTargetMargins["vip"] != 0.25 {
+		t.Fatalf("group target margins = %#v", updated.GroupTargetMargins)
+	}
+	if updated.GroupBandLows["vip"] != 0.20 || updated.GroupBandHighs["vip"] != 0.30 {
+		t.Fatalf("group margin band = %#v / %#v", updated.GroupBandLows, updated.GroupBandHighs)
+	}
+
+	input = defaultPolicyUpdate(*updated)
+	input.GroupBandLows = map[string]float64{"vip": 0.26}
+	if _, err := (&Service{repo: repo}).UpdatePolicy(input); err == nil || !strings.Contains(err.Error(), "硬底线") {
+		t.Fatalf("invalid group margin band error = %v", err)
+	}
+}
+
 func TestPreparePlanDigestSkipsFinalizedAndExpiredPlans(t *testing.T) {
 	repo, _, _, _, _, _ := openStrategyTestDB(t)
 	service := &Service{repo: repo}
@@ -1009,6 +1055,74 @@ func TestHistoricalLowMarginDoesNotRaiseWhenCurrentRouteIsHealthy(t *testing.T) 
 	}
 }
 
+func TestGroupTargetMarginChangesPlannerPricingBand(t *testing.T) {
+	now := time.Now()
+	binding := storage.DownstreamKeyBinding{
+		DownstreamChannelID: 23,
+		UpstreamChannelID:   1,
+		UpstreamKeyID:       3886,
+		UpstreamKeyGroup:    "plus",
+		UpstreamRatio:       0.04,
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"Plus": 0.14},
+		Channels: []downstream.RemoteChannel{{
+			ID: 23, Name: "XIXI-PLUS", Status: 1, Models: "gpt-5.4-mini",
+			Priority: 1200, Weight: 100, Groups: []string{"Plus"}, Binding: &binding,
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 23, DownstreamGroup: "Plus", ModelName: "gpt-5.4-mini",
+		Revenue: 100, Cost: 73.6, ExpectedRevenue: 100, ExpectedCost: 66.6666666667,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+	policy := storage.DefaultStrategyPolicy()
+	policy.TargetMargin = 0.40
+	policy.BandLow = 0.30
+	policy.BandHigh = 0.50
+	policy.HardFloor = 0.10
+	policy.GroupTargetMargins = map[string]float64{"Plus": 0.80}
+	policy.GroupBandLows = map[string]float64{"Plus": 0.72}
+	policy.GroupBandHighs = map[string]float64{"Plus": 0.95}
+	policy.MaxPrimaryShare = 1
+	policy.MinPrimaryChannels = 1
+	policy.MaxRaisePct = 0.50
+	policy.MaxLowerPct = 0.50
+	policy.RatioPrecision = 2
+
+	plan, _, _, err := (&Service{}).buildPlan(
+		policy,
+		state,
+		facts,
+		nil,
+		map[int64]channelHealth{23: {state: storage.HealthStateHealthy, reason: "正常"}},
+		healthSummary{used: true, configured: 1, healthy: 1},
+		"test",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := decodeMap(plan.SummaryJSON)
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group summary = %#v", groups[0])
+	}
+	if math.Abs(group["target_margin"].(float64)-0.8) > 1e-9 ||
+		math.Abs(group["band_low"].(float64)-0.72) > 1e-9 ||
+		math.Abs(group["band_high"].(float64)-0.95) > 1e-9 {
+		t.Fatalf("effective group margin band = %#v", group)
+	}
+	if proposed, _ := group["proposed_ratio"].(float64); proposed <= 0.14 {
+		t.Fatalf("group target did not raise proposed ratio: %v", proposed)
+	}
+}
+
 func TestModelCoverageCanBeSatisfiedAcrossChannels(t *testing.T) {
 	now := time.Now()
 	bindings := []storage.DownstreamKeyBinding{
@@ -1150,6 +1264,57 @@ func TestDisabledHealthMonitoringIsUnknownForStrategy(t *testing.T) {
 	}
 	if signals[11].state != storage.HealthStateUnknown || signals[11].reason != "渠道健康监控未启用" {
 		t.Fatalf("signal = %#v", signals[11])
+	}
+}
+
+func TestHealthSignalExemptionOnlyChangesStrategyInterpretation(t *testing.T) {
+	_, _, _, _, _, health := openStrategyTestDB(t)
+	now := time.Now()
+	if err := health.SyncTargets(1, []storage.HealthTarget{{
+		DownstreamChannelID: 11, Name: "recovering", RemoteStatus: 1, Enabled: true,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := health.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := health.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := health.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{
+		ID: targets[0].ID, Enabled: true,
+		StrategyHealthyStates: []storage.HealthState{storage.HealthStateHalfOpen},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := health.SaveSnapshot(&storage.HealthSnapshot{
+		TargetID: targets[0].ID, State: storage.HealthStateHalfOpen, Reason: "恢复观察中",
+		StateSince: now, WindowStart: now.Add(-time.Hour), WindowEnd: now, EvaluatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	signals, summary, err := (&Service{health: health}).healthSignals(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signal := signals[11]
+	if signal.state != storage.HealthStateHealthy || signal.rawState != storage.HealthStateHalfOpen ||
+		!strings.Contains(signal.reason, "已按渠道豁免视为健康") {
+		t.Fatalf("strategy signal = %#v", signal)
+	}
+	summary = summarizeChannelHealth([]downstream.RemoteChannel{{ID: 11, Status: 1}}, signals, summary)
+	if summary.healthy != 0 || summary.halfOpen != 1 {
+		t.Fatalf("raw health summary = %#v", summary)
+	}
+	snapshots, err := health.ListSnapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshots) != 1 || snapshots[0].State != storage.HealthStateHalfOpen {
+		t.Fatalf("snapshot changed by exemption = %#v", snapshots)
 	}
 }
 

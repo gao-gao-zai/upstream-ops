@@ -39,15 +39,16 @@ type healthTargetUpdateInput struct {
 }
 
 type healthSettingsChannelInput struct {
-	ID                  uint                           `json:"id" binding:"required"`
-	Enabled             bool                           `json:"enabled"`
-	Overrides           storage.HealthTargetOverrides  `json:"overrides"`
-	ThresholdOverrides  *storage.HealthThresholdPolicy `json:"threshold_overrides"`
-	ProbePlanID         *uint                          `json:"probe_plan_id"`
-	AutoBackfillEnabled bool                           `json:"auto_backfill_enabled"`
-	BackfillModel       string                         `json:"backfill_model"`
-	BackfillAPIFormat   string                         `json:"backfill_api_format"`
-	BackfillProbeGroup  string                         `json:"backfill_probe_group"`
+	ID                    uint                           `json:"id" binding:"required"`
+	Enabled               bool                           `json:"enabled"`
+	Overrides             storage.HealthTargetOverrides  `json:"overrides"`
+	ThresholdOverrides    *storage.HealthThresholdPolicy `json:"threshold_overrides"`
+	StrategyHealthyStates []storage.HealthState          `json:"strategy_healthy_states"`
+	ProbePlanID           *uint                          `json:"probe_plan_id"`
+	AutoBackfillEnabled   bool                           `json:"auto_backfill_enabled"`
+	BackfillModel         string                         `json:"backfill_model"`
+	BackfillAPIFormat     string                         `json:"backfill_api_format"`
+	BackfillProbeGroup    string                         `json:"backfill_probe_group"`
 }
 
 type healthSettingsInput struct {
@@ -235,14 +236,19 @@ func buildHealthSettingsUpdates(input *healthSettingsInput, targets []storage.He
 		if err := validateHealthBackfill(target, channel); err != nil {
 			return nil, err
 		}
+		strategyHealthyStates, err := storage.NormalizeStrategyHealthyStates(channel.StrategyHealthyStates)
+		if err != nil {
+			return nil, fmt.Errorf("渠道 %s: %w", target.Name, err)
+		}
 		updates = append(updates, storage.HealthTargetSettingsUpdate{
 			ID: channel.ID, Enabled: channel.Enabled, Overrides: channel.Overrides,
-			ThresholdOverrides:  thresholdOverrides,
-			ProbePlanID:         channel.ProbePlanID,
-			AutoBackfillEnabled: channel.AutoBackfillEnabled,
-			BackfillModel:       strings.TrimSpace(channel.BackfillModel),
-			BackfillAPIFormat:   strings.TrimSpace(channel.BackfillAPIFormat),
-			BackfillProbeGroup:  strings.TrimSpace(channel.BackfillProbeGroup),
+			ThresholdOverrides:    thresholdOverrides,
+			StrategyHealthyStates: strategyHealthyStates,
+			ProbePlanID:           channel.ProbePlanID,
+			AutoBackfillEnabled:   channel.AutoBackfillEnabled,
+			BackfillModel:         strings.TrimSpace(channel.BackfillModel),
+			BackfillAPIFormat:     strings.TrimSpace(channel.BackfillAPIFormat),
+			BackfillProbeGroup:    strings.TrimSpace(channel.BackfillProbeGroup),
 		})
 	}
 	if err := validateHealthProbeGroups(targets, updates); err != nil {

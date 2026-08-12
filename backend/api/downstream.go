@@ -64,6 +64,12 @@ type downstreamRatioOverrideInput struct {
 	CurrentRatio float64  `json:"current_ratio"`
 }
 
+type temporaryGroupRatioInput struct {
+	Ratio           float64    `json:"ratio"`
+	MarginThreshold *float64   `json:"margin_threshold"`
+	ExpiresAt       *time.Time `json:"expires_at"`
+}
+
 func registerDownstream(g *gin.RouterGroup, d *Deps) {
 	g.GET("/downstream", func(c *gin.Context) {
 		item, err := d.DownstreamSvc.Get()
@@ -134,6 +140,45 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		result, err := d.DownstreamSvc.ListChannels(c.Request.Context())
 		if err != nil {
 			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	g.GET("/downstream/temporary-group-ratios", func(c *gin.Context) {
+		result, err := d.DownstreamSvc.ListTemporaryGroupRatios()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			result = []storage.TemporaryGroupRatio{}
+			err = nil
+		}
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	g.PUT("/downstream/groups/:group/temporary-ratio", func(c *gin.Context) {
+		var input temporaryGroupRatioInput
+		if err := c.ShouldBindJSON(&input); err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		result, err := d.DownstreamSvc.ApplyTemporaryGroupRatio(c.Request.Context(), c.Param("group"), downstream.TemporaryGroupRatioInput{
+			Ratio: input.Ratio, MarginThreshold: input.MarginThreshold, ExpiresAt: input.ExpiresAt,
+		})
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
+	g.DELETE("/downstream/groups/:group/temporary-ratio", func(c *gin.Context) {
+		result, err := d.DownstreamSvc.CancelTemporaryGroupRatio(c.Request.Context(), c.Param("group"))
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(c, status, err)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})

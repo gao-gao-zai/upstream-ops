@@ -32,6 +32,65 @@ func HealthTargetGroups(target HealthTarget) []string {
 	return normalizeHealthTargetGroups(groups)
 }
 
+// StrategyHealthyStates returns the non-healthy snapshot states that this
+// channel is allowed to treat as healthy while making strategy decisions.
+func StrategyHealthyStates(target HealthTarget) []HealthState {
+	if strings.TrimSpace(target.StrategyHealthyStatesJSON) == "" {
+		return []HealthState{}
+	}
+	var states []HealthState
+	if err := json.Unmarshal([]byte(target.StrategyHealthyStatesJSON), &states); err != nil {
+		return []HealthState{}
+	}
+	normalized, err := NormalizeStrategyHealthyStates(states)
+	if err != nil {
+		return []HealthState{}
+	}
+	return normalized
+}
+
+func EncodeStrategyHealthyStates(states []HealthState) string {
+	normalized, err := NormalizeStrategyHealthyStates(states)
+	if err != nil {
+		return ""
+	}
+	data, _ := json.Marshal(normalized)
+	return string(data)
+}
+
+func NormalizeStrategyHealthyStates(states []HealthState) ([]HealthState, error) {
+	allowed := map[HealthState]int{
+		HealthStateUnknown:   0,
+		HealthStateDegraded:  1,
+		HealthStateHalfOpen:  2,
+		HealthStateOpen:      3,
+		HealthStateManualOff: 4,
+	}
+	seen := make(map[HealthState]struct{}, len(states))
+	normalized := make([]HealthState, 0, len(states))
+	for _, state := range states {
+		if _, ok := allowed[state]; !ok {
+			return nil, errors.New("策略健康豁免状态无效")
+		}
+		if _, ok := seen[state]; ok {
+			continue
+		}
+		seen[state] = struct{}{}
+		normalized = append(normalized, state)
+	}
+	sort.Slice(normalized, func(i, j int) bool { return allowed[normalized[i]] < allowed[normalized[j]] })
+	return normalized, nil
+}
+
+func StrategyHealthStateExempt(target HealthTarget, state HealthState) bool {
+	for _, exempt := range target.StrategyHealthyStates {
+		if exempt == state {
+			return true
+		}
+	}
+	return false
+}
+
 func normalizeHealthTargetGroups(groups []string) []string {
 	out := make([]string, 0, len(groups))
 	seen := make(map[string]struct{}, len(groups))
@@ -121,6 +180,8 @@ func normalizeHealthSettings(settings *HealthSettings) {
 }
 
 func hydrateHealthTarget(target *HealthTarget, settings HealthSettings) {
+	target.StrategyHealthyStates = StrategyHealthyStates(*target)
+	target.StrategyHealthyStatesJSON = EncodeStrategyHealthyStates(target.StrategyHealthyStates)
 	override := HealthThresholdPolicyOverrideFromLegacy(*target, settings.Thresholds)
 	if strings.TrimSpace(target.ThresholdOverridesJSON) != "" {
 		policy := DecodeHealthThresholdPolicy(target.ThresholdOverridesJSON, settings.Thresholds)
@@ -316,6 +377,7 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
 				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
 				target.ThresholdOverridesJSON = current.ThresholdOverridesJSON
+				target.StrategyHealthyStatesJSON = current.StrategyHealthyStatesJSON
 				target.ProbePlanID = current.ProbePlanID
 				target.AutoBackfillEnabled = current.AutoBackfillEnabled
 				target.BackfillModel = current.BackfillModel
@@ -427,15 +489,16 @@ type HealthTargetUpdate struct {
 }
 
 type HealthTargetSettingsUpdate struct {
-	ID                  uint
-	Enabled             bool
-	Overrides           HealthTargetOverrides
-	ThresholdOverrides  *HealthThresholdPolicy
-	ProbePlanID         *uint
-	AutoBackfillEnabled bool
-	BackfillModel       string
-	BackfillAPIFormat   string
-	BackfillProbeGroup  string
+	ID                    uint
+	Enabled               bool
+	Overrides             HealthTargetOverrides
+	ThresholdOverrides    *HealthThresholdPolicy
+	StrategyHealthyStates []HealthState
+	ProbePlanID           *uint
+	AutoBackfillEnabled   bool
+	BackfillModel         string
+	BackfillAPIFormat     string
+	BackfillProbeGroup    string
 }
 
 func (r *Health) ListProbePlans() ([]HealthProbePlan, error) {
@@ -543,6 +606,11 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 		byID := make(map[uint]HealthTargetSettingsUpdate, len(updates))
 		requestedPlanIDs := make(map[uint]struct{})
 		for _, update := range updates {
+			strategyHealthyStates, err := NormalizeStrategyHealthyStates(update.StrategyHealthyStates)
+			if err != nil {
+				return err
+			}
+			update.StrategyHealthyStates = strategyHealthyStates
 			if update.ID != 0 {
 				byID[update.ID] = update
 			}
@@ -591,6 +659,8 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				target.TTFTDegradedMSOverride = update.Overrides.TTFTDegradedMS
 				target.PollIntervalSecondsOverride = update.Overrides.PollIntervalSeconds
 				target.ThresholdOverrides = update.ThresholdOverrides
+				target.StrategyHealthyStatesJSON = EncodeStrategyHealthyStates(update.StrategyHealthyStates)
+				target.StrategyHealthyStates = StrategyHealthyStates(target)
 				if target.ThresholdOverrides == nil {
 					hasLegacyThresholdOverride := update.Overrides.StaleAfterSeconds != nil ||
 						update.Overrides.AvailabilityDegraded != nil ||
@@ -652,6 +722,7 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 				"ttft_degraded_ms_override":       target.TTFTDegradedMSOverride,
 				"poll_interval_seconds_override":  target.PollIntervalSecondsOverride,
 				"threshold_overrides_json":        target.ThresholdOverridesJSON,
+				"strategy_healthy_states_json":    target.StrategyHealthyStatesJSON,
 			})
 			if result.Error != nil {
 				return result.Error

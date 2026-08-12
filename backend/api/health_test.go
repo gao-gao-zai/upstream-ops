@@ -466,6 +466,38 @@ func TestBuildHealthSettingsUpdatesMapsLegacyThresholdOverrides(t *testing.T) {
 	}
 }
 
+func TestBuildHealthSettingsUpdatesValidatesStrategyHealthyStates(t *testing.T) {
+	input := healthSettingsInput{
+		Defaults: storage.HealthSettings{
+			BackfillDelaySeconds: 90,
+			PollIntervalSeconds:  30,
+			Thresholds:           storage.DefaultHealthThresholdPolicy(),
+		},
+		Channels: []healthSettingsChannelInput{{
+			ID: 1,
+			StrategyHealthyStates: []storage.HealthState{
+				storage.HealthStateHalfOpen,
+				storage.HealthStateUnknown,
+				storage.HealthStateUnknown,
+			},
+		}},
+	}
+	targets := []storage.HealthTarget{{ID: 1, Name: "channel-1"}}
+	updates, err := buildHealthSettingsUpdates(&input, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []storage.HealthState{storage.HealthStateUnknown, storage.HealthStateHalfOpen}
+	if !reflect.DeepEqual(updates[0].StrategyHealthyStates, want) {
+		t.Fatalf("strategy healthy states = %#v, want %#v", updates[0].StrategyHealthyStates, want)
+	}
+
+	input.Channels[0].StrategyHealthyStates = []storage.HealthState{storage.HealthStateHealthy}
+	if _, err := buildHealthSettingsUpdates(&input, targets); err == nil || !strings.Contains(err.Error(), "策略健康豁免状态无效") {
+		t.Fatalf("invalid strategy health state error = %v", err)
+	}
+}
+
 func TestPrepareAndValidateHealthExecutionSettings(t *testing.T) {
 	settings := storage.HealthSettings{
 		BackfillDelaySeconds: 90,

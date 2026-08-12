@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 8
+const plannerVersion = 10
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -66,26 +66,29 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 }
 
 type PolicyUpdate struct {
-	Enabled            bool     `json:"enabled"`
-	Mode               string   `json:"mode"`
-	TargetMargin       float64  `json:"target_margin"`
-	BandLow            float64  `json:"band_low"`
-	BandHigh           float64  `json:"band_high"`
-	HardFloor          float64  `json:"hard_floor"`
-	MaxPrimaryShare    float64  `json:"max_primary_share"`
-	MinPrimaryChannels int      `json:"min_primary_channels"`
-	MaxRaisePct        float64  `json:"max_raise_pct"`
-	MaxLowerPct        float64  `json:"max_lower_pct"`
-	PriceGain          float64  `json:"price_gain"`
-	RatioPrecision     int      `json:"ratio_precision"`
-	AutoWeight         bool     `json:"auto_weight"`
-	AutoPriority       bool     `json:"auto_priority"`
-	AutoHealthFailover bool     `json:"auto_health_failover"`
-	AutoRaisePrice     bool     `json:"auto_raise_price"`
-	AutoLowerPrice     bool     `json:"auto_lower_price"`
-	CooldownMinutes    int      `json:"cooldown_minutes"`
-	EventTriggers      []string `json:"event_triggers"`
-	EventDebounceSecs  int      `json:"event_debounce_seconds"`
+	Enabled            bool               `json:"enabled"`
+	Mode               string             `json:"mode"`
+	TargetMargin       float64            `json:"target_margin"`
+	BandLow            float64            `json:"band_low"`
+	BandHigh           float64            `json:"band_high"`
+	HardFloor          float64            `json:"hard_floor"`
+	MaxPrimaryShare    float64            `json:"max_primary_share"`
+	MinPrimaryChannels int                `json:"min_primary_channels"`
+	MaxRaisePct        float64            `json:"max_raise_pct"`
+	MaxLowerPct        float64            `json:"max_lower_pct"`
+	PriceGain          float64            `json:"price_gain"`
+	RatioPrecision     int                `json:"ratio_precision"`
+	AutoWeight         bool               `json:"auto_weight"`
+	AutoPriority       bool               `json:"auto_priority"`
+	AutoHealthFailover bool               `json:"auto_health_failover"`
+	AutoRaisePrice     bool               `json:"auto_raise_price"`
+	AutoLowerPrice     bool               `json:"auto_lower_price"`
+	CooldownMinutes    int                `json:"cooldown_minutes"`
+	EventTriggers      []string           `json:"event_triggers"`
+	GroupTargetMargins map[string]float64 `json:"group_target_margins"`
+	GroupBandLows      map[string]float64 `json:"group_band_lows"`
+	GroupBandHighs     map[string]float64 `json:"group_band_highs"`
+	EventDebounceSecs  int                `json:"event_debounce_seconds"`
 }
 
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
@@ -96,6 +99,29 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	}
 	if input.HardFloor < 0 || input.HardFloor >= input.BandLow || input.BandLow >= input.TargetMargin || input.TargetMargin >= input.BandHigh || input.BandHigh >= 1 {
 		return nil, errors.New("利润率必须满足 hard_floor < band_low < target < band_high < 1")
+	}
+	groupTargets, err := storage.NormalizeStrategyGroupTargetMargins(input.GroupTargetMargins)
+	if err != nil {
+		return nil, err
+	}
+	groupLows, err := storage.NormalizeStrategyGroupBandLows(input.GroupBandLows)
+	if err != nil {
+		return nil, err
+	}
+	groupHighs, err := storage.NormalizeStrategyGroupBandHighs(input.GroupBandHighs)
+	if err != nil {
+		return nil, err
+	}
+	validationPolicy := storage.StrategyPolicy{
+		TargetMargin: input.TargetMargin, BandLow: input.BandLow,
+		BandHigh: input.BandHigh, HardFloor: input.HardFloor,
+		GroupTargetMargins: groupTargets, GroupBandLows: groupLows, GroupBandHighs: groupHighs,
+	}
+	for _, group := range storage.StrategyMarginBandOverrideGroups(validationPolicy) {
+		target, low, high := storage.StrategyMarginBandForGroup(validationPolicy, group)
+		if low <= input.HardFloor || target <= low || target >= high || high >= 1 {
+			return nil, fmt.Errorf("分组 %s 的利润率必须满足硬底线 < 下限 < 目标 < 上限 < 100%%", group)
+		}
 	}
 	if input.MaxPrimaryShare <= 0 || input.MaxPrimaryShare > 1 || input.MinPrimaryChannels < 1 || input.MinPrimaryChannels > 20 {
 		return nil, errors.New("路由集中度或主渠道数量无效")
@@ -133,6 +159,9 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.AutoRaisePrice, policy.AutoLowerPrice = input.AutoRaisePrice, input.AutoLowerPrice
 	policy.CooldownMinutes = input.CooldownMinutes
 	policy.EventTriggers = eventTriggers
+	policy.GroupTargetMargins = groupTargets
+	policy.GroupBandLows = groupLows
+	policy.GroupBandHighs = groupHighs
 	policy.EventDebounceSecs = input.EventDebounceSecs
 	policy.Version++
 	if err := s.repo.SavePolicy(policy); err != nil {
@@ -145,6 +174,8 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 		Data: map[string]any{
 			"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode,
 			"event_triggers": policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
+			"group_target_margins": policy.GroupTargetMargins,
+			"group_band_lows":      policy.GroupBandLows, "group_band_highs": policy.GroupBandHighs,
 		},
 	})
 	return policy, nil
@@ -400,8 +431,9 @@ func reusableEvaluationPlan(plan *storage.RecommendationPlan, now time.Time) boo
 }
 
 type channelHealth struct {
-	state  storage.HealthState
-	reason string
+	state    storage.HealthState
+	rawState storage.HealthState
+	reason   string
 }
 
 type healthSummary struct {
@@ -437,15 +469,23 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 		if target.DownstreamID != downstreamID {
 			continue
 		}
-		signal := channelHealth{state: storage.HealthStateUnknown, reason: "暂无健康快照"}
+		signal := channelHealth{state: storage.HealthStateUnknown, rawState: storage.HealthStateUnknown, reason: "暂无健康快照"}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
-			signal.state, signal.reason = snapshot.State, snapshot.Reason
+			signal.state, signal.rawState, signal.reason = snapshot.State, snapshot.State, snapshot.Reason
 		}
 		if !target.Enabled {
 			// Disabling monitoring means health is unknown; it does not disable the
 			// remote channel itself. Keep it available for manual planning while
 			// preventing automatic execution.
-			signal.state, signal.reason = storage.HealthStateUnknown, "渠道健康监控未启用"
+			signal.state, signal.rawState, signal.reason = storage.HealthStateUnknown, storage.HealthStateUnknown, "渠道健康监控未启用"
+		}
+		if storage.StrategyHealthStateExempt(target, signal.rawState) {
+			reason := signal.reason
+			if reason == "" {
+				reason = "无"
+			}
+			signal.state = storage.HealthStateHealthy
+			signal.reason = fmt.Sprintf("原健康状态 %s 已按渠道豁免视为健康（%s）", signal.rawState, reason)
 		}
 		signals[target.DownstreamChannelID] = signal
 		summary.configured++
@@ -464,7 +504,11 @@ func summarizeChannelHealth(channels []downstream.RemoteChannel, signals map[int
 			continue
 		}
 		signal := signals[channel.ID]
-		switch signal.state {
+		rawState := signal.rawState
+		if rawState == "" {
+			rawState = signal.state
+		}
+		switch rawState {
 		case storage.HealthStateHealthy:
 			summary.healthy++
 		case storage.HealthStateDegraded:

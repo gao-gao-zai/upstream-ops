@@ -17,6 +17,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+
   app:
     image: ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}
     restart: unless-stopped
@@ -39,11 +40,29 @@ services:
       EXTERNAL_API_PORT: 8420
     ports:
       - "${HTTP_PORT:-8080}:8418"
-      - "${EXTERNAL_API_HTTP_PORT:-127.0.0.1:8420}:8420"
+      - "${EXTERNAL_API_HTTP_PORT:-0.0.0.0:8420}:8420"
     volumes:
       - ./data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O- http://localhost:8418/healthz >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${HTTPS_PORT:-0.0.0.0:8444}:443"
+    volumes:
+      - ./deploy/nginx/upstream-ops.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./data/nginx/certs:/etc/nginx/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --no-check-certificate -O- https://localhost/healthz >/dev/null"]
       interval: 15s
       timeout: 5s
       retries: 5

@@ -3,6 +3,7 @@ package storage
 import (
 	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -344,6 +345,59 @@ func TestHealthTargetGroupsAreNormalizedAndPersisted(t *testing.T) {
 	want := []string{"beta", "vip"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("groups = %#v, want %#v", got, want)
+	}
+}
+
+func TestStrategyHealthyStatesAreNormalizedPersistedAndPreservedBySync(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now()
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "exempted", RemoteStatus: 1, Enabled: true,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := repo.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []HealthState{HealthStateUnknown, HealthStateDegraded, HealthStateHalfOpen}
+	if err := repo.UpdateSettings(*settings, []HealthTargetSettingsUpdate{{
+		ID: targets[0].ID, Enabled: true,
+		StrategyHealthyStates: []HealthState{
+			HealthStateHalfOpen, HealthStateUnknown, HealthStateDegraded, HealthStateUnknown,
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.StrategyHealthyStates, want) {
+		t.Fatalf("strategy healthy states = %#v, want %#v", got.StrategyHealthyStates, want)
+	}
+
+	if err := repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "renamed", RemoteStatus: 1, Enabled: true,
+	}}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = repo.FindTarget(targets[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.StrategyHealthyStates, want) {
+		t.Fatalf("strategy healthy states after sync = %#v, want %#v", got.StrategyHealthyStates, want)
+	}
+	if err := repo.UpdateSettings(*settings, []HealthTargetSettingsUpdate{{
+		ID: got.ID, Enabled: true, StrategyHealthyStates: []HealthState{HealthStateHealthy},
+	}}); err == nil {
+		t.Fatal("healthy must be rejected as a redundant strategy exemption")
 	}
 }
 

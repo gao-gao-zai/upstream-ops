@@ -3,6 +3,10 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -20,11 +24,17 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		MaxRaisePct: 0.05, MaxLowerPct: 0.02, PriceGain: 0.40,
 		RatioPrecision: 4,
 		AutoWeight:     true, AutoHealthFailover: false,
-		CooldownMinutes:   30,
-		EventTriggersJSON: "[]",
-		EventTriggers:     []string{},
-		EventDebounceSecs: 30,
-		Version:           1,
+		CooldownMinutes:        30,
+		EventTriggersJSON:      "[]",
+		EventTriggers:          []string{},
+		GroupTargetMarginsJSON: "{}",
+		GroupTargetMargins:     map[string]float64{},
+		GroupBandLowsJSON:      "{}",
+		GroupBandLows:          map[string]float64{},
+		GroupBandHighsJSON:     "{}",
+		GroupBandHighs:         map[string]float64{},
+		EventDebounceSecs:      30,
+		Version:                1,
 	}
 }
 
@@ -37,7 +47,7 @@ func (r *Strategies) EnsureDefaultPolicy() (*StrategyPolicy, error) {
 		return nil, err
 	}
 	item := DefaultStrategyPolicy()
-	if err := encodeStrategyEventTriggers(&item); err != nil {
+	if err := encodeStrategyPolicy(&item); err != nil {
 		return nil, err
 	}
 	if err := r.db.Create(&item).Error; err != nil {
@@ -50,16 +60,163 @@ func (r *Strategies) Policy() (*StrategyPolicy, error) {
 	var item StrategyPolicy
 	err := r.db.Order("id ASC").First(&item).Error
 	if err == nil {
-		err = decodeStrategyEventTriggers(&item)
+		err = decodeStrategyPolicy(&item)
 	}
 	return &item, err
 }
 
 func (r *Strategies) SavePolicy(policy *StrategyPolicy) error {
-	if err := encodeStrategyEventTriggers(policy); err != nil {
+	if err := encodeStrategyPolicy(policy); err != nil {
 		return err
 	}
 	return r.db.Save(policy).Error
+}
+
+func decodeStrategyPolicy(policy *StrategyPolicy) error {
+	if err := decodeStrategyEventTriggers(policy); err != nil {
+		return err
+	}
+	groupTargets, err := decodeStrategyGroupMarginMap(policy.GroupTargetMarginsJSON, "目标")
+	if err != nil {
+		return err
+	}
+	groupLows, err := decodeStrategyGroupMarginMap(policy.GroupBandLowsJSON, "下限")
+	if err != nil {
+		return err
+	}
+	groupHighs, err := decodeStrategyGroupMarginMap(policy.GroupBandHighsJSON, "上限")
+	if err != nil {
+		return err
+	}
+	policy.GroupTargetMargins = groupTargets
+	policy.GroupBandLows = groupLows
+	policy.GroupBandHighs = groupHighs
+	return nil
+}
+
+func encodeStrategyPolicy(policy *StrategyPolicy) error {
+	if err := encodeStrategyEventTriggers(policy); err != nil {
+		return err
+	}
+	groupTargets, targetsJSON, err := encodeStrategyGroupMarginMap(policy.GroupTargetMargins, "目标")
+	if err != nil {
+		return err
+	}
+	groupLows, lowsJSON, err := encodeStrategyGroupMarginMap(policy.GroupBandLows, "下限")
+	if err != nil {
+		return err
+	}
+	groupHighs, highsJSON, err := encodeStrategyGroupMarginMap(policy.GroupBandHighs, "上限")
+	if err != nil {
+		return err
+	}
+	policy.GroupTargetMargins = groupTargets
+	policy.GroupTargetMarginsJSON = targetsJSON
+	policy.GroupBandLows = groupLows
+	policy.GroupBandLowsJSON = lowsJSON
+	policy.GroupBandHighs = groupHighs
+	policy.GroupBandHighsJSON = highsJSON
+	return nil
+}
+
+func NormalizeStrategyGroupTargetMargins(values map[string]float64) (map[string]float64, error) {
+	return normalizeStrategyGroupMargins(values, "目标")
+}
+
+func NormalizeStrategyGroupBandLows(values map[string]float64) (map[string]float64, error) {
+	return normalizeStrategyGroupMargins(values, "下限")
+}
+
+func NormalizeStrategyGroupBandHighs(values map[string]float64) (map[string]float64, error) {
+	return normalizeStrategyGroupMargins(values, "上限")
+}
+
+func normalizeStrategyGroupMargins(values map[string]float64, kind string) (map[string]float64, error) {
+	if len(values) > 500 {
+		return nil, fmt.Errorf("分组%s利润率数量不能超过 500", kind)
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	normalized := make(map[string]float64, len(values))
+	for _, key := range keys {
+		group := strings.TrimSpace(key)
+		target := values[key]
+		if group == "" || len(group) > 191 {
+			return nil, errors.New("分组名称无效")
+		}
+		if math.IsNaN(target) || math.IsInf(target, 0) || target <= 0 || target >= 1 {
+			return nil, fmt.Errorf("分组 %s 的%s利润率必须在 0%% 到 100%% 之间", group, kind)
+		}
+		if _, exists := normalized[group]; exists {
+			return nil, fmt.Errorf("分组 %s 的%s利润率重复", group, kind)
+		}
+		normalized[group] = target
+	}
+	return normalized, nil
+}
+
+func decodeStrategyGroupMarginMap(raw, kind string) (map[string]float64, error) {
+	values := map[string]float64{}
+	if strings.TrimSpace(raw) == "" {
+		return values, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return nil, err
+	}
+	return normalizeStrategyGroupMargins(values, kind)
+}
+
+func encodeStrategyGroupMarginMap(values map[string]float64, kind string) (map[string]float64, string, error) {
+	normalized, err := normalizeStrategyGroupMargins(values, kind)
+	if err != nil {
+		return nil, "", err
+	}
+	value, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, "", err
+	}
+	return normalized, string(value), nil
+}
+
+func StrategyMarginBandOverrideGroups(policy StrategyPolicy) []string {
+	groups := make(map[string]struct{}, len(policy.GroupTargetMargins)+len(policy.GroupBandLows)+len(policy.GroupBandHighs))
+	for group := range policy.GroupTargetMargins {
+		groups[strings.TrimSpace(group)] = struct{}{}
+	}
+	for group := range policy.GroupBandLows {
+		groups[strings.TrimSpace(group)] = struct{}{}
+	}
+	for group := range policy.GroupBandHighs {
+		groups[strings.TrimSpace(group)] = struct{}{}
+	}
+	result := make([]string, 0, len(groups))
+	for group := range groups {
+		if group != "" {
+			result = append(result, group)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+func StrategyMarginBandForGroup(policy StrategyPolicy, group string) (target, low, high float64) {
+	group = strings.TrimSpace(group)
+	target = policy.TargetMargin
+	if override, ok := policy.GroupTargetMargins[group]; ok {
+		target = override
+	}
+	low = target - (policy.TargetMargin - policy.BandLow)
+	high = target + (policy.BandHigh - policy.TargetMargin)
+	if override, ok := policy.GroupBandLows[group]; ok {
+		low = override
+	}
+	if override, ok := policy.GroupBandHighs[group]; ok {
+		high = override
+	}
+	return target, low, high
 }
 
 func decodeStrategyEventTriggers(policy *StrategyPolicy) error {

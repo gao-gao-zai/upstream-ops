@@ -17,24 +17,26 @@ import (
 )
 
 type Scheduler struct {
-	cfg               config.SchedulerConfig
-	log               *slog.Logger
-	cron              *cron.Cron
-	monitor           *monitor.Service
-	monLogs           *storage.MonitorLogs
-	rates             *storage.Rates
-	notifies          *storage.Notifications
-	announcements     *storage.UpstreamAnnouncements
-	captchas          *storage.Captchas
-	cipher            *crypto.Cipher
-	proxy             config.ProxyConfig
-	margin            marginService
-	health            healthService
-	strategy          strategyService
-	events            eventbus.Publisher
-	eventRecords      *storage.Events
-	healthRunning     atomic.Bool
-	probeUsageRunning atomic.Bool
+	cfg                   config.SchedulerConfig
+	log                   *slog.Logger
+	cron                  *cron.Cron
+	monitor               *monitor.Service
+	monLogs               *storage.MonitorLogs
+	rates                 *storage.Rates
+	notifies              *storage.Notifications
+	announcements         *storage.UpstreamAnnouncements
+	captchas              *storage.Captchas
+	cipher                *crypto.Cipher
+	proxy                 config.ProxyConfig
+	margin                marginService
+	health                healthService
+	strategy              strategyService
+	temporaryRatios       temporaryGroupRatioService
+	events                eventbus.Publisher
+	eventRecords          *storage.Events
+	healthRunning         atomic.Bool
+	probeUsageRunning     atomic.Bool
+	temporaryRatioRunning atomic.Bool
 }
 
 func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
@@ -66,6 +68,10 @@ type marginService interface {
 
 type strategyService interface {
 	EvaluateScheduled(ctx context.Context) error
+}
+
+type temporaryGroupRatioService interface {
+	EvaluateTemporaryGroupRatios(ctx context.Context) error
 }
 
 type healthService interface {
@@ -108,7 +114,16 @@ func New(
 	}
 }
 
+func (s *Scheduler) SetTemporaryGroupRatioService(service temporaryGroupRatioService) {
+	s.temporaryRatios = service
+}
+
 func (s *Scheduler) Start() error {
+	if s.temporaryRatios != nil {
+		if _, err := s.cron.AddFunc("@every 30s", s.runTemporaryGroupRatios); err != nil {
+			return err
+		}
+	}
 	if s.cfg.BalanceCron != "" {
 		if _, err := s.cron.AddFunc(s.cfg.BalanceCron, s.runBalance); err != nil {
 			return err
@@ -168,6 +183,20 @@ func (s *Scheduler) Start() error {
 		"concurrency", s.cfg.Concurrency,
 	)
 	return nil
+}
+
+func (s *Scheduler) runTemporaryGroupRatios() {
+	if !s.temporaryRatioRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.temporaryRatioRunning.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := s.temporaryRatios.EvaluateTemporaryGroupRatios(ctx); err != nil {
+		s.log.Warn("temporary group ratio evaluation failed", "err", err)
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "临时分组倍率检查失败", Data: map[string]any{"job": "temporary_group_ratios", "error": err.Error()}})
+	}
 }
 
 func (s *Scheduler) Stop() {

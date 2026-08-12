@@ -102,6 +102,14 @@ const stateText: Record<HealthState, string> = {
   manual_off: "未监控",
 }
 
+const strategyHealthyStateOptions: Array<{ state: Exclude<HealthState, "healthy">; label: string }> = [
+  { state: "unknown", label: "未知" },
+  { state: "degraded", label: "降级" },
+  { state: "half_open", label: "恢复观察" },
+  { state: "open", label: "故障" },
+  { state: "manual_off", label: "手动停用" },
+]
+
 function stateClass(state: HealthState) {
   if (state === "healthy") return "border-success/30 bg-success/10 text-success"
   if (state === "degraded" || state === "half_open") return "border-warning/30 bg-warning/10 text-warning"
@@ -899,6 +907,7 @@ function TargetSettingsSheet({
     if (!settings || !open) return
     const targets = settings.targets.map((target) => ({
       ...target,
+      strategy_healthy_states: target.strategy_healthy_states ?? [],
       probe_plan_id: target.probe_plan_id ?? null,
       threshold_overrides: target.threshold_overrides ? cloneThresholds(target.threshold_overrides) : null,
       effective_thresholds: cloneThresholds(target.effective_thresholds),
@@ -1290,6 +1299,7 @@ function TargetSettingsSheet({
         backfill_model: "",
         backfill_api_format: "",
         backfill_probe_group: "",
+        strategy_healthy_states: target.strategy_healthy_states,
         threshold_overrides: target.threshold_overrides ?? null,
         overrides: {
           backfill_delay_seconds: target.backfill_delay_seconds_override ?? null,
@@ -1655,7 +1665,9 @@ function TargetSettingsSheet({
                                 className="h-8 px-2"
                                 onClick={() => setExpandedTargetID(expandedTargetID === target.id ? null : target.id)}
                               >
-                                {targetHasOverride(target) ? "已覆写" : "默认"}
+                                {target.strategy_healthy_states.length > 0
+                                  ? `豁免 ${target.strategy_healthy_states.length}`
+                                  : targetHasOverride(target) ? "已覆写" : "默认"}
                               </Button>
                             </TableCell>
                           </TableRow>
@@ -1670,9 +1682,37 @@ function TargetSettingsSheet({
 
                 {expandedTarget ? (
                   <section className="border-y border-border py-4">
-                    <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-medium">{expandedTarget.name} 的渠道策略</h4>
+                      <p className="mt-1 text-xs text-muted-foreground">健康豁免只影响策略决策，监控状态、历史和告警保持原样。</p>
+                    </div>
+                    <div className="mt-4 border-y border-border py-4">
+                      <p className="text-xs font-medium">策略健康豁免</p>
+                      <p className="mt-1 text-xs text-muted-foreground">选中的真实健康状态会在该渠道参与策略决策时按健康处理。</p>
+                      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2">
+                        {strategyHealthyStateOptions.map((option) => (
+                          <Label key={option.state} className="flex cursor-pointer items-center gap-2 text-xs font-normal">
+                            <Checkbox
+                              checked={expandedTarget.strategy_healthy_states.includes(option.state)}
+                              onCheckedChange={(checked) => {
+                                const states = new Set(expandedTarget.strategy_healthy_states)
+                                if (checked === true) states.add(option.state)
+                                else states.delete(option.state)
+                                update(expandedTarget.id, {
+                                  strategy_healthy_states: strategyHealthyStateOptions
+                                    .filter((item) => states.has(item.state))
+                                    .map((item) => item.state),
+                                })
+                              }}
+                            />
+                            {option.label}
+                          </Label>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="mt-4 flex items-start justify-between gap-3">
                       <div>
-                        <h4 className="text-sm font-medium">{expandedTarget.name} 的独立策略</h4>
+                        <p className="text-xs font-medium">健康判定覆写</p>
                         <p className="mt-1 text-xs text-muted-foreground">仅在该渠道确实需要不同的判定节奏时启用。</p>
                       </div>
                       <div className="flex items-center gap-2 text-xs">

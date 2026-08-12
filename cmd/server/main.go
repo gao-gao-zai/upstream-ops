@@ -120,6 +120,7 @@ func main() {
 	channelSvc.SetEventPublisher(events)
 	downstreamSvc := downstream.NewService(downstreams, cipher)
 	downstreamSvc.SetEventPublisher(events)
+	downstreamSvc.SetMarginRepository(margins)
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	dispatcher := notify.NewDispatcher(notifies, cipher, log, notify.Policy{
@@ -158,6 +159,7 @@ func main() {
 		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, healthSvc, strategySvc, log)
 		value.SetEventPublisher(events)
 		value.SetEventStore(eventRecords)
+		value.SetTemporaryGroupRatioService(downstreamSvc)
 		return value
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)

@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   Check,
   CheckCircle2,
+  Clock3,
   Filter,
   KeyRound,
   Link2,
@@ -64,6 +65,7 @@ import type {
   DownstreamKeyOptionsResponse,
   DownstreamProbeResult,
   DownstreamRemoteChannel,
+  TemporaryGroupRatio,
 } from "@/lib/api-types"
 import { absoluteTime, channelTypeLabel, formatRatio } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -97,6 +99,7 @@ const emptyForm: FormState = {
 type KeyStatusFilter = "all" | "active" | "abnormal"
 type BindingSort = "name" | "price" | "priority"
 type RatioOverrideMode = "until_change" | "always"
+type TemporaryMarginMode = "never" | "negative" | "threshold"
 
 function keyOptionID(option: DownstreamKeyOption) {
   return `${option.upstream_channel_id}:${option.key.id}`
@@ -186,6 +189,20 @@ function parseExcludedUserIDs(value: string) {
   return ids
 }
 
+function dateTimeLocalValue(value?: string | null) {
+  if (!value) return ""
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ""
+  const pad = (number: number) => String(number).padStart(2, "0")
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function temporaryMarginLabel(item: TemporaryGroupRatio) {
+  if (item.margin_threshold == null) return "仅手动"
+  if (item.margin_threshold === 0) return "利润率 < 0"
+  return `利润率 < ${(item.margin_threshold * 100).toFixed(1)}%`
+}
+
 export default function DownstreamPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const activeTab = searchParams.get("tab") || "analytics"
@@ -211,6 +228,14 @@ export default function DownstreamPage() {
   const [ratioOverride, setRatioOverride] = useState("")
   const [ratioOverrideMode, setRatioOverrideMode] = useState<RatioOverrideMode>("until_change")
   const [ratioSaving, setRatioSaving] = useState(false)
+  const [temporaryRatios, setTemporaryRatios] = useState<TemporaryGroupRatio[]>([])
+  const [temporaryGroup, setTemporaryGroup] = useState<string | null>(null)
+  const [temporaryRatio, setTemporaryRatio] = useState("")
+  const [temporaryMarginMode, setTemporaryMarginMode] = useState<TemporaryMarginMode>("never")
+  const [temporaryMarginThreshold, setTemporaryMarginThreshold] = useState("")
+  const [temporaryExpiryEnabled, setTemporaryExpiryEnabled] = useState(false)
+  const [temporaryExpiresAt, setTemporaryExpiresAt] = useState("")
+  const [temporarySaving, setTemporarySaving] = useState(false)
 
   async function load() {
     setLoading(true)
@@ -232,6 +257,7 @@ export default function DownstreamPage() {
       if (!data?.enabled) {
         setChannels([])
         setKeyOptions({ items: [], errors: {} })
+        setTemporaryRatios([])
       }
     } catch (error) {
       toast.error((error as Error).message || "加载下游配置失败")
@@ -254,7 +280,10 @@ export default function DownstreamPage() {
         toast.error((error as Error).message || "加载上游 Key 失败")
       })
       .finally(() => setKeyOptionsLoading(false))
-    await Promise.all([channelsRequest, keyOptionsRequest])
+    const temporaryRatiosRequest = apiFetch<TemporaryGroupRatio[]>("/downstream/temporary-group-ratios")
+      .then(setTemporaryRatios)
+      .catch((error) => toast.error((error as Error).message || "加载临时倍率失败"))
+    await Promise.all([channelsRequest, keyOptionsRequest, temporaryRatiosRequest])
   }
 
   useEffect(() => {
@@ -466,6 +495,88 @@ export default function DownstreamPage() {
     setRatioChannel(channel)
     setRatioOverride(channel.binding.upstream_ratio_override?.toString() ?? "")
     setRatioOverrideMode(channel.binding.upstream_ratio_override_mode === "always" ? "always" : "until_change")
+  }
+
+  function openTemporaryRatio(group: string, currentRatio: number) {
+    const existing = temporaryRatios.find((item) => item.group === group)
+    setTemporaryGroup(group)
+    setTemporaryRatio(String(existing?.temporary_ratio ?? currentRatio))
+    if (existing?.margin_threshold == null) {
+      setTemporaryMarginMode("never")
+      setTemporaryMarginThreshold("")
+    } else if (existing.margin_threshold === 0) {
+      setTemporaryMarginMode("negative")
+      setTemporaryMarginThreshold("")
+    } else {
+      setTemporaryMarginMode("threshold")
+      setTemporaryMarginThreshold(String(existing.margin_threshold * 100))
+    }
+    setTemporaryExpiryEnabled(Boolean(existing?.expires_at))
+    setTemporaryExpiresAt(dateTimeLocalValue(existing?.expires_at))
+  }
+
+  async function saveTemporaryRatio() {
+    if (!temporaryGroup) return
+    const ratio = Number(temporaryRatio)
+    if (!Number.isFinite(ratio) || ratio <= 0) {
+      toast.error("临时倍率必须大于 0")
+      return
+    }
+    let marginThreshold: number | null = null
+    if (temporaryMarginMode === "negative") {
+      marginThreshold = 0
+    } else if (temporaryMarginMode === "threshold") {
+      const percent = Number(temporaryMarginThreshold)
+      if (!Number.isFinite(percent)) {
+        toast.error("请输入有效的利润率阈值")
+        return
+      }
+      marginThreshold = percent / 100
+    }
+    let expiresAt: string | null = null
+    if (temporaryExpiryEnabled) {
+      if (!temporaryExpiresAt) {
+        toast.error("请选择取消时间")
+        return
+      }
+      const date = new Date(temporaryExpiresAt)
+      if (Number.isNaN(date.getTime()) || date.getTime() <= Date.now()) {
+        toast.error("取消时间必须晚于当前时间")
+        return
+      }
+      expiresAt = date.toISOString()
+    }
+    setTemporarySaving(true)
+    try {
+      const saved = await apiFetch<TemporaryGroupRatio>(`/downstream/groups/${encodeURIComponent(temporaryGroup)}/temporary-ratio`, {
+        method: "PUT",
+        body: JSON.stringify({ ratio, margin_threshold: marginThreshold, expires_at: expiresAt }),
+      })
+      setTemporaryRatios((current) => [...current.filter((item) => item.group !== saved.group), saved])
+      setTemporaryGroup(null)
+      toast.success("临时分组倍率已保存")
+      await loadBindings()
+    } catch (error) {
+      toast.error((error as Error).message || "保存临时倍率失败")
+    } finally {
+      setTemporarySaving(false)
+    }
+  }
+
+  async function cancelTemporaryRatio() {
+    if (!temporaryGroup) return
+    setTemporarySaving(true)
+    try {
+      await apiFetch(`/downstream/groups/${encodeURIComponent(temporaryGroup)}/temporary-ratio`, { method: "DELETE" })
+      setTemporaryRatios((current) => current.filter((item) => item.group !== temporaryGroup))
+      setTemporaryGroup(null)
+      toast.success("临时分组倍率已取消")
+      await loadBindings()
+    } catch (error) {
+      toast.error((error as Error).message || "取消临时倍率失败")
+    } finally {
+      setTemporarySaving(false)
+    }
   }
 
   async function saveRatioOverride(clear = false) {
@@ -704,10 +815,28 @@ export default function DownstreamPage() {
                   <Fragment key={group.key}>
                     <TableRow className="bg-muted/40 hover:bg-muted/40">
                       <TableCell colSpan={5} className="py-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-medium text-foreground">{group.name}</span>
                           <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{group.channels.length} 个渠道</Badge>
-                          {!group.ungrouped ? <Badge variant="outline" className="h-5 px-1.5 text-[10px] tabular-nums">下游倍率 {formatRatio(group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}</Badge> : null}
+                          {!group.ungrouped ? (
+                            <>
+                              <Badge variant="outline" className="h-5 px-1.5 text-[10px] tabular-nums">
+                                下游倍率 {formatRatio(group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}
+                              </Badge>
+                              {temporaryRatios.find((item) => item.group === group.key) ? (() => {
+                                const temporary = temporaryRatios.find((item) => item.group === group.key)!
+                                return (
+                                  <Badge variant="outline" className="h-5 border-warning/30 bg-warning/10 px-1.5 text-[10px] text-warning" title={temporary.last_margin_rate != null ? `最近利润率 ${(temporary.last_margin_rate * 100).toFixed(1)}%` : undefined}>
+                                    临时 {formatRatio(temporary.temporary_ratio)} · {temporaryMarginLabel(temporary)}
+                                    {temporary.expires_at ? ` · ${absoluteTime(temporary.expires_at)}` : ""}
+                                  </Badge>
+                                )
+                              })() : null}
+                              <Button type="button" variant="ghost" size="icon-sm" title="设置临时分组倍率" onClick={() => openTemporaryRatio(group.key, group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}>
+                                <Settings2 className="size-3.5" />
+                              </Button>
+                            </>
+                          ) : null}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -905,6 +1034,63 @@ export default function DownstreamPage() {
             <Button type="button" onClick={() => void saveRatioOverride()} disabled={ratioSaving}>
               {ratioSaving ? <Loader2 className="animate-spin" /> : <Save />}
               保存覆写
+            </Button>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={temporaryGroup != null} onOpenChange={(open) => { if (!open) setTemporaryGroup(null) }}>
+        <SheetContent className="w-full sm:max-w-md">
+          <SheetHeader>
+            <SheetTitle>临时分组倍率</SheetTitle>
+            <SheetDescription>
+              {temporaryGroup ? `${temporaryGroup} · 当前倍率 ${formatRatio(channels.find((channel) => downstreamChannelGroups(channel).includes(temporaryGroup))?.downstream_group_ratios?.[temporaryGroup] ?? 1)}` : "设置下游分组的临时倍率"}
+            </SheetDescription>
+          </SheetHeader>
+          <div className="space-y-4 px-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="temporary-group-ratio">临时倍率</Label>
+              <Input id="temporary-group-ratio" type="number" min="0.0001" step="0.0001" value={temporaryRatio} onChange={(event) => setTemporaryRatio(event.target.value)} placeholder="例如 1.25" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>利润率取消条件</Label>
+              <Select value={temporaryMarginMode} onValueChange={(value) => setTemporaryMarginMode(value as TemporaryMarginMode)}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="never">仅手动取消</SelectItem>
+                  <SelectItem value="negative">利润率低于 0 时取消</SelectItem>
+                  <SelectItem value="threshold">低于指定利润率时取消</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {temporaryMarginMode === "threshold" ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="temporary-margin-threshold">利润率阈值（百分比）</Label>
+                <Input id="temporary-margin-threshold" type="number" step="0.1" value={temporaryMarginThreshold} onChange={(event) => setTemporaryMarginThreshold(event.target.value)} placeholder="例如 20" />
+              </div>
+            ) : null}
+            <div className="flex items-center justify-between rounded-md border border-border px-3 py-2.5">
+              <div className="flex items-center gap-2">
+                <Clock3 className="size-3.5 text-muted-foreground" />
+                <Label htmlFor="temporary-expiry-enabled">定时取消</Label>
+              </div>
+              <Switch id="temporary-expiry-enabled" checked={temporaryExpiryEnabled} onCheckedChange={setTemporaryExpiryEnabled} />
+            </div>
+            {temporaryExpiryEnabled ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="temporary-expires-at">取消时间</Label>
+                <Input id="temporary-expires-at" type="datetime-local" value={temporaryExpiresAt} onChange={(event) => setTemporaryExpiresAt(event.target.value)} />
+              </div>
+            ) : null}
+            <p className="text-xs text-muted-foreground">利润率条件和定时条件同时设置时，任一条件满足都会恢复原倍率。NewAPI 中被外部修改时任务会自动结束，不会覆盖外部修改。</p>
+          </div>
+          <SheetFooter className="flex-row justify-between sm:justify-between">
+            <Button type="button" variant="ghost" className="text-danger" onClick={() => void cancelTemporaryRatio()} disabled={temporarySaving || !temporaryRatios.some((item) => item.group === temporaryGroup)}>
+              取消临时倍率
+            </Button>
+            <Button type="button" onClick={() => void saveTemporaryRatio()} disabled={temporarySaving}>
+              {temporarySaving ? <Loader2 className="animate-spin" /> : <Save />}
+              保存临时倍率
             </Button>
           </SheetFooter>
         </SheetContent>

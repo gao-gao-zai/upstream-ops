@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -22,10 +23,12 @@ import (
 )
 
 type Service struct {
-	items  *storage.Downstreams
-	cipher *crypto.Cipher
-	http   *http.Client
-	events eventbus.Publisher
+	items            *storage.Downstreams
+	cipher           *crypto.Cipher
+	http             *http.Client
+	events           eventbus.Publisher
+	margins          *storage.Margins
+	temporaryRatioMu sync.Mutex
 }
 
 func (s *Service) SetEventPublisher(p eventbus.Publisher) {
@@ -245,6 +248,8 @@ func NewService(items *storage.Downstreams, cipher *crypto.Cipher) *Service {
 		http:   &http.Client{Timeout: 30 * time.Second},
 	}
 }
+
+func (s *Service) SetMarginRepository(margins *storage.Margins) { s.margins = margins }
 
 func (s *Service) Get() (*storage.Downstream, error) { return s.items.Get() }
 
@@ -496,11 +501,15 @@ func (s *Service) listChannels(ctx context.Context, item *storage.Downstream, to
 // ReadControlState reads the complete NewAPI state used by the strategy planner.
 // The hash is used as an optimistic concurrency token before execution.
 func (s *Service) ReadControlState(ctx context.Context) (*ControlState, error) {
+	return s.readControlState(ctx, true)
+}
+
+func (s *Service) readControlState(ctx context.Context, requireEnabled bool) (*ControlState, error) {
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
 	}
-	if !item.Enabled {
+	if requireEnabled && !item.Enabled {
 		return nil, errors.New("下游实例已停用")
 	}
 	channels, err := s.listChannels(ctx, item, token)
@@ -556,18 +565,22 @@ func (s *Service) UpdateChannelControl(ctx context.Context, change ChannelContro
 }
 
 func (s *Service) UpdateGroupRatio(ctx context.Context, group string, ratio float64, expectedHash string) error {
+	return s.updateGroupRatio(ctx, group, ratio, expectedHash, true)
+}
+
+func (s *Service) updateGroupRatio(ctx context.Context, group string, ratio float64, expectedHash string, requireEnabled bool) error {
 	group = strings.TrimSpace(group)
 	if group == "" || ratio <= 0 {
 		return errors.New("分组或倍率无效")
 	}
-	state, err := s.ReadControlState(ctx)
+	state, err := s.readControlState(ctx, requireEnabled)
 	if err != nil {
 		return err
 	}
 	if expectedHash != "" && state.Hash != expectedHash {
 		return errors.New("下游配置已被修改，请重新生成建议")
 	}
-	previousRatio := state.GroupRatios[group]
+	previousRatio := controlStateGroupRatio(state, group)
 	state.GroupRatios[group] = ratio
 	value, err := json.Marshal(state.GroupRatios)
 	if err != nil {

@@ -226,6 +226,32 @@ type Downstream struct {
 
 func (Downstream) TableName() string { return "downstreams" }
 
+// TemporaryGroupRatio tracks a temporary NewAPI GroupRatio override.
+// One row is retained per downstream group so the latest terminal state remains
+// inspectable while only status=active rows are evaluated by the monitor.
+type TemporaryGroupRatio struct {
+	ID           uint   `gorm:"primaryKey" json:"id"`
+	DownstreamID uint   `gorm:"not null;uniqueIndex:idx_temporary_group_ratio" json:"downstream_id"`
+	GroupName    string `gorm:"size:191;not null;uniqueIndex:idx_temporary_group_ratio" json:"group"`
+
+	OriginalRatio   float64    `gorm:"not null" json:"original_ratio"`
+	TemporaryRatio  float64    `gorm:"not null" json:"temporary_ratio"`
+	MarginThreshold *float64   `json:"margin_threshold,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+
+	Status         string     `gorm:"size:32;not null;index" json:"status"`
+	EndReason      string     `gorm:"size:64;not null;default:''" json:"end_reason,omitempty"`
+	AppliedAt      time.Time  `gorm:"not null" json:"applied_at"`
+	LastCheckedAt  *time.Time `json:"last_checked_at,omitempty"`
+	LastMarginRate *float64   `json:"last_margin_rate,omitempty"`
+	EndedAt        *time.Time `json:"ended_at,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (TemporaryGroupRatio) TableName() string { return "temporary_group_ratios" }
+
 type MarginQuality string
 
 const (
@@ -427,6 +453,8 @@ type HealthTarget struct {
 	ThresholdOverridesJSON       string                 `gorm:"type:text;not null;default:''" json:"-"`
 	ThresholdOverrides           *HealthThresholdPolicy `gorm:"-" json:"threshold_overrides,omitempty"`
 	EffectiveThresholds          HealthThresholdPolicy  `gorm:"-" json:"effective_thresholds"`
+	StrategyHealthyStatesJSON    string                 `gorm:"type:text;not null;default:''" json:"-"`
+	StrategyHealthyStates        []HealthState          `gorm:"-" json:"strategy_healthy_states"`
 	ProbePlanID                  *uint                  `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
 	AutoBackfillEnabled          bool                   `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
 	BackfillModel                string                 `gorm:"size:256;not null;default:''" json:"backfill_model"`
@@ -554,32 +582,38 @@ func (HealthStateTransition) TableName() string { return "health_state_transitio
 // Channel health is read from the health snapshots and acts as a candidate and
 // execution gate; profitability remains an independent hard constraint.
 type StrategyPolicy struct {
-	ID                 uint      `gorm:"primaryKey" json:"id"`
-	Name               string    `gorm:"size:128;not null" json:"name"`
-	Enabled            bool      `gorm:"not null;default:true" json:"enabled"`
-	Mode               string    `gorm:"size:16;not null;default:'recommend'" json:"mode"`
-	TargetMargin       float64   `gorm:"not null;default:0.15" json:"target_margin"`
-	BandLow            float64   `gorm:"not null;default:0.13" json:"band_low"`
-	BandHigh           float64   `gorm:"not null;default:0.17" json:"band_high"`
-	HardFloor          float64   `gorm:"not null;default:0.10" json:"hard_floor"`
-	MaxPrimaryShare    float64   `gorm:"not null;default:0.70" json:"max_primary_share"`
-	MinPrimaryChannels int       `gorm:"not null;default:2" json:"min_primary_channels"`
-	MaxRaisePct        float64   `gorm:"not null;default:0.05" json:"max_raise_pct"`
-	MaxLowerPct        float64   `gorm:"not null;default:0.02" json:"max_lower_pct"`
-	PriceGain          float64   `gorm:"not null;default:0.40" json:"price_gain"`
-	RatioPrecision     int       `gorm:"not null;default:4" json:"ratio_precision"`
-	AutoWeight         bool      `gorm:"not null;default:true" json:"auto_weight"`
-	AutoPriority       bool      `gorm:"not null;default:false" json:"auto_priority"`
-	AutoHealthFailover bool      `gorm:"not null;default:false" json:"auto_health_failover"`
-	AutoRaisePrice     bool      `gorm:"not null;default:false" json:"auto_raise_price"`
-	AutoLowerPrice     bool      `gorm:"not null;default:false" json:"auto_lower_price"`
-	CooldownMinutes    int       `gorm:"not null;default:30" json:"cooldown_minutes"`
-	EventTriggersJSON  string    `gorm:"type:text;not null;default:'[]'" json:"-"`
-	EventTriggers      []string  `gorm:"-" json:"event_triggers"`
-	EventDebounceSecs  int       `gorm:"not null;default:30" json:"event_debounce_seconds"`
-	Version            int       `gorm:"not null;default:1" json:"version"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID                     uint               `gorm:"primaryKey" json:"id"`
+	Name                   string             `gorm:"size:128;not null" json:"name"`
+	Enabled                bool               `gorm:"not null;default:true" json:"enabled"`
+	Mode                   string             `gorm:"size:16;not null;default:'recommend'" json:"mode"`
+	TargetMargin           float64            `gorm:"not null;default:0.15" json:"target_margin"`
+	BandLow                float64            `gorm:"not null;default:0.13" json:"band_low"`
+	BandHigh               float64            `gorm:"not null;default:0.17" json:"band_high"`
+	HardFloor              float64            `gorm:"not null;default:0.10" json:"hard_floor"`
+	MaxPrimaryShare        float64            `gorm:"not null;default:0.70" json:"max_primary_share"`
+	MinPrimaryChannels     int                `gorm:"not null;default:2" json:"min_primary_channels"`
+	MaxRaisePct            float64            `gorm:"not null;default:0.05" json:"max_raise_pct"`
+	MaxLowerPct            float64            `gorm:"not null;default:0.02" json:"max_lower_pct"`
+	PriceGain              float64            `gorm:"not null;default:0.40" json:"price_gain"`
+	RatioPrecision         int                `gorm:"not null;default:4" json:"ratio_precision"`
+	AutoWeight             bool               `gorm:"not null;default:true" json:"auto_weight"`
+	AutoPriority           bool               `gorm:"not null;default:false" json:"auto_priority"`
+	AutoHealthFailover     bool               `gorm:"not null;default:false" json:"auto_health_failover"`
+	AutoRaisePrice         bool               `gorm:"not null;default:false" json:"auto_raise_price"`
+	AutoLowerPrice         bool               `gorm:"not null;default:false" json:"auto_lower_price"`
+	CooldownMinutes        int                `gorm:"not null;default:30" json:"cooldown_minutes"`
+	EventTriggersJSON      string             `gorm:"type:text;not null;default:'[]'" json:"-"`
+	EventTriggers          []string           `gorm:"-" json:"event_triggers"`
+	GroupTargetMarginsJSON string             `gorm:"type:text;not null;default:'{}'" json:"-"`
+	GroupTargetMargins     map[string]float64 `gorm:"-" json:"group_target_margins"`
+	GroupBandLowsJSON      string             `gorm:"type:text;not null;default:'{}'" json:"-"`
+	GroupBandLows          map[string]float64 `gorm:"-" json:"group_band_lows"`
+	GroupBandHighsJSON     string             `gorm:"type:text;not null;default:'{}'" json:"-"`
+	GroupBandHighs         map[string]float64 `gorm:"-" json:"group_band_highs"`
+	EventDebounceSecs      int                `gorm:"not null;default:30" json:"event_debounce_seconds"`
+	Version                int                `gorm:"not null;default:1" json:"version"`
+	CreatedAt              time.Time          `json:"created_at"`
+	UpdatedAt              time.Time          `json:"updated_at"`
 }
 
 func (StrategyPolicy) TableName() string { return "strategy_policies" }

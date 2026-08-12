@@ -1,7 +1,7 @@
 "use client"
 
-import { useEffect, useState, type ChangeEvent } from "react"
-import { Activity, AlertTriangle, BarChart3, Check, Link2, Loader2, Play, RefreshCw, Route, Settings2, ShieldAlert, ShieldCheck, X } from "lucide-react"
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react"
+import { Activity, AlertTriangle, BarChart3, Calculator, Check, Link2, Loader2, Play, RefreshCw, Route, Settings2, ShieldAlert, ShieldCheck, X } from "lucide-react"
 import { toast } from "sonner"
 import {
   AlertDialog,
@@ -25,7 +25,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { apiFetch } from "@/lib/api"
-import type { StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
+import type { DownstreamRemoteChannel, HealthSettings, StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
 import { useStrategyExecutions, useStrategyOverview, useStrategyPlans } from "@/lib/queries"
 import { dateTime, percent, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -102,6 +102,37 @@ function strategyRatio(value: number | null | undefined, precision = 4) {
   return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 
+function strategyPrice(value: number | null | undefined) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 })
+}
+
+function groupMarginBand(policy: StrategyPolicy, group?: string) {
+  const target = group && Object.prototype.hasOwnProperty.call(policy.group_target_margins ?? {}, group)
+    ? policy.group_target_margins[group]
+    : policy.target_margin
+  const shiftedLow = target - (policy.target_margin - policy.band_low)
+  const shiftedHigh = target + (policy.band_high - policy.target_margin)
+  return {
+    target,
+    low: group && Object.prototype.hasOwnProperty.call(policy.group_band_lows ?? {}, group)
+      ? policy.group_band_lows[group]
+      : shiftedLow,
+    high: group && Object.prototype.hasOwnProperty.call(policy.group_band_highs ?? {}, group)
+      ? policy.group_band_highs[group]
+      : shiftedHigh,
+  }
+}
+
+function groupMarginOverrideGroups(policy: StrategyPolicy | null | undefined) {
+  if (!policy) return []
+  return Array.from(new Set([
+    ...Object.keys(policy.group_target_margins ?? {}),
+    ...Object.keys(policy.group_band_lows ?? {}),
+    ...Object.keys(policy.group_band_highs ?? {}),
+  ]))
+}
+
 function Metric({ label, value, detail, tone }: { label: string; value: string; detail: string; tone?: string }) {
   return (
     <div className="min-w-0 border-t border-border px-4 py-3 first:border-t-0 sm:border-l sm:border-t-0 sm:first:border-l-0">
@@ -173,10 +204,61 @@ function canConfirmAction(plan: StrategyPlan, action: StrategyAction) {
     && action.status !== "applied"
 }
 
-function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: StrategyPolicy | null; open: boolean; onOpenChange: (open: boolean) => void; onSaved: () => void }) {
+function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: { policy: StrategyPolicy | null; discoveredGroups: string[]; open: boolean; onOpenChange: (open: boolean) => void; onSaved: () => void }) {
   const [form, setForm] = useState<StrategyPolicy | null>(policy)
   const [saving, setSaving] = useState(false)
-  useEffect(() => setForm(policy), [policy, open])
+  const [availableGroups, setAvailableGroups] = useState<string[]>([])
+  const [groupUpstreamPrices, setGroupUpstreamPrices] = useState<Record<string, string>>({})
+  const initializedForOpen = useRef(false)
+  useEffect(() => {
+    if (!open) {
+      initializedForOpen.current = false
+      return
+    }
+    if (!policy || initializedForOpen.current) return
+    setForm({
+      ...policy,
+      group_target_margins: { ...(policy.group_target_margins ?? {}) },
+      group_band_lows: { ...(policy.group_band_lows ?? {}) },
+      group_band_highs: { ...(policy.group_band_highs ?? {}) },
+    })
+    initializedForOpen.current = true
+  }, [policy, open])
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const initial = new Set([
+      ...discoveredGroups,
+      ...groupMarginOverrideGroups(policy),
+    ].map((group) => group.trim()).filter(Boolean))
+    setAvailableGroups(Array.from(initial).sort((left, right) => left.localeCompare(right, "zh-CN")))
+    apiFetch<DownstreamRemoteChannel[]>("/downstream/channels")
+      .then((channels) => {
+        if (cancelled) return
+        for (const channel of channels) {
+          for (const group of channel.groups ?? (channel.group ? [channel.group] : [])) {
+            if (group.trim()) initial.add(group.trim())
+          }
+          for (const group of Object.keys(channel.downstream_group_ratios ?? {})) {
+            if (group.trim()) initial.add(group.trim())
+          }
+        }
+        setAvailableGroups(Array.from(initial).sort((left, right) => left.localeCompare(right, "zh-CN")))
+      })
+      .catch(() => undefined)
+    apiFetch<HealthSettings>("/health/settings")
+      .then((settings) => {
+        if (cancelled) return
+        for (const target of settings.targets) {
+          for (const group of target.downstream_groups ?? []) {
+            if (group.trim()) initial.add(group.trim())
+          }
+        }
+        setAvailableGroups(Array.from(initial).sort((left, right) => left.localeCompare(right, "zh-CN")))
+      })
+      .catch(() => undefined)
+    return () => { cancelled = true }
+  }, [discoveredGroups, open, policy])
   if (!form) return null
 
   async function save() {
@@ -198,16 +280,47 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
     setForm((current) => current ? { ...current, [key]: value } : current)
   }
   const eventTriggers = form.event_triggers ?? []
+  const groupTargets = form.group_target_margins ?? {}
+  const groupLows = form.group_band_lows ?? {}
+  const groupHighs = form.group_band_highs ?? {}
+  const groupOverrideCount = groupMarginOverrideGroups(form).length
   const toggleEventTrigger = (value: string, enabled: boolean) => {
     const next = enabled
       ? [...new Set([...eventTriggers, value])]
       : eventTriggers.filter((item) => item !== value)
     setForm({ ...form, event_triggers: next })
   }
+  const toggleGroupBand = (group: string, enabled: boolean) => {
+    const nextTargets = { ...groupTargets }
+    const nextLows = { ...groupLows }
+    const nextHighs = { ...groupHighs }
+    if (enabled) {
+      const band = groupMarginBand(form, group)
+      nextTargets[group] = band.target
+      nextLows[group] = band.low
+      nextHighs[group] = band.high
+    } else {
+      delete nextTargets[group]
+      delete nextLows[group]
+      delete nextHighs[group]
+    }
+    setForm({
+      ...form,
+      group_target_margins: nextTargets,
+      group_band_lows: nextLows,
+      group_band_highs: nextHighs,
+    })
+  }
+  const updateGroupBand = (group: string, field: "group_band_lows" | "group_target_margins" | "group_band_highs", event: ChangeEvent<HTMLInputElement>) => {
+    setForm({
+      ...form,
+      [field]: { ...(form[field] ?? {}), [group]: Number(event.target.value) / 100 },
+    })
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
+      <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
         <SheetHeader>
           <SheetTitle>策略配置</SheetTitle>
           <SheetDescription>控制利润目标、变更幅度和动作级自动权限。</SheetDescription>
@@ -225,6 +338,86 @@ function PolicySheet({ policy, open, onOpenChange, onSaved }: { policy: Strategy
               <div className="space-y-1.5"><Label>目标下限 (%)</Label><Input type="number" step="0.1" value={(form.band_low * 100).toString()} onChange={numberField("band_low", 100)} /></div>
               <div className="space-y-1.5"><Label>中心目标 (%)</Label><Input type="number" step="0.1" value={(form.target_margin * 100).toString()} onChange={numberField("target_margin", 100)} /></div>
               <div className="space-y-1.5"><Label>目标上限 (%)</Label><Input type="number" step="0.1" value={(form.band_high * 100).toString()} onChange={numberField("band_high", 100)} /></div>
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <div className="flex items-end justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium">分组中心目标</p>
+                  <p className="mt-1 text-xs text-muted-foreground">未单独设置的分组使用全局中心目标。</p>
+                </div>
+                <Badge variant="outline">{groupOverrideCount} 个覆写</Badge>
+              </div>
+              <div className="mt-3 max-h-72 overflow-y-auto border-y border-border">
+                {availableGroups.length === 0 ? (
+                  <p className="px-3 py-5 text-center text-xs text-muted-foreground">暂未发现可配置的下游分组</p>
+                ) : availableGroups.map((group) => {
+                  const overridden = Object.prototype.hasOwnProperty.call(groupTargets, group)
+                    || Object.prototype.hasOwnProperty.call(groupLows, group)
+                    || Object.prototype.hasOwnProperty.call(groupHighs, group)
+                  const band = groupMarginBand(form, group)
+                  const upstreamPrice = groupUpstreamPrices[group] ?? "1"
+                  const upstreamPriceValue = upstreamPrice.trim() === "" ? Number.NaN : Number(upstreamPrice)
+                  const downstreamPrice = Number.isFinite(upstreamPriceValue) && upstreamPriceValue >= 0 && band.target < 1
+                    ? upstreamPriceValue / (1 - band.target)
+                    : null
+                  return (
+                    <div key={group} className="border-t border-border px-3 py-3 first:border-t-0">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium" title={group}>{group}</p>
+                          <p className="text-[11px] text-muted-foreground">有效区间 {percent(band.low)} - {percent(band.high)}</p>
+                        </div>
+                        <Switch checked={overridden} onCheckedChange={(checked) => toggleGroupBand(group, checked)} aria-label={`${group} 单独利润区间`} />
+                      </div>
+                      <div className="mt-2 grid grid-cols-3 gap-2">
+                        {([
+                          ["group_band_lows", "下限", band.low],
+                          ["group_target_margins", "中心", band.target],
+                          ["group_band_highs", "上限", band.high],
+                        ] as const).map(([field, label, value]) => (
+                          <div key={field} className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">{label} (%)</Label>
+                            <Input
+                              type="number"
+                              min="0.1"
+                              max="99.9"
+                              step="0.1"
+                              disabled={!overridden}
+                              value={(value * 100).toString()}
+                              onChange={(event) => updateGroupBand(group, field, event)}
+                              aria-label={`${group} ${label}利润率`}
+                              className="h-8 text-right tabular-nums"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-2 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3 border-t border-border/70 pt-2">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] text-muted-foreground">上游价格</Label>
+                          <Input
+                            type="number"
+                            min="0"
+                            step="0.000001"
+                            value={upstreamPrice}
+                            onChange={(event) => setGroupUpstreamPrices((current) => ({ ...current, [group]: event.target.value }))}
+                            aria-label={`${group} 上游价格`}
+                            className="h-8 tabular-nums"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="flex items-center gap-1 text-[11px] text-muted-foreground"><Calculator className="size-3" />预计下游价格 · 目标 {percent(band.target)}</Label>
+                          <div className="flex h-8 items-center border border-border bg-muted/40 px-3 text-sm font-semibold tabular-nums text-primary">
+                            {strategyPrice(downstreamPrice)}
+                          </div>
+                        </div>
+                      </div>
+                      <p className="mt-1.5 font-mono text-[10px] text-muted-foreground">
+                        {strategyPrice(upstreamPriceValue)} / (1 - {percent(band.target)}) = {strategyPrice(downstreamPrice)}
+                      </p>
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           </div>
 
@@ -296,6 +489,10 @@ export default function StrategyPage() {
   const policy = overview.data?.policy ?? null
   const latest = overview.data?.latest_plan
   const groups = latest?.summary?.groups ?? []
+  const discoveredGroups = useMemo(
+    () => Array.from(new Set(groups.map((group) => group.group.trim()).filter(Boolean))).sort((left, right) => left.localeCompare(right, "zh-CN")),
+    [latest?.summary?.groups],
+  )
 
   const refreshAll = () => { overview.refetch(); plans.refetch(); executions.refetch() }
 
@@ -427,7 +624,7 @@ export default function StrategyPage() {
         <div className="grid sm:grid-cols-2 lg:grid-cols-5">
           <Metric label="控制模式" value={policy?.mode === "execute" ? "自动执行" : policy?.mode === "observe" ? "仅观察" : "人工审批"} detail={`策略版本 ${policy?.version ?? "-"}`} />
           <Metric label="待审批" value={String(pending)} detail="需要人工决定的计划" tone={pending > 0 ? "text-warning" : undefined} />
-          <Metric label="目标毛利带" value={`${percent(policy?.band_low)} - ${percent(policy?.band_high)}`} detail={`中心 ${percent(policy?.target_margin)}`} />
+          <Metric label="目标毛利带" value={`${percent(policy?.band_low)} - ${percent(policy?.band_high)}`} detail={`中心 ${percent(policy?.target_margin)} · ${groupMarginOverrideGroups(policy).length} 个分组覆写`} />
           <Metric label="目标方案毛利" value={percent(latest?.expected_margin)} detail={latest && ["partially_applied", "applied_with_blocks"].includes(latest.status) ? "完整方案未全部应用" : `最差 ${percent(latest?.worst_margin)}`} tone={(latest?.worst_margin ?? 1) < (policy?.hard_floor ?? 0) ? "text-danger" : "text-success"} />
           <Metric label="最近计划" value={statusText[latestStatus] || latestStatus} detail={latest ? `${relativeTime(latest.created_at)} · ${latest.summary.action_count ?? latest.actions?.length ?? 0} 个动作` : "尚未评估"} />
         </div>
@@ -444,7 +641,7 @@ export default function StrategyPage() {
         </TabsContent>
         <TabsContent value="matrix" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[980px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>历史实绩 / 当前路由 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
-            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">{group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
+            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">目标 {percent(group.target_margin)} · {group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
           </TableBody></Table></div>
         </TabsContent>
         <TabsContent value="executions" className="mt-3">
@@ -538,7 +735,7 @@ export default function StrategyPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <PolicySheet policy={policy} open={policyOpen} onOpenChange={setPolicyOpen} onSaved={refreshAll} />
+      <PolicySheet policy={policy} discoveredGroups={discoveredGroups} open={policyOpen} onOpenChange={setPolicyOpen} onSaved={refreshAll} />
       {dialog}
     </div>
   )

@@ -437,6 +437,24 @@ export interface Downstream {
   updated_at: string
 }
 
+export interface TemporaryGroupRatio {
+  id: number
+  downstream_id: number
+  group: string
+  original_ratio: number
+  temporary_ratio: number
+  margin_threshold?: number | null
+  expires_at?: string | null
+  status: string
+  end_reason?: string
+  applied_at: string
+  last_checked_at?: string | null
+  last_margin_rate?: number | null
+  ended_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface DownstreamProbeResult {
   version?: string
   role?: number
@@ -617,6 +635,7 @@ export interface HealthTarget {
   poll_interval_seconds_override?: number | null
   threshold_overrides?: HealthThresholdPolicy | null
   effective_thresholds: HealthThresholdPolicy
+  strategy_healthy_states: HealthState[]
   probe_plan_id?: number | null
   auto_backfill_enabled: boolean
   backfill_model: string
@@ -931,6 +950,9 @@ export interface StrategyPolicy {
   auto_lower_price: boolean
   cooldown_minutes: number
   event_triggers: string[]
+  group_target_margins: Record<string, number>
+  group_band_lows: Record<string, number>
+  group_band_highs: Record<string, number>
   event_debounce_seconds: number
   version: number
   created_at: string
@@ -991,6 +1013,9 @@ export interface StrategyGroupChannel {
 export interface StrategyGroupSummary {
   group: string
   confidence: string
+  target_margin?: number
+  band_low?: number
+  band_high?: number
   current_margin: number
   hour_margin: number | null
   current_route_margin?: number | null
