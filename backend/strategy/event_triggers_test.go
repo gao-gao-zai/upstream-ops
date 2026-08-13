@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -11,10 +12,176 @@ import (
 )
 
 type fakeEventTriggerTarget struct {
-	mu          sync.Mutex
-	policy      storage.StrategyPolicy
-	bound       map[uint]bool
-	evaluations chan string
+	mu           sync.Mutex
+	policy       storage.StrategyPolicy
+	bound        map[uint]bool
+	evaluations  chan string
+	evaluateErrs []error
+}
+
+type fakeReliableEventSource struct {
+	mu        sync.Mutex
+	events    []eventbus.Event
+	streams   int
+	lives     []chan eventbus.Event
+	overflows []chan struct{}
+}
+
+func (f *fakeReliableEventSource) ReliableStream(_ int) (<-chan eventbus.Event, <-chan struct{}, uint64, func(), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	live := make(chan eventbus.Event)
+	overflow := make(chan struct{})
+	f.streams++
+	f.lives = append(f.lives, live)
+	f.overflows = append(f.overflows, overflow)
+	var high uint64
+	if len(f.events) > 0 {
+		high = f.events[len(f.events)-1].Sequence
+	}
+	return live, overflow, high, func() {}, nil
+}
+
+func (f *fakeReliableEventSource) Replay(after, through uint64, limit int) ([]eventbus.Event, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	result := make([]eventbus.Event, 0, limit)
+	for _, event := range f.events {
+		if event.Sequence <= after || (through > 0 && event.Sequence > through) {
+			continue
+		}
+		result = append(result, event)
+		if len(result) >= limit {
+			break
+		}
+	}
+	return result, nil
+}
+
+func (f *fakeReliableEventSource) Add(event eventbus.Event) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, event)
+}
+
+func (f *fakeReliableEventSource) Overflow(index int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	close(f.overflows[index])
+}
+
+type fakeEventOffsetStore struct {
+	mu      sync.Mutex
+	offsets map[string]uint64
+	nextID  uint
+	inbox   []storage.StrategyTriggerInbox
+}
+
+func (f *fakeEventOffsetStore) ConsumerOffset(consumer string) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.offsets[consumer], nil
+}
+
+func (f *fakeEventOffsetStore) AcknowledgeStrategyEvent(consumer string, sequence uint64, item *storage.StrategyTriggerInbox, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if sequence > f.offsets[consumer] {
+		f.offsets[consumer] = sequence
+	}
+	if item != nil {
+		for _, existing := range f.inbox {
+			if existing.Consumer == consumer && existing.EventSequence == sequence {
+				return nil
+			}
+		}
+		f.nextID++
+		value := *item
+		value.ID = f.nextID
+		value.Consumer = consumer
+		value.EventSequence = sequence
+		value.Status = storage.StrategyTriggerPending
+		f.inbox = append(f.inbox, value)
+	}
+	return nil
+}
+
+func (f *fakeEventOffsetStore) OpenStrategyTriggers(consumer string, now time.Time, limit int) ([]storage.StrategyTriggerInbox, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	result := make([]storage.StrategyTriggerInbox, 0, limit)
+	for _, item := range f.inbox {
+		if item.Consumer != consumer || item.Status == storage.StrategyTriggerCompleted {
+			continue
+		}
+		if item.Status == storage.StrategyTriggerProcessing && (item.LeaseUntil == nil || item.LeaseUntil.After(now)) {
+			continue
+		}
+		result = append(result, item)
+		if len(result) == limit {
+			break
+		}
+	}
+	return result, nil
+}
+
+func (f *fakeEventOffsetStore) ClaimStrategyTriggers(consumer string, ids []uint, leaseToken string, now, leaseUntil time.Time) ([]storage.StrategyTriggerInbox, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wanted := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	var claimed []storage.StrategyTriggerInbox
+	for i := range f.inbox {
+		item := &f.inbox[i]
+		_, selected := wanted[item.ID]
+		if !selected || item.Consumer != consumer || item.ReadyAt.After(now) || item.NextAttemptAt.After(now) {
+			continue
+		}
+		if item.Status == storage.StrategyTriggerProcessing && (item.LeaseUntil == nil || item.LeaseUntil.After(now)) {
+			continue
+		}
+		item.Status, item.LeaseToken, item.LeaseUntil = storage.StrategyTriggerProcessing, leaseToken, &leaseUntil
+		claimed = append(claimed, *item)
+	}
+	return claimed, nil
+}
+
+func (f *fakeEventOffsetStore) CompleteStrategyTriggers(consumer, leaseToken string, ids []uint, processedAt time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wanted := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	for i := range f.inbox {
+		item := &f.inbox[i]
+		_, selected := wanted[item.ID]
+		if selected && item.Consumer == consumer && item.LeaseToken == leaseToken {
+			item.Status, item.ProcessedAt, item.LeaseToken, item.LeaseUntil = storage.StrategyTriggerCompleted, &processedAt, "", nil
+			item.LastError = ""
+		}
+	}
+	return nil
+}
+
+func (f *fakeEventOffsetStore) RetryStrategyTriggers(consumer, leaseToken string, ids []uint, nextAttempt time.Time, lastError string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wanted := make(map[uint]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	for i := range f.inbox {
+		item := &f.inbox[i]
+		_, selected := wanted[item.ID]
+		if selected && item.Consumer == consumer && item.LeaseToken == leaseToken {
+			item.Status, item.ReadyAt, item.NextAttemptAt = storage.StrategyTriggerRetrying, nextAttempt, nextAttempt
+			item.Attempts, item.LastError, item.LeaseToken, item.LeaseUntil = item.Attempts+1, lastError, "", nil
+		}
+	}
+	return nil
 }
 
 func (f *fakeEventTriggerTarget) Policy() (*storage.StrategyPolicy, error) {
@@ -26,7 +193,19 @@ func (f *fakeEventTriggerTarget) Policy() (*storage.StrategyPolicy, error) {
 }
 
 func (f *fakeEventTriggerTarget) Evaluate(_ context.Context, trigger string) (*PlanDetail, error) {
-	f.evaluations <- trigger
+	f.mu.Lock()
+	var err error
+	if len(f.evaluateErrs) > 0 {
+		err = f.evaluateErrs[0]
+		f.evaluateErrs = f.evaluateErrs[1:]
+	}
+	f.mu.Unlock()
+	if f.evaluations != nil {
+		f.evaluations <- trigger
+	}
+	if err != nil {
+		return nil, err
+	}
 	return &PlanDetail{RecommendationPlan: storage.RecommendationPlan{ID: 7, Status: "ready", Trigger: trigger}}, nil
 }
 
@@ -227,4 +406,155 @@ func TestStrategyPolicyEventTriggersRoundTrip(t *testing.T) {
 		reloaded.EventTriggers[1] != EventTriggerChannelHealth {
 		t.Fatalf("event triggers = %#v", reloaded.EventTriggers)
 	}
+}
+
+func TestEventTriggerManagerReplaysBeforeStartupAndPersistsOffset(t *testing.T) {
+	target := &fakeEventTriggerTarget{
+		policy:      storage.StrategyPolicy{Enabled: true, EventTriggers: []string{EventTriggerChannelHealth}},
+		evaluations: make(chan string, 1),
+	}
+	source := &fakeReliableEventSource{events: []eventbus.Event{{Sequence: 3, Type: "health.channel.state_changed"}}}
+	offsets := &fakeEventOffsetStore{offsets: make(map[string]uint64)}
+	manager := NewEventTriggerManager(target, eventbus.NopPublisher{}, nil)
+	if err := manager.Start(context.Background(), source, offsets, "strategy-event-triggers"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer manager.Close()
+	select {
+	case trigger := <-target.evaluations:
+		if trigger != eventTriggerPlanNames[EventTriggerChannelHealth] {
+			t.Fatalf("trigger = %q", trigger)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replayed event did not trigger evaluation")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if value, _ := offsets.ConsumerOffset("strategy-event-triggers"); value == 3 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("consumer offset was not persisted")
+}
+
+func TestEventTriggerManagerRecoversAfterStreamOverflow(t *testing.T) {
+	target := &fakeEventTriggerTarget{
+		policy:      storage.StrategyPolicy{Enabled: true, EventTriggers: []string{EventTriggerChannelHealth}},
+		evaluations: make(chan string, 2),
+	}
+	source := &fakeReliableEventSource{events: []eventbus.Event{{Sequence: 1, Type: "health.channel.state_changed"}}}
+	offsets := &fakeEventOffsetStore{offsets: make(map[string]uint64)}
+	manager := NewEventTriggerManager(target, eventbus.NopPublisher{}, nil)
+	if err := manager.Start(context.Background(), source, offsets, "strategy-event-triggers"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer manager.Close()
+	select {
+	case <-target.evaluations:
+	case <-time.After(time.Second):
+		t.Fatal("initial replay did not trigger evaluation")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		source.mu.Lock()
+		streams := source.streams
+		source.mu.Unlock()
+		if streams >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	source.Add(eventbus.Event{Sequence: 2, Type: "health.channel.state_changed"})
+	source.Overflow(0)
+	select {
+	case <-target.evaluations:
+	case <-time.After(2 * time.Second):
+		t.Fatal("overflow replay did not trigger evaluation")
+	}
+	if value, _ := offsets.ConsumerOffset("strategy-event-triggers"); value != 2 {
+		t.Fatalf("offset = %d, want 2", value)
+	}
+}
+
+func TestEventTriggerManagerRetriesFailedInboxEvaluation(t *testing.T) {
+	target := &fakeEventTriggerTarget{
+		policy: storage.StrategyPolicy{
+			Enabled: true, EventTriggers: []string{EventTriggerChannelHealth},
+		},
+		evaluations:  make(chan string, 2),
+		evaluateErrs: []error{errors.New("temporary evaluation failure")},
+	}
+	source := &fakeReliableEventSource{events: []eventbus.Event{{
+		Sequence: 1, ID: "event-1", Type: "health.channel.state_changed", OccurredAt: time.Now(),
+	}}}
+	store := &fakeEventOffsetStore{offsets: make(map[string]uint64)}
+	manager := NewEventTriggerManager(target, eventbus.NopPublisher{}, nil)
+	if err := manager.Start(context.Background(), source, store, "strategy-event-triggers"); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer manager.Close()
+
+	select {
+	case trigger := <-target.evaluations:
+		if trigger != eventTriggerPlanNames[EventTriggerChannelHealth] {
+			t.Fatalf("first attempt trigger = %q", trigger)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first evaluation attempt did not run")
+	}
+
+	retryDeadline := time.Now().Add(500 * time.Millisecond)
+	retrying := false
+	for time.Now().Before(retryDeadline) {
+		store.mu.Lock()
+		if len(store.inbox) == 1 {
+			item := store.inbox[0]
+			store.mu.Unlock()
+			if item.Status == storage.StrategyTriggerRetrying {
+				if item.Attempts != 1 || item.LastError == "" {
+					t.Fatalf("retry state = %#v", item)
+				}
+				retrying = true
+				break
+			}
+		} else {
+			store.mu.Unlock()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !retrying {
+		t.Fatal("failed evaluation did not enter retrying state")
+	}
+
+	select {
+	case trigger := <-target.evaluations:
+		if trigger != eventTriggerPlanNames[EventTriggerChannelHealth] {
+			t.Fatalf("second attempt trigger = %q", trigger)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second evaluation attempt did not run")
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		store.mu.Lock()
+		if len(store.inbox) == 1 {
+			item := store.inbox[0]
+			store.mu.Unlock()
+			if item.Status == storage.StrategyTriggerCompleted {
+				if item.Attempts != 1 {
+					t.Fatalf("attempts = %d, want 1", item.Attempts)
+				}
+				if item.LastError != "" {
+					t.Fatalf("last error was not cleared: %q", item.LastError)
+				}
+				return
+			}
+		} else {
+			store.mu.Unlock()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("inbox event was not completed after retry")
 }

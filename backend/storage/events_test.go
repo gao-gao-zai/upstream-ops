@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -119,5 +120,193 @@ func TestDeleteBeforeOnlyRemovesSequencePrefix(t *testing.T) {
 	high, err := repo.HighWatermark()
 	if err != nil || high != 4 {
 		t.Fatalf("high watermark = %d, err=%v", high, err)
+	}
+}
+
+func TestConsumerOffsetIsDurableAndMonotonic(t *testing.T) {
+	db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: filepath.Join(t.TempDir(), "offsets.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	repo := NewEvents(db)
+
+	sequence, err := repo.ConsumerOffset("strategy-event-triggers")
+	if err != nil || sequence != 0 {
+		t.Fatalf("initial offset = %d, err=%v", sequence, err)
+	}
+	if err := repo.SaveConsumerOffset("strategy-event-triggers", 12); err != nil {
+		t.Fatalf("SaveConsumerOffset: %v", err)
+	}
+	if err := repo.SaveConsumerOffset("strategy-event-triggers", 7); err != nil {
+		t.Fatalf("SaveConsumerOffset backwards: %v", err)
+	}
+	sequence, err = repo.ConsumerOffset("strategy-event-triggers")
+	if err != nil || sequence != 12 {
+		t.Fatalf("stored offset = %d, err=%v", sequence, err)
+	}
+}
+
+func TestStrategyTriggerInboxAcknowledgementAndLifecycle(t *testing.T) {
+	db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: filepath.Join(t.TempDir(), "trigger-inbox.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	repo := NewEvents(db)
+	consumer := "strategy-event-triggers"
+	now := time.Now()
+	trigger := &StrategyTriggerInbox{
+		EventID: "event-1", TriggerType: "channel_health_changed",
+		EventType: "health.channel.state_changed", OccurredAt: now,
+		DataJSON: "{}", ReadyAt: now, NextAttemptAt: now,
+	}
+	if err := repo.AcknowledgeStrategyEvent(consumer, 1, trigger, 2*time.Minute); err != nil {
+		t.Fatalf("AcknowledgeStrategyEvent: %v", err)
+	}
+	if err := repo.AcknowledgeStrategyEvent(consumer, 1, trigger, 2*time.Minute); err != nil {
+		t.Fatalf("duplicate AcknowledgeStrategyEvent: %v", err)
+	}
+	sequence, err := repo.ConsumerOffset(consumer)
+	if err != nil || sequence != 1 {
+		t.Fatalf("offset = %d, err=%v", sequence, err)
+	}
+	items, err := repo.OpenStrategyTriggers(consumer, now.Add(time.Second), 10)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("open items = %#v, err=%v", items, err)
+	}
+
+	leaseUntil := now.Add(time.Minute)
+	claimed, err := repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-1", now.Add(time.Second), leaseUntil)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claimed = %#v, err=%v", claimed, err)
+	}
+	if err := repo.CompleteStrategyTriggers(consumer, "wrong-lease", []uint{items[0].ID}, now); !errors.Is(err, ErrStrategyTriggerLeaseLost) {
+		t.Fatalf("complete with wrong lease error = %v", err)
+	}
+	if err := repo.RetryStrategyTriggers(consumer, "wrong-lease", []uint{items[0].ID}, now, "failure"); !errors.Is(err, ErrStrategyTriggerLeaseLost) {
+		t.Fatalf("retry with wrong lease error = %v", err)
+	}
+	claimedAgain, err := repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-2", now.Add(2*time.Second), leaseUntil)
+	if err != nil || len(claimedAgain) != 0 {
+		t.Fatalf("claimed before lease expiry = %#v, err=%v", claimedAgain, err)
+	}
+	claimedAgain, err = repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-2", leaseUntil.Add(time.Second), leaseUntil.Add(time.Minute))
+	if err != nil || len(claimedAgain) != 1 {
+		t.Fatalf("claimed after lease expiry = %#v, err=%v", claimedAgain, err)
+	}
+
+	retryAt := leaseUntil.Add(2 * time.Minute)
+	if err := repo.RetryStrategyTriggers(consumer, "lease-2", []uint{items[0].ID}, retryAt, "temporary failure"); err != nil {
+		t.Fatalf("RetryStrategyTriggers: %v", err)
+	}
+	claimedAgain, err = repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-3", retryAt.Add(-time.Second), retryAt.Add(time.Minute))
+	if err != nil || len(claimedAgain) != 0 {
+		t.Fatalf("claimed before retry = %#v, err=%v", claimedAgain, err)
+	}
+	claimedAgain, err = repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-3", retryAt, retryAt.Add(time.Minute))
+	if err != nil || len(claimedAgain) != 1 || claimedAgain[0].Attempts != 1 {
+		t.Fatalf("claimed retry = %#v, err=%v", claimedAgain, err)
+	}
+	processedAt := retryAt.Add(time.Second)
+	if err := repo.CompleteStrategyTriggers(consumer, "lease-3", []uint{items[0].ID}, processedAt); err != nil {
+		t.Fatalf("CompleteStrategyTriggers: %v", err)
+	}
+	items, err = repo.OpenStrategyTriggers(consumer, processedAt.Add(time.Hour), 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("completed items = %#v, err=%v", items, err)
+	}
+}
+
+func TestStrategyTriggerInboxCapsContinuousDebounce(t *testing.T) {
+	db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: filepath.Join(t.TempDir(), "trigger-debounce.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	repo := NewEvents(db)
+	consumer := "strategy-event-triggers"
+	now := time.Now()
+	for sequence := uint64(1); sequence <= 2; sequence++ {
+		trigger := &StrategyTriggerInbox{
+			EventID:     time.Unix(int64(sequence), 0).UTC().Format(time.RFC3339Nano),
+			TriggerType: "channel_health_changed", EventType: "health.channel.state_changed",
+			OccurredAt: now, DataJSON: "{}", ReadyAt: now.Add(10 * time.Minute),
+			NextAttemptAt: now.Add(10 * time.Minute),
+		}
+		if err := repo.AcknowledgeStrategyEvent(consumer, sequence, trigger, 2*time.Minute); err != nil {
+			t.Fatalf("AcknowledgeStrategyEvent %d: %v", sequence, err)
+		}
+	}
+	items, err := repo.OpenStrategyTriggers(consumer, now, 10)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items = %#v, err=%v", items, err)
+	}
+	latestAllowed := items[0].CreatedAt.Add(2*time.Minute + time.Second)
+	for _, item := range items {
+		if item.ReadyAt.After(latestAllowed) {
+			t.Fatalf("ready_at %v exceeds max wait %v", item.ReadyAt, latestAllowed)
+		}
+	}
+}
+
+func TestStrategyTriggerInboxPrioritizesReadyWork(t *testing.T) {
+	db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: filepath.Join(t.TempDir(), "trigger-order.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	repo := NewEvents(db)
+	consumer := "strategy-event-triggers"
+	now := time.Now()
+
+	first := &StrategyTriggerInbox{
+		EventID: "event-1", TriggerType: "channel_health_changed",
+		EventType: "health.channel.state_changed", OccurredAt: now,
+		DataJSON: "{}", ReadyAt: now, NextAttemptAt: now,
+	}
+	if err := repo.AcknowledgeStrategyEvent(consumer, 1, first, 2*time.Minute); err != nil {
+		t.Fatalf("acknowledge first event: %v", err)
+	}
+	items, err := repo.OpenStrategyTriggers(consumer, now.Add(time.Second), 1)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("open first event = %#v, err=%v", items, err)
+	}
+	leaseUntil := now.Add(time.Minute)
+	claimed, err := repo.ClaimStrategyTriggers(consumer, []uint{items[0].ID}, "lease-1", now.Add(time.Second), leaseUntil)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim first event = %#v, err=%v", claimed, err)
+	}
+	if err := repo.RetryStrategyTriggers(consumer, "lease-1", []uint{items[0].ID}, now.Add(time.Hour), "retry later"); err != nil {
+		t.Fatalf("retry first event: %v", err)
+	}
+
+	second := &StrategyTriggerInbox{
+		EventID: "event-2", TriggerType: "channel_health_changed",
+		EventType: "health.channel.state_changed", OccurredAt: now,
+		DataJSON: "{}", ReadyAt: now, NextAttemptAt: now,
+	}
+	if err := repo.AcknowledgeStrategyEvent(consumer, 2, second, 2*time.Minute); err != nil {
+		t.Fatalf("acknowledge second event: %v", err)
+	}
+	items, err = repo.OpenStrategyTriggers(consumer, now.Add(time.Second), 1)
+	if err != nil || len(items) != 1 || items[0].EventSequence != 2 {
+		t.Fatalf("next event = %#v, err=%v", items, err)
 	}
 }

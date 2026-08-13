@@ -149,9 +149,13 @@ func main() {
 	}
 	strategySvc.SetEventPublisher(events)
 	strategyEventTriggers := strategyservice.NewEventTriggerManager(strategySvc, events, log)
-	cancelStrategyEventTriggers := events.Subscribe("strategy-event-triggers", strategyEventTriggers.HandleEvent)
+	if err := strategyEventTriggers.Start(
+		context.Background(), events, eventRecords, "strategy-event-triggers",
+	); err != nil {
+		log.Error("start strategy event trigger consumer failed", "err", err)
+		os.Exit(1)
+	}
 	defer func() {
-		cancelStrategyEventTriggers()
 		strategyEventTriggers.Close()
 	}()
 

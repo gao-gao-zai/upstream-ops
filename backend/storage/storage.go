@@ -159,6 +159,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&ExternalAPIClient{},
 		&EventSequenceCounter{},
 		&EventRecord{},
+		&EventConsumerOffset{},
+		&StrategyTriggerInbox{},
 	); err != nil {
 		return err
 	}

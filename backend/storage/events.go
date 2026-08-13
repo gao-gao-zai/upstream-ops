@@ -45,6 +45,17 @@ type EventSequenceCounter struct {
 
 func (EventSequenceCounter) TableName() string { return "event_sequence_counters" }
 
+// EventConsumerOffset records the last event sequence acknowledged by a
+// durable consumer. Offsets are intentionally independent from event logs so
+// each consumer can recover after a restart without replaying the whole log.
+type EventConsumerOffset struct {
+	Consumer     string    `gorm:"primaryKey;size:128"`
+	LastSequence uint64    `gorm:"not null"`
+	UpdatedAt    time.Time `gorm:"not null"`
+}
+
+func (EventConsumerOffset) TableName() string { return "event_consumer_offsets" }
+
 type EventFilter struct {
 	Type          string
 	Source        string
@@ -64,6 +75,54 @@ type EventFilter struct {
 type Events struct{ db *gorm.DB }
 
 func NewEvents(db *gorm.DB) *Events { return &Events{db: db} }
+
+func (r *Events) ConsumerOffset(consumer string) (uint64, error) {
+	consumer = strings.TrimSpace(consumer)
+	if consumer == "" {
+		return 0, errors.New("event consumer name is required")
+	}
+	var offset EventConsumerOffset
+	err := r.db.First(&offset, "consumer = ?", consumer).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return offset.LastSequence, nil
+}
+
+// SaveConsumerOffset advances a consumer offset monotonically. A replayed
+// event can therefore never move a consumer backwards.
+func (r *Events) SaveConsumerOffset(consumer string, sequence uint64) error {
+	consumer = strings.TrimSpace(consumer)
+	if consumer == "" {
+		return errors.New("event consumer name is required")
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		return saveConsumerOffset(tx, consumer, sequence)
+	})
+}
+
+func saveConsumerOffset(tx *gorm.DB, consumer string, sequence uint64) error {
+	var offset EventConsumerOffset
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		First(&offset, "consumer = ?", consumer).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		return tx.Create(&EventConsumerOffset{
+			Consumer: consumer, LastSequence: sequence, UpdatedAt: time.Now(),
+		}).Error
+	case err != nil:
+		return err
+	case sequence <= offset.LastSequence:
+		return nil
+	default:
+		return tx.Model(&EventConsumerOffset{}).
+			Where("consumer = ?", consumer).
+			Updates(map[string]any{"last_sequence": sequence, "updated_at": time.Now()}).Error
+	}
+}
 
 func (r *Events) Append(record *EventRecord) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
