@@ -121,6 +121,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := dropDeletedAtColumns(db); err != nil {
 		return err
 	}
+	if err := ensureRateSnapshotIndexes(db); err != nil {
+		return err
+	}
 	if err := db.AutoMigrate(
 		&Channel{},
 		&AuthSession{},
@@ -171,6 +174,32 @@ func AutoMigrate(db *gorm.DB) error {
 		return err
 	}
 	return backfillInitialRatios(db)
+}
+
+// ensureRateSnapshotIndexes removes the pre-MySQL unique model-name index.
+// A channel can expose the same model name for multiple stable rate groups;
+// group_id is the actual identity when it is present.
+func ensureRateSnapshotIndexes(db *gorm.DB) error {
+	const indexName = "idx_rate_chan_model"
+	if !db.Migrator().HasTable(&RateSnapshot{}) || !db.Migrator().HasIndex(&RateSnapshot{}, indexName) {
+		return nil
+	}
+	indexes, err := db.Migrator().GetIndexes(&RateSnapshot{})
+	if err != nil {
+		return fmt.Errorf("inspect rate snapshot indexes: %w", err)
+	}
+	for _, index := range indexes {
+		unique, ok := index.Unique()
+		if index.Name() == indexName && ok && unique {
+			if err := db.Migrator().DropIndex(&RateSnapshot{}, indexName); err != nil {
+				return fmt.Errorf("drop unique rate snapshot index: %w", err)
+			}
+			if err := db.Migrator().CreateIndex(&RateSnapshot{}, indexName); err != nil {
+				return fmt.Errorf("create rate snapshot index: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 type legacyHealthProbePlanKey struct {

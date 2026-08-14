@@ -90,8 +90,8 @@ type SecurityConfig struct {
 
 // AuthConfig 后台单用户登录配置。
 //
-// Enabled = false（默认）时整套鉴权被关掉：/api/* 全部免 token，前端检测后跳过登录页。
-// 适合纯内网 / 反代后面的部署。需要公网暴露时必须显式 Enabled=true 并设强密码。
+// Enabled = false 时整套鉴权被关掉：/api/* 全部免 token，前端检测后跳过登录页。
+// 默认启用鉴权；确有上游网关保护时才应显式关闭。
 //
 // Enabled=true 时 Username/Password 是写死的管理员凭据，TokenSecret 用于签发 HMAC token。
 // 如果 TokenSecret 为空，会回退使用 Security.AppSecret，保证有合理默认。
@@ -374,7 +374,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.marginFactsDays", 365)
 	v.SetDefault("scheduler.retention.healthObservationsDays", 30)
 
-	v.SetDefault("auth.enabled", false)
+	v.SetDefault("auth.enabled", true)
 	v.SetDefault("auth.username", "admin")
 	v.SetDefault("auth.sessionTTLHours", 168) // 7 天
 

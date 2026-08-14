@@ -11,7 +11,6 @@ import {
 } from "react"
 import {
   apiFetch,
-  setToken,
   setUnauthorizedHandler,
 } from "@/lib/api"
 
@@ -23,13 +22,12 @@ interface AuthContextValue {
   /** 后端关闭了鉴权（AUTH_ENABLED=false），整套 UI 当作"已登录"渲染。 */
   authDisabled: boolean
   login: (username: string, password: string) => Promise<void>
-  logout: () => void
+  logout: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 interface LoginResponse {
-  token?: string
   expires_at?: number
   username: string
   auth_disabled?: boolean
@@ -41,7 +39,12 @@ interface MeResponse {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  // 启动时无论有没有 token 都先 /auth/me 探测一次，因为后端可能开了"无鉴权模式"。
+	useEffect(() => {
+	  // Upgrade cleanup: browser sessions now live in an HttpOnly Cookie.
+	  window.localStorage.removeItem("uh_token")
+	}, [])
+
+	// 启动时无论有没有 token 都先 /auth/me 探测一次，因为后端可能开了"无鉴权模式"。
   const [status, setStatus] = useState<AuthStatus>("loading")
   const [username, setUsername] = useState<string | null>(null)
   const [authDisabled, setAuthDisabled] = useState(false)
@@ -52,21 +55,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((me) => {
         if (cancelled) return
         if (me.auth_disabled) {
-          // 后端关了鉴权：清掉本地任何遗留 token，避免下次开启时困惑
-          setToken(null)
           setAuthDisabled(true)
           setUsername(me.username)
           setStatus("authenticated")
           return
         }
-        // 后端开启鉴权：me 成功说明现有 token 仍有效
+        // 后端开启鉴权：me 成功说明现有会话仍有效
         setUsername(me.username)
         setStatus("authenticated")
       })
       .catch(() => {
         if (cancelled) return
-        // me 失败：本地 token（如果有）已失效；显示登录页
-        setToken(null)
+        // me 失败：会话不存在或已失效；显示登录页
         setUsername(null)
         setStatus("anonymous")
       })
@@ -79,6 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // 鉴权关闭时不可能拿到 401，这里也无害。
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      setAuthDisabled(false)
       setUsername(null)
       setStatus("anonymous")
     })
@@ -91,20 +92,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ username: u, password: p }),
       skipAuthErrorHandler: true,
     })
-    if (res.token) {
-      setToken(res.token)
-    }
     if (res.auth_disabled) {
       setAuthDisabled(true)
+    } else {
+      setAuthDisabled(false)
     }
     setUsername(res.username)
     setStatus("authenticated")
   }, [])
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
     // 鉴权关闭时 logout 按钮在 UI 上不会展示，这里仍保留兜底逻辑
-    apiFetch("/auth/logout", { method: "POST" }).catch(() => {})
-    setToken(null)
+    await apiFetch("/auth/logout", {
+      method: "POST",
+      skipAuthErrorHandler: true,
+    }).catch(() => {})
     setUsername(null)
     setStatus("anonymous")
   }, [])

@@ -10,11 +10,21 @@ import (
 type settingsConfigView struct {
 	App           config.AppConfig           `json:"app"`
 	Display       config.DisplayConfig       `json:"display"`
-	Auth          config.AuthConfig          `json:"auth"`
+	Auth          settingsAuthView           `json:"auth"`
 	Scheduler     config.SchedulerConfig     `json:"scheduler"`
 	Notifications config.NotificationsConfig `json:"notifications"`
 	Proxy         config.ProxyConfig         `json:"proxy"`
 	Upstream      config.UpstreamConfig      `json:"upstream"`
+}
+
+type settingsAuthView struct {
+	Enabled               bool   `json:"enabled"`
+	Username              string `json:"username"`
+	Password              string `json:"password"`
+	TokenSecret           string `json:"tokenSecret"`
+	SessionTTLHours       int    `json:"sessionTTLHours"`
+	PasswordConfigured    bool   `json:"passwordConfigured"`
+	TokenSecretConfigured bool   `json:"tokenSecretConfigured"`
 }
 
 type settingsConfigInput struct {
@@ -41,13 +51,27 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
+	authView := settingsAuthView{
+		Enabled:               cfg.Auth.Enabled,
+		Username:              cfg.Auth.Username,
+		Password:              "",
+		TokenSecret:           "",
+		SessionTTLHours:       cfg.Auth.SessionTTLHours,
+		PasswordConfigured:    cfg.Auth.Password != "",
+		TokenSecretConfigured: cfg.Auth.TokenSecret != "",
+	}
+	if currentAuth := d.Runtime.CurrentAuth(); currentAuth != nil {
+		authView.Enabled = true
+		authView.Username = currentAuth.Username()
+		authView.PasswordConfigured = true
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"config_path": d.Runtime.ConfigPath(),
 			"config": settingsConfigView{
 				App:           cfg.App,
 				Display:       cfg.Display,
-				Auth:          cfg.Auth,
+				Auth:          authView,
 				Scheduler:     cfg.Scheduler,
 				Notifications: cfg.Notifications,
 				Proxy:         cfg.Proxy,
@@ -74,6 +98,12 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	cfg.App.Title = in.App.Title
 	cfg.App.NotificationPrefix = in.App.NotificationPrefix
 	cfg.Display = in.Display.WithDefaults()
+	if in.Auth.Password == "" {
+		in.Auth.Password = cfg.Auth.Password
+	}
+	if in.Auth.TokenSecret == "" {
+		in.Auth.TokenSecret = cfg.Auth.TokenSecret
+	}
 	cfg.Auth = in.Auth
 	cfg.Scheduler = in.Scheduler
 	cfg.Notifications = in.Notifications

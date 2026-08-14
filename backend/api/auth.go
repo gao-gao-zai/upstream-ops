@@ -1,17 +1,24 @@
 package api
 
 import (
+	"errors"
+	"net"
 	"net/http"
+	"strings"
+	"time"
 
+	"github.com/bejix/upstream-ops/backend/auth"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/gin-gonic/gin"
 )
+
+const authCookieName = "uh_token"
 
 func registerAuth(g *gin.RouterGroup, d *Deps) {
 	g.POST("/auth/login", func(c *gin.Context) { login(c, d) })
 	g.GET("/auth/me", func(c *gin.Context) { whoami(c, d) })
 	g.POST("/auth/logout", func(c *gin.Context) {
-		// 无状态 token，客户端丢弃即可；这个接口仅作语义存在。
+		clearAuthCookie(c)
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 }
@@ -33,12 +40,13 @@ func login(c *gin.Context, d *Deps) {
 		})
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10)
 	var in loginInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	token, exp, err := authSvc.Login(in.Username, in.Password)
+	token, exp, err := authSvc.LoginFor(loginSource(c), in.Username, in.Password)
 	if err != nil {
 		publishAPIEvent(c, d, eventbus.Event{
 			Type:       "security.login.failed",
@@ -48,9 +56,15 @@ func login(c *gin.Context, d *Deps) {
 			Summary:    "管理端登录失败",
 			Data:       map[string]any{"username": in.Username},
 		})
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		if errors.Is(err, auth.ErrTooManyAttempts) {
+			c.Header("Retry-After", "300")
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many login attempts; try again later"})
+			return
+		}
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid username or password"})
 		return
 	}
+	setAuthCookie(c, token, exp)
 	publishAPIEvent(c, d, eventbus.Event{
 		Type:       "security.login.succeeded",
 		Source:     "security",
@@ -60,11 +74,63 @@ func login(c *gin.Context, d *Deps) {
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"token":      token,
 			"expires_at": exp.Unix(),
 			"username":   authSvc.Username(),
 		},
 	})
+}
+
+func setAuthCookie(c *gin.Context, token string, expiresAt time.Time) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(
+		authCookieName,
+		token,
+		int(time.Until(expiresAt).Seconds()),
+		"/",
+		"",
+		requestIsSecure(c),
+		true,
+	)
+	c.Header("Cache-Control", "no-store")
+}
+
+func clearAuthCookie(c *gin.Context) {
+	c.SetSameSite(http.SameSiteLaxMode)
+	c.SetCookie(authCookieName, "", -1, "/", "", requestIsSecure(c), true)
+	c.Header("Cache-Control", "no-store")
+}
+
+func requestIsSecure(c *gin.Context) bool {
+	if c.Request.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
+func loginSource(c *gin.Context) string {
+	remote := requestRemoteIP(c.Request)
+	if remote != nil && (remote.IsPrivate() || remote.IsLoopback()) {
+		if forwarded := net.ParseIP(strings.TrimSpace(c.GetHeader("X-Real-IP"))); forwarded != nil {
+			return forwarded.String()
+		}
+		if first, _, _ := strings.Cut(c.GetHeader("X-Forwarded-For"), ","); first != "" {
+			if forwarded := net.ParseIP(strings.TrimSpace(first)); forwarded != nil {
+				return forwarded.String()
+			}
+		}
+	}
+	if remote != nil {
+		return remote.String()
+	}
+	return c.Request.RemoteAddr
+}
+
+func requestRemoteIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return net.ParseIP(strings.TrimSpace(host))
 }
 
 // whoami 既是"前端启动探测"接口也是"已登录信息"接口。
@@ -73,6 +139,7 @@ func login(c *gin.Context, d *Deps) {
 //   - 鉴权开启但未带 token → 中间件已经在前面 401 拦截，根本走不到这里
 //   - 鉴权开启 + 有效 token → 返回 username
 func whoami(c *gin.Context, d *Deps) {
+	c.Header("Cache-Control", "no-store")
 	if d.Runtime.CurrentAuth() == nil {
 		c.JSON(http.StatusOK, gin.H{
 			"data": gin.H{

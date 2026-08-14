@@ -32,6 +32,8 @@ export function LoginPage() {
       const e = err as ApiError
       if (e.status === 401) {
         setError("账号或密码错误")
+      } else if (e.status === 429) {
+        setError("登录尝试过多，请等待 5 分钟后再试")
       } else {
         setError(e.message || "登录失败")
       }

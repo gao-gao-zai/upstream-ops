@@ -18,6 +18,16 @@ func TestLoadAppliesUpstreamDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadEnablesAuthenticationByDefault(t *testing.T) {
+	cfg, err := LoadFile(filepath.Join(t.TempDir(), "missing.yaml"))
+	if err != nil {
+		t.Fatalf("LoadFile: %v", err)
+	}
+	if !cfg.Auth.Enabled {
+		t.Fatal("authentication must be enabled by default")
+	}
+}
+
 func TestUpstreamConfigWithDefaultsKeepsCustomUserAgent(t *testing.T) {
 	cfg := UpstreamConfig{
 		TimeoutSeconds: 0,

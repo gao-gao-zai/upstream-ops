@@ -103,7 +103,7 @@ func TestApplyFromFileHonorsEnvironmentOverrides(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	mgr := New(
 		path,
-		"security-secret",
+		"security-secret-that-is-at-least-32-bytes",
 		log,
 		nil,
 		nil,

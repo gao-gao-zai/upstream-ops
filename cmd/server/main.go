@@ -66,8 +66,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Auth：默认禁用（AUTH_ENABLED=false），所有 /api/* 免 token；
-	// 显式开启时账号/密码必填，token secret 缺省回退到 AppSecret。
+	// Auth 默认启用。账号/密码必填，token secret 缺省回退到 AppSecret；
+	// 仅在明确设置 AUTH_ENABLED=false 时开放全部管理 API。
 	var authSvc *auth.Service
 	if cfg.Auth.Enabled {
 		tokenSecret := cfg.Auth.TokenSecret

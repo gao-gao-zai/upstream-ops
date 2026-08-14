@@ -357,17 +357,19 @@ DATABASE_NAME=upstreamops
 
 ```env
 APP_SECRET=please-change-me-to-a-long-random-secret-32bytes-min
-AUTH_ENABLED=false
+AUTH_ENABLED=true
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=
 AUTH_TOKEN_SECRET=
 ```
 
 - `APP_SECRET`：主密钥，必填。
-- `AUTH_ENABLED`：是否启用后台登录。
+- `AUTH_ENABLED`：是否启用后台登录，默认启用；仅在可信上游网关已经完成鉴权时才应关闭。
 - `ADMIN_USERNAME`：后台管理员账号。
-- `ADMIN_PASSWORD`：后台管理员密码。
+- `ADMIN_PASSWORD`：后台管理员密码，至少 12 个字符；Docker Compose 启动时必须提供。
 - `AUTH_TOKEN_SECRET`：登录 Token 签名密钥；留空时使用 `APP_SECRET`。
+
+浏览器会话保存在 `HttpOnly`、`SameSite=Lax` Cookie 中，不会写入 `localStorage`。已签发的 Bearer Token 仍可通过 `Authorization` 请求头使用到过期为止；不支持把 token 放进 URL 查询参数。公网部署应使用 HTTPS。
 
 ## 本地开发
 

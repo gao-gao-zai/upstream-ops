@@ -584,7 +584,7 @@ export default function SettingsPage() {
                 <InlineSwitch
                   id="auth-enabled"
                   label="启用登录鉴权"
-                  description="关闭后前端将直接进入系统，不显示登录页。"
+                  description="关闭后管理 API 将不再要求登录，仅适用于已由上游网关保护的内部部署。"
                   checked={form.auth.enabled}
                   onCheckedChange={(checked) =>
                     setForm((prev) =>
@@ -641,9 +641,16 @@ export default function SettingsPage() {
                 </Field>
                 <Field
                   label="管理员密码"
-                  description="保存后写入配置文件，应用后用于新登录。"
+                  description={
+                    form.auth.passwordConfigured
+                      ? "已配置。留空保持不变；填写新值会替换。"
+                      : "未配置。启用登录前必须填写至少 12 个字符。"
+                  }
                 >
                   <Input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={form.auth.passwordConfigured ? "保持现有密码" : "至少 12 个字符"}
                     value={form.auth.password}
                     onChange={(e) =>
                       setForm((prev) =>
@@ -659,9 +666,16 @@ export default function SettingsPage() {
                 </Field>
                 <Field
                   label="令牌签名密钥"
-                  description="留空时回退使用安全主密钥。"
+                  description={
+                    form.auth.tokenSecretConfigured
+                      ? "已配置。留空保持不变；留空且未配置时使用安全主密钥。"
+                      : "留空时使用安全主密钥；自定义值至少 32 个字符。"
+                  }
                 >
                   <Input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={form.auth.tokenSecretConfigured ? "保持现有密钥" : "使用安全主密钥"}
                     value={form.auth.tokenSecret}
                     onChange={(e) =>
                       setForm((prev) =>

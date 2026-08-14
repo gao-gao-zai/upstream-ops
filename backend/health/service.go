@@ -595,34 +595,36 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 	for _, snapshot := range snapshots {
 		stateByTarget[snapshot.TargetID] = snapshot.State
 	}
-	due := make([]storage.HealthTarget, 0)
+	eligible := make([]storage.HealthTarget, 0, len(targets))
 	for _, target := range targets {
+		if target.AutoBackfillEnabled && target.UpstreamChannelID > 0 && target.UpstreamKeyID > 0 &&
+			strings.TrimSpace(target.BackfillModel) != "" && connector.ValidHealthProbeAPIFormat(target.BackfillAPIFormat) {
+			eligible = append(eligible, target)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, nil
+	}
+	latest, err := s.repo.LatestObservationTimes(storage.SortedTargetIDs(eligible))
+	if err != nil {
+		return nil, err
+	}
+	due := make([]storage.HealthTarget, 0)
+	for _, target := range eligible {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !target.AutoBackfillEnabled || target.UpstreamChannelID == 0 || target.UpstreamKeyID == 0 ||
-			strings.TrimSpace(target.BackfillModel) == "" ||
-			!connector.ValidHealthProbeAPIFormat(target.BackfillAPIFormat) {
+		latestTimes := latest[target.ID]
+		if latestTimes.Downstream != nil && latestTimes.Downstream.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
 			continue
-		}
-		latestDownstream, latestErr := s.repo.LatestObservation(target.ID, "downstream")
-		if latestErr == nil && latestDownstream.StartedAt.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
-			continue
-		}
-		if latestErr != nil && !errors.Is(latestErr, gorm.ErrRecordNotFound) {
-			return nil, latestErr
 		}
 		state := stateByTarget[target.ID]
 		if state == "" {
 			state = storage.HealthStateUnknown
 		}
 		interval := storage.HealthBackfillIntervalSeconds(settings, state)
-		latestUpstream, latestUpstreamErr := s.repo.LatestObservation(target.ID, "upstream")
-		if latestUpstreamErr == nil && latestUpstream.StartedAt.After(now.Add(-time.Duration(interval)*time.Second)) {
+		if latestTimes.Upstream != nil && latestTimes.Upstream.After(now.Add(-time.Duration(interval)*time.Second)) {
 			continue
-		}
-		if latestUpstreamErr != nil && !errors.Is(latestUpstreamErr, gorm.ErrRecordNotFound) {
-			return nil, latestUpstreamErr
 		}
 		due = append(due, target)
 	}
@@ -946,7 +948,8 @@ func (s *Service) supplementRecoveryHistory(
 			previous.StateSince.IsZero() || !previous.StateSince.Before(queryStart) {
 			continue
 		}
-		rows, err := s.repo.MetricObservations([]uint{target.ID}, previous.StateSince, queryStart)
+		policy := target.EffectiveThresholds
+		rows, err := s.repo.RecoveryObservations(target.ID, previous.StateSince, queryStart, policy)
 		if err != nil {
 			return err
 		}

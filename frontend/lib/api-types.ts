@@ -328,6 +328,8 @@ export interface SystemAuthConfig {
   password: string
   tokenSecret: string
   sessionTTLHours: number
+  passwordConfigured: boolean
+  tokenSecretConfigured: boolean
 }
 
 export interface AppConfig {

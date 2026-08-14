@@ -857,8 +857,12 @@ func (r *Health) PendingObservations(before time.Time, limit int) ([]HealthObser
 	if limit <= 0 {
 		limit = 200
 	}
+	query := r.db.Model(&HealthObservation{})
+	if r.db.Dialector.Name() == "mysql" {
+		query = query.Table("health_observations FORCE INDEX (idx_health_observation_pending_v2)")
+	}
 	var list []HealthObservation
-	err := r.db.Where("source = ? AND reconcile_status = ? AND started_at <= ? AND reconcile_attempts < 3",
+	err := query.Where("source = ? AND reconcile_status = ? AND reconcile_attempts < 3 AND started_at <= ?",
 		"downstream", "pending", before).
 		Order("started_at ASC").Limit(limit).Find(&list).Error
 	return list, err
@@ -977,6 +981,138 @@ func (r *Health) MetricObservations(targetIDs []uint, start, end time.Time) ([]H
 	return list, err
 }
 
+type LatestHealthObservationTimes struct {
+	Downstream *time.Time
+	Upstream   *time.Time
+}
+
+func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealthObservationTimes, error) {
+	result := make(map[uint]LatestHealthObservationTimes, len(targetIDs))
+	if len(targetIDs) == 0 {
+		return result, nil
+	}
+	if r.db.Dialector.Name() == "sqlite" {
+		var rows []struct {
+			TargetID   uint
+			Source     string
+			LatestUnix int64 `gorm:"column:latest_unix"`
+		}
+		err := r.db.Model(&HealthObservation{}).
+			Select("target_id, source, MAX(unixepoch(started_at)) AS latest_unix").
+			Where("target_id IN ? AND source IN ?", targetIDs, []string{"downstream", "upstream"}).
+			Group("target_id, source").
+			Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			entry := result[row.TargetID]
+			value := time.Unix(row.LatestUnix, 0)
+			if row.Source == "downstream" {
+				entry.Downstream = &value
+			} else if row.Source == "upstream" {
+				entry.Upstream = &value
+			}
+			result[row.TargetID] = entry
+		}
+		return result, nil
+	}
+	var rows []struct {
+		TargetID uint
+		Source   string
+		LatestAt time.Time `gorm:"column:latest_at"`
+	}
+	query := r.db.Model(&HealthObservation{})
+	if r.db.Dialector.Name() == "mysql" {
+		query = query.Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)")
+	}
+	err := query.Select("target_id, source, MAX(started_at) AS latest_at").
+		Where("target_id IN ? AND source IN ?", targetIDs, []string{"downstream", "upstream"}).
+		Group("target_id, source").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		entry := result[row.TargetID]
+		value := row.LatestAt
+		switch row.Source {
+		case "downstream":
+			entry.Downstream = &value
+		case "upstream":
+			entry.Upstream = &value
+		}
+		result[row.TargetID] = entry
+	}
+	return result, nil
+}
+
+// RecoveryObservations returns only the recent evidence needed to evaluate a
+// channel recovering from open/half-open. It intentionally bounds the result;
+// the full history remains available through Observations and is never deleted.
+func (r *Health) RecoveryObservations(targetID uint, start, end time.Time, policy HealthThresholdPolicy) ([]HealthObservation, error) {
+	NormalizeHealthThresholdPolicy(&policy)
+	useActiveProbes := false
+	var probe HealthObservation
+	err := r.db.Select("id").
+		Where("target_id = ? AND source = ? AND match_confidence = ? AND started_at >= ? AND started_at < ?",
+			targetID, "upstream", "active_probe", start, end).
+		Order("started_at DESC").Take(&probe).Error
+	switch {
+	case err == nil:
+		useActiveProbes = true
+	case !errors.Is(err, gorm.ErrRecordNotFound):
+		return nil, err
+	}
+	baseQuery := func() *gorm.DB {
+		query := r.db.Where("target_id = ? AND started_at >= ? AND started_at < ?", targetID, start, end)
+		if useActiveProbes {
+			return query.Where("source = ? AND match_confidence = ?", "upstream", "active_probe")
+		}
+		query = query.Where("source = ?", "downstream")
+		filter := policy.ObservationFilter
+		if len(filter.IgnoredStatusCodes) > 0 {
+			query = query.Where("success = ? OR status_code NOT IN ?", true, filter.IgnoredStatusCodes)
+		}
+		if filter.IgnoreClientCancelled {
+			query = query.Where("success = ? OR error_class <> ?", true, "client_cancelled")
+		}
+		return query
+	}
+	latestLimit := policy.HalfOpen.ConsecutiveProbeSuccesses + 1
+	if latestLimit < 1 {
+		latestLimit = 1
+	}
+	var latest []HealthObservation
+	if err := baseQuery().Order("started_at DESC, id DESC").Limit(latestLimit).Find(&latest).Error; err != nil {
+		return nil, err
+	}
+	var failures []HealthObservation
+	if policy.HalfOpen.MaximumFailures > 0 {
+		if err := baseQuery().Where("success = ?", false).
+			Order("started_at DESC, id DESC").
+			Limit(policy.HalfOpen.MaximumFailures).
+			Find(&failures).Error; err != nil {
+			return nil, err
+		}
+	}
+	byID := make(map[uint]HealthObservation, len(latest)+len(failures))
+	for _, row := range append(latest, failures...) {
+		byID[row.ID] = row
+	}
+	list := make([]HealthObservation, 0, len(byID))
+	for _, row := range byID {
+		list = append(list, row)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].StartedAt.Equal(list[j].StartedAt) {
+			return list[i].ID < list[j].ID
+		}
+		return list[i].StartedAt.Before(list[j].StartedAt)
+	})
+	return list, nil
+}
+
 func (r *Health) ObservationsPage(targetID uint, start, end time.Time, page, pageSize int) ([]HealthObservation, int64, error) {
 	if page < 1 {
 		page = 1
@@ -1004,7 +1140,7 @@ func (r *Health) LatestObservation(targetID uint, source string) (*HealthObserva
 	if source != "" {
 		q = q.Where("source = ?", source)
 	}
-	if err := q.Order("started_at DESC").First(&observation).Error; err != nil {
+	if err := q.Order("started_at DESC").Take(&observation).Error; err != nil {
 		return nil, err
 	}
 	return &observation, nil

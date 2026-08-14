@@ -149,11 +149,11 @@ func Register(r *gin.Engine, d *Deps) {
 	r.GET("/healthz", func(c *gin.Context) {
 		sqlDB, err := d.DB.DB()
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"status": "down", "err": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "down"})
 			return
 		}
 		if err := sqlDB.Ping(); err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db_down", "err": err.Error()})
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "db_down"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

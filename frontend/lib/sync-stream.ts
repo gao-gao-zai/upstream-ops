@@ -1,8 +1,8 @@
 /**
- * SSE 流读取：用 fetch 而非 EventSource，以便附带 Authorization Bearer 头。
+ * SSE 流读取：用 fetch 消费 POST 流，并沿用 HttpOnly 会话 Cookie。
  */
 
-import { getToken, notifyUnauthorized } from "@/lib/api"
+import { notifyUnauthorized } from "@/lib/api"
 
 export type ProgressStage =
   | "captcha"
@@ -40,13 +40,12 @@ async function streamSSE(
   path: string,
   { onEvent, signal }: SyncOptions,
 ): Promise<void> {
-  const token = getToken()
   const res = await fetch(path, {
     method: "POST",
     headers: {
       Accept: "text/event-stream",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
+    credentials: "same-origin",
     signal,
   })
 

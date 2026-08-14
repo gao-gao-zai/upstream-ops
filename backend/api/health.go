@@ -16,7 +16,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const healthOverviewCacheTTL = 5 * time.Second
+const healthOverviewCacheTTL = 15 * time.Second
 
 type healthOverviewCacheEntry struct {
 	expiresAt time.Time

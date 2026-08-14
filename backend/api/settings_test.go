@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -11,6 +12,41 @@ import (
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/gin-gonic/gin"
 )
+
+func TestGetSettingsDoesNotExposeAuthenticationSecrets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(path, &config.Config{Auth: config.AuthConfig{
+		Enabled: true, Username: "admin", Password: "private-password", TokenSecret: "private-token-secret",
+	}}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	router := gin.New()
+	registerSettings(router.Group("/api"), &Deps{
+		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
+	})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/settings/config", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "private-password") || strings.Contains(response.Body.String(), "private-token-secret") {
+		t.Fatalf("settings response exposed an authentication secret: %s", response.Body.String())
+	}
+	var payload struct {
+		Data struct {
+			Config struct {
+				Auth settingsAuthView `json:"auth"`
+			} `json:"config"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !payload.Data.Config.Auth.PasswordConfigured || !payload.Data.Config.Auth.TokenSecretConfigured {
+		t.Fatalf("configuration indicators = %#v", payload.Data.Config.Auth)
+	}
+}
 
 func TestSaveSettingsKeepsAppVersion(t *testing.T) {
 	gin.SetMode(gin.TestMode)

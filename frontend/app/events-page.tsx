@@ -14,7 +14,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { apiFetch, getToken } from "@/lib/api"
+import { apiFetch } from "@/lib/api"
 import type { DomainEvent, DomainEventPage, EventSeverity } from "@/lib/api-types"
 import { dateTime, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -71,10 +71,12 @@ export default function EventsPage() {
   useEffect(() => {
     if (!live) return
     const controller = new AbortController()
-    const token = getToken()
     const headers = new Headers({ Accept: "text/event-stream" })
-    if (token) headers.set("Authorization", `Bearer ${token}`)
-    fetch("/api/events/stream", { headers, signal: controller.signal })
+    fetch("/api/events/stream", {
+      headers,
+      signal: controller.signal,
+      credentials: "same-origin",
+    })
       .then(async (response) => {
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
         const reader = response.body.getReader()

@@ -30,10 +30,10 @@ services:
       SERVER_MODE: ${SERVER_MODE:-release}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_SECRET: ${APP_SECRET:?APP_SECRET is required, set it in .env}
-      # 鉴权默认关闭。设 AUTH_ENABLED=true 时 ADMIN_PASSWORD 也必须填，否则后端启动失败。
-      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      # 管理后台默认需要登录；只有已由可信网关保护时才应显式关闭。
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required, set a strong password in .env}
       AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:-}
       EXTERNAL_API_ENABLED: ${EXTERNAL_API_ENABLED:-true}
       EXTERNAL_API_HOST: 0.0.0.0

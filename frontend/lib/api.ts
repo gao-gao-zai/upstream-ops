@@ -1,13 +1,11 @@
 /**
- * 极简后端 API 客户端：自动附带 Authorization 头，401 触发全局登出。
+ * 极简后端 API 客户端：使用 HttpOnly 会话 Cookie，401 触发全局登出。
  *
  * 设计目标：
  *   - 不引入 axios，沿用浏览器自带 fetch
- *   - token 存 localStorage，刷新页面后保持登录
+ *   - token 只存在 HttpOnly Cookie 中，前端脚本不可读取
  *   - 401 时触发 onUnauthorized，让上层清空 state、回到登录页
  */
-
-const TOKEN_KEY = "uh_token"
 
 let unauthorizedHandler: (() => void) | null = null
 
@@ -15,23 +13,8 @@ export function setUnauthorizedHandler(fn: (() => void) | null) {
   unauthorizedHandler = fn
 }
 
-export function getToken(): string | null {
-  if (typeof window === "undefined") return null
-  return window.localStorage.getItem(TOKEN_KEY)
-}
-
-export function setToken(token: string | null) {
-  if (typeof window === "undefined") return
-  if (token) {
-    window.localStorage.setItem(TOKEN_KEY, token)
-  } else {
-    window.localStorage.removeItem(TOKEN_KEY)
-  }
-}
-
-/** 通知全局已注册的 unauthorizedHandler：清 token 并触发回到登录页。 */
+/** 通知全局已注册的 unauthorizedHandler 并触发回到登录页。 */
 export function notifyUnauthorized() {
-  setToken(null)
   unauthorizedHandler?.()
 }
 
@@ -46,7 +29,7 @@ interface FetchOptions extends RequestInit {
 }
 
 /**
- * apiFetch 自动拼 /api 前缀、加 Authorization 头、统一解包 { data } 或抛错。
+ * apiFetch 自动拼 /api 前缀、携带同源 Cookie、统一解包 { data } 或抛错。
  */
 export async function apiFetch<T = unknown>(
   path: string,
@@ -61,15 +44,9 @@ export async function apiFetch<T = unknown>(
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json")
   }
-  const token = getToken()
-  if (token && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${token}`)
-  }
-
-  const res = await fetch(url, { ...options, headers })
+  const res = await fetch(url, { ...options, headers, credentials: "same-origin" })
 
   if (res.status === 401 && !options.skipAuthErrorHandler) {
-    setToken(null)
     unauthorizedHandler?.()
   }
 
@@ -100,5 +77,3 @@ export async function apiFetch<T = unknown>(
   }
   return body as T
 }
-
-export const TOKEN_STORAGE_KEY = TOKEN_KEY
