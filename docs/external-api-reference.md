@@ -199,7 +199,7 @@ Accept: application/json
 
 ## 查询参数
 
-分页接口使用 `page`（默认 `1`）和 `page_size`（默认 `20`，最大 `100`）。趋势和概览接口通常支持 `window=15m|1h|6h|24h|7d|30d`，也可使用 `start` / `end` Unix 秒；自定义时间范围最大 31 天。资源筛选参数以接口返回的 `details` 和字段定义为准，未知参数不会被当作权限提升。
+分页接口使用 `page`（默认 `1`）和 `page_size`（默认 `20`，最大 `100`）。趋势和概览接口通常支持 `window=15m|1h|6h|24h|7d|30d`，也可使用 `start` / `end` Unix 秒；自定义时间范围最大 31 天。资源筛选参数以接口返回的 `details` 和字段定义为准，未知参数不会被当作权限提升。外部调用 `GET /v1/health/settings` 或 `GET /v1/health/targets` 时不能使用 `sync=true`；需要同步时应由服务端定时任务或具备相应管理权限的内部流程执行。
 
 ## 设置和敏感数据边界
 

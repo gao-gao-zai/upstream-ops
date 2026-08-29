@@ -241,6 +241,12 @@ func externalRouteGuard(d *Deps) gin.HandlerFunc {
 			externalJSONError(c, http.StatusNotFound, "not_found", "外部 API 路径不存在", nil)
 			return
 		}
+		if c.Request.Method == http.MethodGet &&
+			(fullPath == "/v1/health/settings" || fullPath == "/v1/health/targets") &&
+			strings.EqualFold(strings.TrimSpace(c.Query("sync")), "true") {
+			externalJSONError(c, http.StatusBadRequest, "sync_not_supported", "外部只读接口不支持 sync=true", nil)
+			return
+		}
 		client, _ := c.Get(externalAuthorizedClientKey)
 		authorized, ok := client.(*externalapi.AuthorizedClient)
 		if !ok || authorized == nil || !externalapi.HasScope(authorized.Permissions, matched.scope) {

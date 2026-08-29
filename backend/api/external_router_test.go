@@ -170,6 +170,30 @@ func TestExternalResponseReplaysServerErrors(t *testing.T) {
 	}
 }
 
+func TestExternalRouteGuardRejectsHealthSyncSideEffects(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	called := false
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(externalAuthorizedClientKey, &externalapi.AuthorizedClient{
+			Client:      &storage.ExternalAPIClient{ID: 1},
+			Permissions: externalapi.ClientPermissions{Scopes: []string{externalapi.ScopeHealthRead}},
+		})
+		c.Next()
+	}, externalRouteGuard(nil))
+	router.GET("/v1/health/settings", func(c *gin.Context) {
+		called = true
+		c.JSON(http.StatusOK, gin.H{"data": true})
+	})
+
+	request := httptest.NewRequest(http.MethodGet, "/v1/health/settings?sync=true", nil)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "sync_not_supported") || called {
+		t.Fatalf("health sync guard status=%d body=%s handler_called=%v", response.Code, response.Body.String(), called)
+	}
+}
+
 func TestExternalResponseRedactsSensitiveValues(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	value := sanitizeExternalValue(map[string]any{
