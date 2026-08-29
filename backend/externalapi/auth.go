@@ -19,10 +19,31 @@ import (
 const (
 	tokenPrefix = "uoe_"
 
-	ScopeEventsSubscribe = "events:subscribe"
-	ScopeDownstreamRead  = "downstream:read"
-	ScopeRatesRead       = "rates:read"
-	ScopeHealthRead      = "health:read"
+	ScopeEventsSubscribe          = "events:subscribe"
+	ScopeChannelsRead             = "channels:read"
+	ScopeChannelsManage           = "channels:manage"
+	ScopeChannelsOperate          = "channels:operate"
+	ScopeChannelsCredentialsRead  = "channels:credentials:read"
+	ScopeChannelsCredentialsWrite = "channels:credentials:write"
+	ScopeDownstreamRead           = "downstream:read"
+	ScopeDownstreamManage         = "downstream:manage"
+	ScopeBindingsManage           = "bindings:manage"
+	ScopeRatesRead                = "rates:read"
+	ScopeHealthRead               = "health:read"
+	ScopeHealthManage             = "health:manage"
+	ScopeHealthOperate            = "health:operate"
+	ScopeStrategyRead             = "strategy:read"
+	ScopeStrategyManage           = "strategy:manage"
+	ScopeStrategyExecute          = "strategy:execute"
+	ScopeNotificationsRead        = "notifications:read"
+	ScopeNotificationsManage      = "notifications:manage"
+	ScopeCaptchaManage            = "captcha:manage"
+	ScopeMarginsRead              = "margins:read"
+	ScopeMarginsOperate           = "margins:operate"
+	ScopeDashboardRead            = "dashboard:read"
+	ScopeLogsRead                 = "logs:read"
+	ScopeSettingsRead             = "settings:read"
+	ScopeSettingsManage           = "settings:manage"
 )
 
 type ScopeDefinition struct {
@@ -33,10 +54,35 @@ type ScopeDefinition struct {
 
 var supportedScopes = []ScopeDefinition{
 	{Scope: ScopeEventsSubscribe, Name: "事件订阅", Description: "通过 WebSocket 订阅事件"},
+	{Scope: ScopeChannelsRead, Name: "渠道只读", Description: "读取渠道配置和运行状态"},
+	{Scope: ScopeChannelsManage, Name: "渠道管理", Description: "创建、修改、删除和启停渠道"},
+	{Scope: ScopeChannelsOperate, Name: "渠道操作", Description: "执行登录测试、同步、刷新、兑换、充值和订阅"},
+	{Scope: ScopeChannelsCredentialsRead, Name: "渠道凭据只读", Description: "读取渠道 API Key 元数据"},
+	{Scope: ScopeChannelsCredentialsWrite, Name: "渠道凭据管理", Description: "创建、修改、删除或一次性揭示渠道 API Key"},
 	{Scope: ScopeDownstreamRead, Name: "下游只读", Description: "读取下游实例和渠道绑定信息"},
+	{Scope: ScopeDownstreamManage, Name: "下游管理", Description: "修改或删除下游配置"},
+	{Scope: ScopeBindingsManage, Name: "绑定管理", Description: "创建、修改和删除上下游渠道绑定"},
 	{Scope: ScopeRatesRead, Name: "倍率只读", Description: "读取倍率分组和倍率变化历史"},
 	{Scope: ScopeHealthRead, Name: "健康只读", Description: "读取渠道健康概览、趋势和探测消费"},
+	{Scope: ScopeHealthManage, Name: "健康管理", Description: "修改健康监控目标、设置和探测计划"},
+	{Scope: ScopeHealthOperate, Name: "健康操作", Description: "立即执行健康采集和探测用量采集"},
+	{Scope: ScopeStrategyRead, Name: "策略只读", Description: "读取策略、计划和执行记录"},
+	{Scope: ScopeStrategyManage, Name: "策略管理", Description: "修改策略并审批或拒绝计划"},
+	{Scope: ScopeStrategyExecute, Name: "策略执行", Description: "执行策略计划或单个动作"},
+	{Scope: ScopeNotificationsRead, Name: "通知只读", Description: "读取通知日志和渠道元数据"},
+	{Scope: ScopeNotificationsManage, Name: "通知管理", Description: "管理通知渠道并执行测试"},
+	{Scope: ScopeCaptchaManage, Name: "验证码管理", Description: "管理验证码服务配置和余额刷新"},
+	{Scope: ScopeMarginsRead, Name: "毛利只读", Description: "读取毛利汇总、趋势和明细"},
+	{Scope: ScopeMarginsOperate, Name: "毛利操作", Description: "刷新或清算毛利数据"},
+	{Scope: ScopeDashboardRead, Name: "仪表盘只读", Description: "读取仪表盘汇总和趋势"},
+	{Scope: ScopeLogsRead, Name: "日志只读", Description: "读取监控日志"},
+	{Scope: ScopeSettingsRead, Name: "设置只读", Description: "读取脱敏后的运行设置"},
+	{Scope: ScopeSettingsManage, Name: "设置管理", Description: "修改允许外部管理的运行设置"},
 }
+
+// DefaultScopes 是新建凭据在未明确指定权限时获得的最小权限集合。
+// 写权限必须由调用方显式选择，避免新增 scope 后旧的创建流程意外提权。
+var defaultScopes = []string{ScopeEventsSubscribe, ScopeChannelsRead, ScopeDownstreamRead, ScopeRatesRead, ScopeHealthRead, ScopeStrategyRead, ScopeMarginsRead, ScopeDashboardRead, ScopeLogsRead, ScopeNotificationsRead, ScopeSettingsRead}
 
 func ScopeDefinitions() []ScopeDefinition {
 	return append([]ScopeDefinition(nil), supportedScopes...)
@@ -48,6 +94,10 @@ func SupportedScopes() []string {
 		out = append(out, item.Scope)
 	}
 	return out
+}
+
+func DefaultScopes() []string {
+	return append([]string(nil), defaultScopes...)
 }
 
 func isSupportedScope(scope string) bool {
@@ -63,6 +113,15 @@ var ErrUnauthorized = errors.New("invalid external API credential")
 
 type ClientPermissions struct {
 	Scopes []string
+}
+
+func HasScope(permissions ClientPermissions, scope string) bool {
+	for _, value := range permissions.Scopes {
+		if value == scope {
+			return true
+		}
+	}
+	return false
 }
 
 type AuthorizedClient struct {
@@ -223,7 +282,7 @@ func normalizeClientInput(input ClientInput) ClientInput {
 	input.Name = strings.TrimSpace(input.Name)
 	input.Scopes = uniqueStrings(input.Scopes)
 	if len(input.Scopes) == 0 {
-		input.Scopes = SupportedScopes()
+		input.Scopes = DefaultScopes()
 	}
 	if input.MaxConnections <= 0 {
 		input.MaxConnections = 1

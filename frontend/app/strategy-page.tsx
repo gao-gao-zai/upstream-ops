@@ -332,6 +332,14 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
           </div>
 
           <div className="border-t border-border pt-4">
+            <p className="mb-3 text-sm font-semibold">候选筛选</p>
+            <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2.5">
+              <div><p className="text-sm font-medium">强制模型覆盖</p><p className="text-xs text-muted-foreground">要求候选渠道覆盖最近 24 小时出现的全部模型</p></div>
+              <Switch checked={form.enforce_model_coverage} onCheckedChange={(checked) => setForm({ ...form, enforce_model_coverage: checked })} />
+            </div>
+          </div>
+
+          <div className="border-t border-border pt-4">
             <p className="mb-3 text-sm font-semibold">利润区间</p>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5"><Label>硬底线 (%)</Label><Input type="number" step="0.1" value={(form.hard_floor * 100).toString()} onChange={numberField("hard_floor", 100)} /></div>
@@ -463,6 +471,19 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
                 ["auto_health_failover", "健康故障转移", "从降级或不可用主渠道切换到健康渠道"],
                 ["auto_raise_price", "止损涨价", "中风险"],
                 ["auto_lower_price", "自动降价", "高风险"],
+              ].map(([key, label, hint]) => <div key={key} className="flex items-center justify-between gap-3 px-3 py-2.5"><div><p className="text-sm font-medium">{label}</p><p className="text-xs text-muted-foreground">{hint}</p></div><Switch checked={Boolean(form[key as keyof StrategyPolicy])} onCheckedChange={(checked) => setForm({ ...form, [key]: checked })} /></div>)}
+            </div>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5"><Label>自动执行最低成本置信度</Label><Select value={form.auto_min_cost_confidence || "high"} onValueChange={(value) => setForm({ ...form, auto_min_cost_confidence: value })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="high">高（最严格）</SelectItem><SelectItem value="medium">中</SelectItem><SelectItem value="low">低（最宽松）</SelectItem></SelectContent></Select></div>
+              <div className="space-y-1.5"><Label>健康状态自动门禁</Label><p className="text-xs text-muted-foreground">以下选项会允许对应状态参与自动路由，默认全部关闭。</p></div>
+            </div>
+            <div className="mt-3 divide-y divide-border rounded-md border border-border">
+              {[
+                ["auto_allow_half_open_source", "允许移出恢复观察主渠道", "half_open 作为当前主渠道来源"],
+                ["auto_allow_unknown_source", "允许移出未知状态主渠道", "unknown 作为当前主渠道来源"],
+                ["auto_allow_degraded_target", "允许降级渠道成为主渠道", "degraded 作为目标主渠道"],
+                ["auto_allow_half_open_target", "允许恢复观察渠道成为主渠道", "half_open 作为目标主渠道"],
+                ["auto_allow_unknown_target", "允许未知状态渠道成为主渠道", "unknown 作为目标主渠道"],
               ].map(([key, label, hint]) => <div key={key} className="flex items-center justify-between gap-3 px-3 py-2.5"><div><p className="text-sm font-medium">{label}</p><p className="text-xs text-muted-foreground">{hint}</p></div><Switch checked={Boolean(form[key as keyof StrategyPolicy])} onCheckedChange={(checked) => setForm({ ...form, [key]: checked })} /></div>)}
             </div>
           </div>

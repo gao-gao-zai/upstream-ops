@@ -1,20 +1,21 @@
 # UpstreamOps 外部 API
 
+> 文档导航：
+> [快速开始](./external-api-quickstart.md) ·
+> [HTTP API 参考](./external-api-reference.md) ·
+> [事件 WebSocket 参考](./external-event-api.md)
+
 ## 1. 概述
 
 UpstreamOps 外部 API 面向自动化程序、监控平台、消息中间件和其他机器客户端。
 它与 WebUI API 使用独立的监听端口和 API Key 鉴权体系，不能使用 WebUI 登录
 Token。
 
-当前版本提供：
+当前版本提供独立的业务 HTTP API 和 WebSocket 事件 API：
 
 ```text
-WebSocket 事件订阅：GET /v1/events/ws
-下游实例只读：GET /v1/downstream
-下游渠道只读：GET /v1/downstream/channels
-倍率分组只读：GET /v1/rate-groups
-倍率变化历史：GET /v1/rate-changes
-健康数据只读：GET /v1/health/overview
+业务 HTTP API：`/v1/*`
+WebSocket 事件订阅：`GET /v1/events/ws`
 ```
 
 外部程序可以按事件类型、来源、级别和业务对象订阅事件，也可以使用 `*` 接收
@@ -31,7 +32,7 @@ WebSocket 事件订阅：GET /v1/events/ws
 | 默认端口 | `8420` | `8418` |
 | 鉴权 | 独立 API Key | WebUI 登录 Token |
 | 路径 | `/v1/*` | `/api/*` |
-| 当前能力 | WebSocket 事件订阅、下游、倍率及健康数据只读查询 | 系统管理与业务操作 |
+| 当前能力 | 业务资源读写、动作执行和 WebSocket 事件订阅 | 系统管理与浏览器交互 |
 
 外部 API Key 不能访问 `/api/*`，WebUI 登录 Token 也不能用于连接
 `/v1/events/ws`。
@@ -127,23 +128,31 @@ API Key 权限由 scope 控制：
 
 ```text
 events:subscribe
-downstream:read
-rates:read
-health:read
+channels:read
+dashboard:read
 ```
 
 | scope | 允许访问 |
 | --- | --- |
 | `events:subscribe` | `/v1/events/ws` |
-| `downstream:read` | `/v1/downstream`、`/v1/downstream/channels` |
-| `rates:read` | `/v1/rate-groups`、`/v1/rate-changes` |
-| `health:read` | `/v1/health/overview` |
+| `channels:read/manage/operate` | 渠道查询、配置变更和运行操作 |
+| `channels:credentials:read/write` | 渠道 API Key 元数据读取和管理 |
+| `downstream:read/manage` | 下游查询和配置管理 |
+| `bindings:manage` | 上下游渠道绑定和倍率覆写 |
+| `rates:read` | 倍率分组和倍率变化历史 |
+| `health:read/manage/operate` | 健康查询、配置和采集操作 |
+| `strategy:read/manage/execute` | 策略查询、审批和执行 |
+| `margins:read/operate` | 毛利查询、刷新和清算 |
+| `notifications:read/manage` | 通知查询、配置和测试 |
+| `captcha:manage` | 验证码配置和余额刷新 |
+| `dashboard:read`、`logs:read` | 仪表盘、版本、监控日志和公告 |
+| `settings:read/manage` | 脱敏设置读取和允许范围内的设置修改 |
 
-WebUI 可以为每个客户端选择 scope。新建客户端默认勾选当前已知的全部 scope；
-已有客户端不会自动提权。事件 API 本身不保存事件类型、来源或级别限制，具体过滤
+WebUI 可以为每个客户端选择 scope。新建客户端默认只有事件和只读 scope，写权限必须
+显式选择；已有客户端不会自动提权。事件 API 本身不保存事件类型、来源或级别限制，具体过滤
 条件由每次 WebSocket 连接发送的订阅消息决定。
 
-## 6. HTTP 只读 API
+## 6. HTTP API
 
 所有 HTTP 请求都使用 Bearer API Key：
 
@@ -151,8 +160,99 @@ WebUI 可以为每个客户端选择 scope。新建客户端默认勾选当前�
 Authorization: Bearer uoe_<key_id>_<secret>
 ```
 
-成功响应统一使用 `{"data": ...}`。这些接口只读，不提供绑定、解绑、倍率覆写、
-下游配置保存或上游 Key 明文读取能力。
+成功响应统一使用 `{"data": ..., "meta": ...}`。写操作必须携带
+`Idempotency-Key`，相同客户端、相同 Key 和相同请求体会重放第一次响应。
+外部 API 不接受 WebUI 登录 Token。
+
+### 6.1 渠道
+
+```text
+GET    /v1/channels
+POST   /v1/channels
+GET    /v1/channels/{id}
+PUT    /v1/channels/{id}
+DELETE /v1/channels/{id}
+POST   /v1/channels/{id}/enable
+POST   /v1/channels/{id}/disable
+POST   /v1/channels/{id}/test-login
+POST   /v1/channels/{id}/sync
+POST   /v1/channels/{id}/refresh-balance
+POST   /v1/channels/{id}/refresh-rates
+POST   /v1/channels/{id}/redeem
+GET    /v1/channels/{id}/recharge-info
+POST   /v1/channels/{id}/recharge
+GET    /v1/channels/{id}/subscription-info
+POST   /v1/channels/{id}/subscription
+GET    /v1/channels/{id}/subscription-usage
+```
+
+读取需要 `channels:read`，配置变更需要 `channels:manage`，外部动作需要
+`channels:operate`。
+
+### 6.2 渠道 API Key
+
+```text
+GET    /v1/channels/{id}/api-keys
+GET    /v1/channels/{id}/api-keys/groups
+POST   /v1/channels/{id}/api-keys
+PUT    /v1/channels/{id}/api-keys/{key_id}
+DELETE /v1/channels/{id}/api-keys/{key_id}
+POST   /v1/channels/{id}/api-keys/{key_id}/reveal
+```
+
+列表和分组需要 `channels:credentials:read`；创建、修改、删除和揭示需要
+`channels:credentials:write`。明文 Key 只在创建或显式揭示的响应中返回一次。
+
+### 6.3 下游和绑定
+
+```text
+GET    /v1/downstream
+PUT    /v1/downstream
+DELETE /v1/downstream
+POST   /v1/downstream/test
+GET    /v1/downstream/summary
+GET    /v1/downstream/channels
+GET    /v1/downstream/key-options
+PUT    /v1/downstream/channels/{channel_id}/binding
+PUT    /v1/downstream/channels/{channel_id}/ratio-override
+DELETE /v1/downstream/channels/{channel_id}/binding
+```
+
+下游配置需要 `downstream:manage`，绑定需要 `bindings:manage`，其余查询需要
+`downstream:read`。临时倍率接口位于 `/v1/downstream/groups/{group}/temporary-ratio`。
+
+### 6.4 健康、策略和毛利
+
+健康接口沿用 `/v1/health/*`，查询使用 `health:read`，设置/探测计划使用
+`health:manage`，立即采集使用 `health:operate`。
+
+策略接口沿用 `/v1/strategy/*`：查询使用 `strategy:read`，策略和计划审批使用
+`strategy:manage`，执行计划或动作使用 `strategy:execute`。
+
+毛利接口沿用 `/v1/downstream/margins/*`：查询使用 `margins:read`，刷新和清算使用
+`margins:operate`。
+
+### 6.5 通知、验证码、仪表盘和设置
+
+```text
+/v1/notifications/channels/*
+/v1/notifications/logs
+/v1/captcha-configs/*
+/v1/dashboard/summary
+/v1/dashboard/balance-trend
+/v1/dashboard/cost-trend
+/v1/monitor-logs
+/v1/announcements
+/v1/settings/config
+/v1/settings/apply
+/v1/settings/proxy/test
+/v1/version
+```
+
+对应 scope 为 `notifications:read/manage`、`captcha:manage`、`dashboard:read`、
+`logs:read`、`settings:read/manage`。外部设置只允许修改 app、display、scheduler、
+notifications、proxy 的非凭据字段和 upstream；认证配置、数据库、加密主密钥、
+外部 API 监听配置及代理密码不会通过外部接口读取或修改。
 
 ### 6.1 下游实例
 
@@ -496,7 +596,7 @@ ws.on("message", async (raw) => {
 | 策略 | `strategy.plan.generated`、`strategy.action.succeeded` |
 | 调度任务 | `scheduler.job.completed`、`scheduler.job.failed` |
 | 安全审计 | `security.login.succeeded`、`security.login.failed` |
-| 外部 API 审计 | `external_api.client.connected`、`external_api.slow_consumer` |
+| 外部 API 审计 | `external_api.action.requested`、`external_api.client.connected`、`external_api.slow_consumer` |
 
 WebUI 管理接口：
 
@@ -521,3 +621,35 @@ GET /api/external-clients/catalog
 
 更底层的协议说明参见
 [外部事件 WebSocket API](./external-event-api.md)。
+
+## 15. HTTP 请求约定
+
+请求示例：
+
+```http
+POST /v1/channels/12/refresh-balance HTTP/1.1
+Authorization: Bearer uoe_<key_id>_<secret>
+Idempotency-Key: refresh-balance-12-20260815-001
+X-Request-ID: automation-req-001
+X-Trace-ID: automation-trace-001
+```
+
+成功响应始终包含 `data`，并返回 `X-Request-ID` 和 `X-Trace-ID`。错误响应格式为：
+
+```json
+{
+  "error": {
+    "code": "scope_required",
+    "message": "缺少访问该接口所需的 scope",
+    "details": {"scope": "channels:operate"}
+  },
+  "request_id": "uoe_evt_..."
+}
+```
+
+所有 `POST`、`PUT`、`DELETE` 请求都必须带 `Idempotency-Key`。服务端保留 24 小时的
+结果；同一 Key 复用到不同方法、路径或请求体时返回 `409 idempotency_key_reused`，
+相同请求正在执行时返回 `409 idempotency_in_progress`。
+
+外部响应使用独立 DTO 和字段投影。密码、Cookie、Token、代理凭据、通知配置、
+登录附加参数和 API Key 默认不会出现在响应中；事件 `data` 也经过目录投影。

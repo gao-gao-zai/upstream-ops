@@ -244,6 +244,31 @@ func main() {
 	var externalHTTPServer *http.Server
 	var externalEventServer *externalapi.Server
 	if cfg.ExternalAPI.Enabled {
+		externalRouter := gin.New()
+		externalRouter.Use(gin.Recovery())
+		api.RegisterExternal(externalRouter, &api.Deps{
+			DB:              db,
+			Cipher:          cipher,
+			Runtime:         runtimeMgr,
+			Channels:        channels,
+			Sessions:        authSessions,
+			Captchas:        captchas,
+			Notifies:        notifies,
+			Announcements:   announcements,
+			Rates:           rates,
+			MonLogs:         monLogs,
+			ChannelSvc:      channelSvc,
+			DownstreamSvc:   downstreamSvc,
+			MarginSvc:       marginSvc,
+			StrategySvc:     strategySvc,
+			HealthSvc:       healthSvc,
+			Monitor:         monitorSvc,
+			Dispatcher:      dispatcher,
+			Events:          events,
+			ExternalClients: externalClients,
+			ExternalAuth:    externalAuth,
+			Log:             log,
+		})
 		externalEventServer = externalapi.NewServer(externalapi.ServerConfig{
 			SubscribeTimeout: time.Duration(cfg.ExternalAPI.SubscribeTimeoutSeconds) * time.Second,
 			Heartbeat:        time.Duration(cfg.ExternalAPI.HeartbeatSeconds) * time.Second,
@@ -253,9 +278,14 @@ func main() {
 			AllowedOrigins:   cfg.ExternalAPI.AllowedOrigins,
 		}, events, externalAuth, externalCatalog, log)
 		externalEventServer.SetReadDependencies(downstreamSvc, rates, healthSvc)
+		externalMux := http.NewServeMux()
+		// The WebSocket handler remains owned by the event server. All HTTP
+		// business routes are served by the explicit external Gin router.
+		externalMux.Handle("/v1/events/ws", externalEventServer.Handler())
+		externalMux.Handle("/v1/", externalRouter)
 		externalHTTPServer = &http.Server{
 			Addr:              net.JoinHostPort(cfg.ExternalAPI.Host, fmt.Sprint(cfg.ExternalAPI.Port)),
-			Handler:           externalEventServer.Handler(),
+			Handler:           externalMux,
 			ReadHeaderTimeout: time.Duration(cfg.ExternalAPI.HandshakeTimeoutSeconds) * time.Second,
 		}
 		go func() {

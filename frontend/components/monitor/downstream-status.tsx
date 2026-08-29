@@ -6,7 +6,7 @@ import { useNavigate } from "react-router-dom"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { useDownstream, useDownstreamSummary, useMarginSummary } from "@/lib/queries"
+import { useDownstream, useDownstreamSummary, useMarginSummary, useSubscriptionQuotaSummary } from "@/lib/queries"
 import { money, percent, percentagePoints, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -26,6 +26,7 @@ export function DownstreamStatus() {
   const downstream = useDownstream()
   const item = downstream.data
   const summary = useDownstreamSummary(Boolean(item?.enabled), days)
+  const subscriptionQuota = useSubscriptionQuotaSummary()
   const marginRange = useMemo(() => {
     const end = new Date()
     const start = new Date(end)
@@ -84,7 +85,7 @@ export function DownstreamStatus() {
 
       {item?.enabled ? (
         <>
-          <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-[1.35fr_1fr_1fr_1.2fr]">
+          <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-[1.35fr_1fr_1.2fr_1fr_1.2fr]">
             <div className="min-w-0 bg-warning/[0.035] px-4 py-4 sm:col-span-2 lg:col-span-1">
               <div className="flex items-center justify-between gap-3">
                 <p className="text-xs font-medium text-muted-foreground">{period.metric}</p>
@@ -123,6 +124,28 @@ export function DownstreamStatus() {
               <p className="mt-1 text-[11px] text-muted-foreground">全站用户剩余额度</p>
             </div>
 
+            <div className="min-w-0 border-t border-border px-4 py-4 lg:border-t-0">
+              <p className="text-xs text-muted-foreground">订阅额度</p>
+              <div className="mt-2 space-y-1.5 text-[11px]">
+                {(["daily", "weekly", "monthly"] as const).map((key) => {
+                  const labels = { daily: "日", weekly: "周", monthly: "月" }
+                  const value = subscriptionQuota.data?.[key]
+                  return (
+                    <div key={key} className="flex items-center justify-between gap-2 tabular-nums">
+                      <span className="text-muted-foreground">{labels[key]}</span>
+                      <span className="truncate text-right font-medium text-foreground">
+                        {value ? `${money(value.remaining_usd)} / ${money(value.limit_usd)}` : subscriptionQuota.loading ? "统计中" : "不限 / —"}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+              <p className="mt-1 truncate text-[11px] text-muted-foreground">
+                {subscriptionQuota.data?.subscription_count
+                  ? `${subscriptionQuota.data.subscription_count} 个订阅 · ${subscriptionQuota.data.channels} 个渠道`
+                  : subscriptionQuota.error ? "订阅额度读取失败" : "暂无订阅额度"}
+              </p>
+            </div>
             <div className="min-w-0 border-t border-border px-4 py-4 lg:border-t-0">
               <p className="text-xs text-muted-foreground">累计消费</p>
               <p className="mt-2 truncate text-xl font-semibold tabular-nums text-foreground">

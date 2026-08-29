@@ -1,5 +1,9 @@
 # 外部事件 WebSocket API
 
+> 相关文档：[快速开始](./external-api-quickstart.md) ·
+> [HTTP API 参考](./external-api-reference.md) ·
+> [外部 API 总览](./external-api.md)
+
 外部事件 API 与 WebUI HTTP API 使用不同端口和不同鉴权体系。外部程序只能连接：
 
 ```text
@@ -36,7 +40,10 @@ EXTERNAL_API_PORT=8420
 
 ## 创建机器凭据
 
-凭据由已有 WebUI 管理 API 管理，所以这些接口仍受 WebUI 管理员鉴权保护。API Key 只负责身份鉴权、scope、启用状态、过期时间和并发连接数；不会在客户端记录事件类型、来源或级别限制：
+凭据由已有 WebUI 管理 API 管理，所以这些接口仍受 WebUI 管理员鉴权保护。API Key 只负责身份鉴权、scope、启用状态、过期时间和并发连接数；不会在客户端记录事件类型、来源或级别限制。
+
+建立 WebSocket 连接至少需要 `events:subscribe`。新建客户端默认只有事件和只读
+scope，业务写权限必须在 WebUI 中显式授予：
 
 ```text
 GET    /api/external-clients/catalog

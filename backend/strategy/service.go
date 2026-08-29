@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 10
+const plannerVersion = 12
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -66,29 +66,36 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 }
 
 type PolicyUpdate struct {
-	Enabled            bool               `json:"enabled"`
-	Mode               string             `json:"mode"`
-	TargetMargin       float64            `json:"target_margin"`
-	BandLow            float64            `json:"band_low"`
-	BandHigh           float64            `json:"band_high"`
-	HardFloor          float64            `json:"hard_floor"`
-	MaxPrimaryShare    float64            `json:"max_primary_share"`
-	MinPrimaryChannels int                `json:"min_primary_channels"`
-	MaxRaisePct        float64            `json:"max_raise_pct"`
-	MaxLowerPct        float64            `json:"max_lower_pct"`
-	PriceGain          float64            `json:"price_gain"`
-	RatioPrecision     int                `json:"ratio_precision"`
-	AutoWeight         bool               `json:"auto_weight"`
-	AutoPriority       bool               `json:"auto_priority"`
-	AutoHealthFailover bool               `json:"auto_health_failover"`
-	AutoRaisePrice     bool               `json:"auto_raise_price"`
-	AutoLowerPrice     bool               `json:"auto_lower_price"`
-	CooldownMinutes    int                `json:"cooldown_minutes"`
-	EventTriggers      []string           `json:"event_triggers"`
-	GroupTargetMargins map[string]float64 `json:"group_target_margins"`
-	GroupBandLows      map[string]float64 `json:"group_band_lows"`
-	GroupBandHighs     map[string]float64 `json:"group_band_highs"`
-	EventDebounceSecs  int                `json:"event_debounce_seconds"`
+	Enabled                 bool               `json:"enabled"`
+	Mode                    string             `json:"mode"`
+	TargetMargin            float64            `json:"target_margin"`
+	BandLow                 float64            `json:"band_low"`
+	BandHigh                float64            `json:"band_high"`
+	HardFloor               float64            `json:"hard_floor"`
+	MaxPrimaryShare         float64            `json:"max_primary_share"`
+	MinPrimaryChannels      int                `json:"min_primary_channels"`
+	MaxRaisePct             float64            `json:"max_raise_pct"`
+	MaxLowerPct             float64            `json:"max_lower_pct"`
+	PriceGain               float64            `json:"price_gain"`
+	RatioPrecision          int                `json:"ratio_precision"`
+	AutoWeight              bool               `json:"auto_weight"`
+	AutoPriority            bool               `json:"auto_priority"`
+	EnforceModelCoverage    bool               `json:"enforce_model_coverage"`
+	AutoHealthFailover      bool               `json:"auto_health_failover"`
+	AutoAllowHalfOpenSource bool               `json:"auto_allow_half_open_source"`
+	AutoAllowUnknownSource  bool               `json:"auto_allow_unknown_source"`
+	AutoAllowDegradedTarget bool               `json:"auto_allow_degraded_target"`
+	AutoAllowHalfOpenTarget bool               `json:"auto_allow_half_open_target"`
+	AutoAllowUnknownTarget  bool               `json:"auto_allow_unknown_target"`
+	AutoMinCostConfidence   string             `json:"auto_min_cost_confidence"`
+	AutoRaisePrice          bool               `json:"auto_raise_price"`
+	AutoLowerPrice          bool               `json:"auto_lower_price"`
+	CooldownMinutes         int                `json:"cooldown_minutes"`
+	EventTriggers           []string           `json:"event_triggers"`
+	GroupTargetMargins      map[string]float64 `json:"group_target_margins"`
+	GroupBandLows           map[string]float64 `json:"group_band_lows"`
+	GroupBandHighs          map[string]float64 `json:"group_band_highs"`
+	EventDebounceSecs       int                `json:"event_debounce_seconds"`
 }
 
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
@@ -99,6 +106,12 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	}
 	if input.HardFloor < 0 || input.HardFloor >= input.BandLow || input.BandLow >= input.TargetMargin || input.TargetMargin >= input.BandHigh || input.BandHigh >= 1 {
 		return nil, errors.New("利润率必须满足 hard_floor < band_low < target < band_high < 1")
+	}
+	if input.AutoMinCostConfidence == "" {
+		input.AutoMinCostConfidence = "high"
+	}
+	if input.AutoMinCostConfidence != "high" && input.AutoMinCostConfidence != "medium" && input.AutoMinCostConfidence != "low" {
+		return nil, errors.New("自动执行最低成本置信度必须是 high、medium 或 low")
 	}
 	groupTargets, err := storage.NormalizeStrategyGroupTargetMargins(input.GroupTargetMargins)
 	if err != nil {
@@ -155,7 +168,14 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.MaxRaisePct, policy.MaxLowerPct, policy.PriceGain = input.MaxRaisePct, input.MaxLowerPct, input.PriceGain
 	policy.RatioPrecision = input.RatioPrecision
 	policy.AutoWeight, policy.AutoPriority = input.AutoWeight, input.AutoPriority
+	policy.EnforceModelCoverage = input.EnforceModelCoverage
 	policy.AutoHealthFailover = input.AutoHealthFailover
+	policy.AutoAllowHalfOpenSource = input.AutoAllowHalfOpenSource
+	policy.AutoAllowUnknownSource = input.AutoAllowUnknownSource
+	policy.AutoAllowDegradedTarget = input.AutoAllowDegradedTarget
+	policy.AutoAllowHalfOpenTarget = input.AutoAllowHalfOpenTarget
+	policy.AutoAllowUnknownTarget = input.AutoAllowUnknownTarget
+	policy.AutoMinCostConfidence = input.AutoMinCostConfidence
 	policy.AutoRaisePrice, policy.AutoLowerPrice = input.AutoRaisePrice, input.AutoLowerPrice
 	policy.CooldownMinutes = input.CooldownMinutes
 	policy.EventTriggers = eventTriggers
@@ -173,7 +193,8 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 		Summary: "策略配置已更新",
 		Data: map[string]any{
 			"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode,
-			"event_triggers": policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
+			"enforce_model_coverage": policy.EnforceModelCoverage,
+			"event_triggers":         policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
 			"group_target_margins": policy.GroupTargetMargins,
 			"group_band_lows":      policy.GroupBandLows, "group_band_highs": policy.GroupBandHighs,
 		},

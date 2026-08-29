@@ -114,12 +114,39 @@ func defaultPolicyUpdate(policy storage.StrategyPolicy) PolicyUpdate {
 		MaxRaisePct: policy.MaxRaisePct, MaxLowerPct: policy.MaxLowerPct,
 		PriceGain: policy.PriceGain, RatioPrecision: policy.RatioPrecision,
 		AutoWeight: policy.AutoWeight, AutoPriority: policy.AutoPriority,
-		AutoHealthFailover: policy.AutoHealthFailover,
-		AutoRaisePrice:     policy.AutoRaisePrice, AutoLowerPrice: policy.AutoLowerPrice,
+		EnforceModelCoverage: policy.EnforceModelCoverage,
+		AutoHealthFailover:   policy.AutoHealthFailover,
+		AutoRaisePrice:       policy.AutoRaisePrice, AutoLowerPrice: policy.AutoLowerPrice,
 		CooldownMinutes: policy.CooldownMinutes,
 		EventTriggers:   policy.EventTriggers, EventDebounceSecs: policy.EventDebounceSecs,
 		GroupTargetMargins: policy.GroupTargetMargins,
 		GroupBandLows:      policy.GroupBandLows, GroupBandHighs: policy.GroupBandHighs,
+	}
+}
+
+func TestSelectCoveringCandidatesCanSkipModelCoverage(t *testing.T) {
+	required := map[string]struct{}{"model-a": {}, "model-b": {}}
+	full := candidateInfo{
+		channel:         downstream.RemoteChannel{ID: 1, Name: "full"},
+		costRate:        0.90,
+		supportedModels: map[string]struct{}{"model-a": {}, "model-b": {}},
+		healthRank:      3,
+	}
+	cheapPartial := candidateInfo{
+		channel:         downstream.RemoteChannel{ID: 2, Name: "cheap-partial"},
+		costRate:        0.10,
+		supportedModels: map[string]struct{}{"model-a": {}},
+		healthRank:      3,
+	}
+	candidates := []candidateInfo{full, cheapPartial}
+
+	selected := selectCoveringCandidates(candidates, required, 1, true)
+	if len(selected) != 1 || selected[0].channel.ID != full.channel.ID {
+		t.Fatalf("coverage-enforced selection = %#v, want full candidate", selected)
+	}
+	selected = selectCoveringCandidates(candidates, required, 1, false)
+	if len(selected) != 1 || selected[0].channel.ID != cheapPartial.channel.ID {
+		t.Fatalf("coverage-skipped selection = %#v, want cheap partial candidate", selected)
 	}
 }
 
@@ -133,6 +160,7 @@ func TestUpdatePolicyValidatesAndPersistsGroupTargetMargins(t *testing.T) {
 	input.GroupTargetMargins = map[string]float64{" vip ": 0.25}
 	input.GroupBandLows = map[string]float64{" vip ": 0.20}
 	input.GroupBandHighs = map[string]float64{" vip ": 0.30}
+	input.EnforceModelCoverage = false
 	updated, err := (&Service{repo: repo}).UpdatePolicy(input)
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +170,9 @@ func TestUpdatePolicyValidatesAndPersistsGroupTargetMargins(t *testing.T) {
 	}
 	if updated.GroupBandLows["vip"] != 0.20 || updated.GroupBandHighs["vip"] != 0.30 {
 		t.Fatalf("group margin band = %#v / %#v", updated.GroupBandLows, updated.GroupBandHighs)
+	}
+	if updated.EnforceModelCoverage {
+		t.Fatal("enforce_model_coverage should persist as false")
 	}
 
 	input = defaultPolicyUpdate(*updated)

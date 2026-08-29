@@ -526,6 +526,21 @@ export interface DownstreamSummary {
   refreshed_at: string
 }
 
+export interface SubscriptionQuotaSummaryWindow {
+  limit_usd: number
+  used_usd: number
+  remaining_usd: number
+  remaining_percent: number
+}
+
+export interface SubscriptionQuotaSummary {
+  subscription_count: number
+  channels: number
+  daily: SubscriptionQuotaSummaryWindow | null
+  weekly: SubscriptionQuotaSummaryWindow | null
+  monthly: SubscriptionQuotaSummaryWindow | null
+}
+
 export type HealthState =
   | "healthy"
   | "degraded"
@@ -947,7 +962,14 @@ export interface StrategyPolicy {
   ratio_precision: number
   auto_weight: boolean
   auto_priority: boolean
+  enforce_model_coverage: boolean
   auto_health_failover: boolean
+  auto_allow_half_open_source: boolean
+  auto_allow_unknown_source: boolean
+  auto_allow_degraded_target: boolean
+  auto_allow_half_open_target: boolean
+  auto_allow_unknown_target: boolean
+  auto_min_cost_confidence: "high" | "medium" | "low" | string
   auto_raise_price: boolean
   auto_lower_price: boolean
   cooldown_minutes: number

@@ -160,6 +160,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&NotificationCooldown{},
 		&MonitorLog{},
 		&ExternalAPIClient{},
+		&ExternalAPIIdempotencyRecord{},
 		&EventSequenceCounter{},
 		&EventRecord{},
 		&EventConsumerOffset{},

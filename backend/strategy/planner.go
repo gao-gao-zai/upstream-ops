@@ -162,7 +162,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if minimumCount < 1 {
 			minimumCount = 1
 		}
-		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount)
+		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount, policy.EnforceModelCoverage)
 		selectedRaw := make([]optimizer.Candidate, 0, len(selectedCandidates))
 		candidateByID := map[int64]candidateInfo{}
 		for _, candidate := range candidates {
@@ -194,7 +194,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				healthBlockedReason = candidate.healthBlocked
 			}
 		}
-		if dataBlock := modelCostConfidenceBlock(selectedCandidates, requiredModels); dataBlock != "" {
+		if dataBlock := modelCostConfidenceBlock(selectedCandidates, requiredModels, policy.AutoMinCostConfidence); dataBlock != "" {
 			modelDataBlockedReason = dataBlock
 			healthAutoEligible = false
 			if healthRisk < 3 {
@@ -759,14 +759,14 @@ func candidateBlockedReason(result groupCandidateResult) (string, string) {
 	}
 }
 
-func selectCoveringCandidates(candidates []candidateInfo, required map[string]struct{}, minimumCount int) []candidateInfo {
+func selectCoveringCandidates(candidates []candidateInfo, required map[string]struct{}, minimumCount int, enforceCoverage bool) []candidateInfo {
 	selected := make([]candidateInfo, 0, len(candidates))
 	selectedIDs := map[int64]struct{}{}
 	uncovered := make(map[string]struct{}, len(required))
 	for model := range required {
 		uncovered[model] = struct{}{}
 	}
-	for len(uncovered) > 0 {
+	for enforceCoverage && len(uncovered) > 0 {
 		best := -1
 		bestCoverage := 0
 		for index, candidate := range candidates {
@@ -928,18 +928,28 @@ func routeWeightedCost(routes []simulator.Route) float64 {
 	return total
 }
 
-func modelCostConfidenceBlock(selected []candidateInfo, required map[string]struct{}) string {
+func modelCostConfidenceBlock(selected []candidateInfo, required map[string]struct{}, minimum string) string {
 	for _, model := range sortedModelKeys(required) {
 		for _, candidate := range selected {
 			if _, ok := candidate.supportedModels[model]; !ok {
 				continue
 			}
-			if candidate.modelConfidences[model] != "high" {
-				return fmt.Sprintf("渠道 %s 的模型 %s 成本仍为估算，策略需要人工确认", candidate.channel.Name, model)
+			if !costConfidenceMeets(candidate.modelConfidences[model], minimum) {
+				return fmt.Sprintf("渠道 %s 的模型 %s 成本置信度不足，策略需要人工确认", candidate.channel.Name, model)
 			}
 		}
 	}
 	return ""
+}
+
+func costConfidenceMeets(actual, minimum string) bool {
+	rank := map[string]int{"low": 1, "medium": 2, "high": 3}
+	actualRank, ok := rank[actual]
+	minimumRank, minimumOK := rank[minimum]
+	if !minimumOK {
+		minimumRank = rank["high"]
+	}
+	return ok && actualRank >= minimumRank
 }
 
 func evaluateModelScenarios(routesByModel map[string][]simulator.Route, ratio, hardFloor, maxPrimaryShare float64) ([]map[string]any, *float64, bool) {

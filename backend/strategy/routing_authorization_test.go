@@ -99,14 +99,28 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 			dataWarning:   "部分模型成本由渠道均价估算",
 		},
 		{
-			name:        "failed scenario outranks estimated model cost",
-			policy:      storage.StrategyPolicy{AutoPriority: true},
-			current:     []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
-			proposed:    []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
-			wantRisk:    3,
-			wantReason:  "scenario_failed",
-			wantBlocked: true,
-			dataWarning: "部分模型成本由渠道均价估算",
+			name:     "half open source can be enabled",
+			policy:   storage.StrategyPolicy{AutoHealthFailover: true, AutoAllowHalfOpenSource: true},
+			current:  []routingEndpoint{{ID: 1, Name: "half-open-source", HealthState: halfOpen}},
+			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantAuto: true, wantRisk: 2, wantReason: "health_failover", scenariosPass: true,
+		},
+		{
+			name:     "degraded target can be enabled",
+			policy:   storage.StrategyPolicy{AutoPriority: true, AutoAllowDegradedTarget: true},
+			current:  []routingEndpoint{{ID: 1, Name: "healthy-source", HealthState: healthy}},
+			proposed: []routingEndpoint{{ID: 2, Name: "degraded-target", HealthState: degraded}},
+			wantAuto: true, wantRisk: 2, wantReason: "route_cost_optimization", scenariosPass: true,
+		},
+		{
+			name:          "unknown source remains confirmation unless explicitly enabled",
+			policy:        storage.StrategyPolicy{AutoHealthFailover: true, AutoAllowUnknownSource: true},
+			current:       []routingEndpoint{{ID: 1, Name: "unknown-source", HealthState: unknown}},
+			proposed:      []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
+			wantAuto:      true,
+			wantRisk:      2,
+			wantReason:    "health_failover",
+			scenariosPass: true,
 		},
 	}
 
@@ -133,5 +147,14 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 				t.Fatalf("manual override allowed = %v, want %v", got.manualOverrideAllowed, test.wantManual)
 			}
 		})
+	}
+}
+
+func TestCostConfidenceMeets(t *testing.T) {
+	if !costConfidenceMeets("medium", "low") || !costConfidenceMeets("high", "medium") {
+		t.Fatal("expected higher confidence to satisfy lower threshold")
+	}
+	if costConfidenceMeets("low", "medium") || costConfidenceMeets("", "high") {
+		t.Fatal("expected insufficient confidence to fail threshold")
 	}
 }

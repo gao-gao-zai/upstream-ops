@@ -582,38 +582,45 @@ func (HealthStateTransition) TableName() string { return "health_state_transitio
 // Channel health is read from the health snapshots and acts as a candidate and
 // execution gate; profitability remains an independent hard constraint.
 type StrategyPolicy struct {
-	ID                     uint               `gorm:"primaryKey" json:"id"`
-	Name                   string             `gorm:"size:128;not null" json:"name"`
-	Enabled                bool               `gorm:"not null;default:true" json:"enabled"`
-	Mode                   string             `gorm:"size:16;not null;default:'recommend'" json:"mode"`
-	TargetMargin           float64            `gorm:"not null;default:0.15" json:"target_margin"`
-	BandLow                float64            `gorm:"not null;default:0.13" json:"band_low"`
-	BandHigh               float64            `gorm:"not null;default:0.17" json:"band_high"`
-	HardFloor              float64            `gorm:"not null;default:0.10" json:"hard_floor"`
-	MaxPrimaryShare        float64            `gorm:"not null;default:0.70" json:"max_primary_share"`
-	MinPrimaryChannels     int                `gorm:"not null;default:2" json:"min_primary_channels"`
-	MaxRaisePct            float64            `gorm:"not null;default:0.05" json:"max_raise_pct"`
-	MaxLowerPct            float64            `gorm:"not null;default:0.02" json:"max_lower_pct"`
-	PriceGain              float64            `gorm:"not null;default:0.40" json:"price_gain"`
-	RatioPrecision         int                `gorm:"not null;default:4" json:"ratio_precision"`
-	AutoWeight             bool               `gorm:"not null;default:true" json:"auto_weight"`
-	AutoPriority           bool               `gorm:"not null;default:false" json:"auto_priority"`
-	AutoHealthFailover     bool               `gorm:"not null;default:false" json:"auto_health_failover"`
-	AutoRaisePrice         bool               `gorm:"not null;default:false" json:"auto_raise_price"`
-	AutoLowerPrice         bool               `gorm:"not null;default:false" json:"auto_lower_price"`
-	CooldownMinutes        int                `gorm:"not null;default:30" json:"cooldown_minutes"`
-	EventTriggersJSON      string             `gorm:"type:text;not null" json:"-"`
-	EventTriggers          []string           `gorm:"-" json:"event_triggers"`
-	GroupTargetMarginsJSON string             `gorm:"type:text;not null" json:"-"`
-	GroupTargetMargins     map[string]float64 `gorm:"-" json:"group_target_margins"`
-	GroupBandLowsJSON      string             `gorm:"type:text;not null" json:"-"`
-	GroupBandLows          map[string]float64 `gorm:"-" json:"group_band_lows"`
-	GroupBandHighsJSON     string             `gorm:"type:text;not null" json:"-"`
-	GroupBandHighs         map[string]float64 `gorm:"-" json:"group_band_highs"`
-	EventDebounceSecs      int                `gorm:"not null;default:30" json:"event_debounce_seconds"`
-	Version                int                `gorm:"not null;default:1" json:"version"`
-	CreatedAt              time.Time          `json:"created_at"`
-	UpdatedAt              time.Time          `json:"updated_at"`
+	ID                      uint               `gorm:"primaryKey" json:"id"`
+	Name                    string             `gorm:"size:128;not null" json:"name"`
+	Enabled                 bool               `gorm:"not null;default:true" json:"enabled"`
+	Mode                    string             `gorm:"size:16;not null;default:'recommend'" json:"mode"`
+	TargetMargin            float64            `gorm:"not null;default:0.15" json:"target_margin"`
+	BandLow                 float64            `gorm:"not null;default:0.13" json:"band_low"`
+	BandHigh                float64            `gorm:"not null;default:0.17" json:"band_high"`
+	HardFloor               float64            `gorm:"not null;default:0.10" json:"hard_floor"`
+	MaxPrimaryShare         float64            `gorm:"not null;default:0.70" json:"max_primary_share"`
+	MinPrimaryChannels      int                `gorm:"not null;default:2" json:"min_primary_channels"`
+	MaxRaisePct             float64            `gorm:"not null;default:0.05" json:"max_raise_pct"`
+	MaxLowerPct             float64            `gorm:"not null;default:0.02" json:"max_lower_pct"`
+	PriceGain               float64            `gorm:"not null;default:0.40" json:"price_gain"`
+	RatioPrecision          int                `gorm:"not null;default:4" json:"ratio_precision"`
+	AutoWeight              bool               `gorm:"not null;default:true" json:"auto_weight"`
+	AutoPriority            bool               `gorm:"not null;default:false" json:"auto_priority"`
+	EnforceModelCoverage    bool               `gorm:"not null;default:true" json:"enforce_model_coverage"`
+	AutoHealthFailover      bool               `gorm:"not null;default:false" json:"auto_health_failover"`
+	AutoAllowHalfOpenSource bool               `gorm:"not null;default:false" json:"auto_allow_half_open_source"`
+	AutoAllowUnknownSource  bool               `gorm:"not null;default:false" json:"auto_allow_unknown_source"`
+	AutoAllowDegradedTarget bool               `gorm:"not null;default:false" json:"auto_allow_degraded_target"`
+	AutoAllowHalfOpenTarget bool               `gorm:"not null;default:false" json:"auto_allow_half_open_target"`
+	AutoAllowUnknownTarget  bool               `gorm:"not null;default:false" json:"auto_allow_unknown_target"`
+	AutoMinCostConfidence   string             `gorm:"size:16;not null;default:'high'" json:"auto_min_cost_confidence"`
+	AutoRaisePrice          bool               `gorm:"not null;default:false" json:"auto_raise_price"`
+	AutoLowerPrice          bool               `gorm:"not null;default:false" json:"auto_lower_price"`
+	CooldownMinutes         int                `gorm:"not null;default:30" json:"cooldown_minutes"`
+	EventTriggersJSON       string             `gorm:"type:text;not null" json:"-"`
+	EventTriggers           []string           `gorm:"-" json:"event_triggers"`
+	GroupTargetMarginsJSON  string             `gorm:"type:text;not null" json:"-"`
+	GroupTargetMargins      map[string]float64 `gorm:"-" json:"group_target_margins"`
+	GroupBandLowsJSON       string             `gorm:"type:text;not null" json:"-"`
+	GroupBandLows           map[string]float64 `gorm:"-" json:"group_band_lows"`
+	GroupBandHighsJSON      string             `gorm:"type:text;not null" json:"-"`
+	GroupBandHighs          map[string]float64 `gorm:"-" json:"group_band_highs"`
+	EventDebounceSecs       int                `gorm:"not null;default:30" json:"event_debounce_seconds"`
+	Version                 int                `gorm:"not null;default:1" json:"version"`
+	CreatedAt               time.Time          `json:"created_at"`
+	UpdatedAt               time.Time          `json:"updated_at"`
 }
 
 func (StrategyPolicy) TableName() string { return "strategy_policies" }

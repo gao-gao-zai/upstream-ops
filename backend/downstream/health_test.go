@@ -1,9 +1,47 @@
 package downstream
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 )
+
+func TestHealthLogsByTypeReturnsFetchedPagesOnTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("p"))
+		if page > 1 {
+			<-r.Context().Done()
+			return
+		}
+		items := make([]map[string]any, 100)
+		for i := range items {
+			items[i] = map[string]any{
+				"id": i + 1, "type": 2, "created_at": time.Now().Unix(),
+				"channel": 11, "model_name": "gpt-test",
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"data":    map[string]any{"items": items, "total": 101},
+		})
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	svc := &Service{http: server.Client()}
+	logs, err := svc.healthLogsByType(ctx, server.URL, "1", "token", 2, time.Now().Add(-time.Hour), time.Now())
+	if err == nil {
+		t.Fatal("expected page 2 timeout")
+	}
+	if len(logs) != 100 {
+		t.Fatalf("fetched logs = %d, want 100 successful page items", len(logs))
+	}
+}
 
 func TestHealthLogDurationParsing(t *testing.T) {
 	if got := rawDurationMS(json.RawMessage(`1.25`), true); got == nil || *got != 1250 {

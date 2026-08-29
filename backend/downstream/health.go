@@ -31,23 +31,36 @@ type HealthLog struct {
 
 var statusCodePattern = regexp.MustCompile(`(?i)(?:status_code|status|http)[=: ]+(\d{3})`)
 
+const healthLogPageTimeout = 20 * time.Second
+
 // HealthLogs returns request success and failure logs from the downstream NewAPI.
 // NewAPI installations differ in the fields stored in "other", so duration and
 // request identifiers are decoded defensively and remain nullable when absent.
 func (s *Service) HealthLogs(ctx context.Context, start, end time.Time) ([]HealthLog, error) {
-	item, token, err := s.credentials()
+	logs, _, err := s.HealthLogsPartial(ctx, start, end)
 	if err != nil {
 		return nil, err
+	}
+	return logs, nil
+}
+
+// HealthLogsPartial returns all pages fetched before an error together with
+// whether both log types were completely paginated. Callers can persist the
+// returned prefix and retry the remaining pages on the next collection run.
+func (s *Service) HealthLogsPartial(ctx context.Context, start, end time.Time) ([]HealthLog, bool, error) {
+	item, token, err := s.credentials()
+	if err != nil {
+		return nil, false, err
 	}
 	logs := make([]HealthLog, 0)
 	for _, logType := range []int{2, 5} {
 		items, err := s.healthLogsByType(ctx, item.SiteURL, item.UserID, token, logType, start, end)
 		if err != nil {
-			return nil, err
+			return append(logs, items...), false, err
 		}
 		logs = append(logs, items...)
 	}
-	return logs, nil
+	return logs, true, nil
 }
 
 func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token string, logType int, start, end time.Time) ([]HealthLog, error) {
@@ -60,9 +73,11 @@ func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token s
 		query.Set("type", strconv.Itoa(logType))
 		query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
 		query.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
-		body, err := s.marginLogPage(ctx, siteURL+"/api/log/?"+query.Encode(), userID, token)
+		pageCtx, cancel := context.WithTimeout(ctx, healthLogPageTimeout)
+		body, err := s.marginLogPage(pageCtx, siteURL+"/api/log/?"+query.Encode(), userID, token)
+		cancel()
 		if err != nil {
-			return nil, fmt.Errorf("读取下游健康日志失败: %w", err)
+			return logs, fmt.Errorf("读取下游健康日志失败: %w", err)
 		}
 		var response struct {
 			Data struct {
@@ -85,7 +100,7 @@ func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token s
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, fmt.Errorf("解析下游健康日志失败: %w", err)
+			return logs, fmt.Errorf("解析下游健康日志失败: %w", err)
 		}
 		for _, raw := range response.Data.Items {
 			other := decodeLogOther(raw.Other)
@@ -117,7 +132,7 @@ func (s *Service) healthLogsByType(ctx context.Context, siteURL, userID, token s
 			break
 		}
 		if err := waitMarginLogPage(ctx, time.Second); err != nil {
-			return nil, err
+			return logs, err
 		}
 	}
 	return logs, nil

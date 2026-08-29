@@ -35,6 +35,10 @@ type downstreamSource interface {
 	HealthLogs(ctx context.Context, start, end time.Time) ([]downstream.HealthLog, error)
 }
 
+type partialHealthLogSource interface {
+	HealthLogsPartial(ctx context.Context, start, end time.Time) ([]downstream.HealthLog, bool, error)
+}
+
 type upstreamUsageSource interface {
 	GetMarginUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error)
 	ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error)
@@ -166,8 +170,8 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 		return err
 	}
 	start = resolveCollectionStart(start, collectTargets, now, force)
-	logs, err := s.downstream.HealthLogs(ctx, start, now)
-	if err != nil {
+	logs, complete, err := s.healthLogs(ctx, start, now)
+	if err != nil && len(logs) == 0 {
 		return err
 	}
 	observations := make([]storage.HealthObservation, 0, len(logs))
@@ -182,9 +186,11 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
-	dueIDs := storage.SortedTargetIDs(collectTargets)
-	if err := s.repo.MarkTargetsCollected(dueIDs, now); err != nil {
-		return err
+	if complete {
+		dueIDs := storage.SortedTargetIDs(collectTargets)
+		if err := s.repo.MarkTargetsCollected(dueIDs, now); err != nil {
+			return err
+		}
 	}
 	if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
 		s.log.Warn("health upstream reconciliation failed", "err", err)
@@ -197,9 +203,23 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 	}
 	s.publish(ctx, eventbus.Event{
 		Type: "health.collect.completed", Source: "health", Summary: "渠道健康采集完成",
-		Data: map[string]any{"channels": len(collectTargets), "remote_logs": len(logs), "inserted": inserted},
+		Data: map[string]any{"channels": len(collectTargets), "remote_logs": len(logs), "inserted": inserted, "complete": complete},
 	})
+	if err != nil {
+		if s.log != nil {
+			s.log.Warn("health collect partially completed", "logs", len(logs), "err", err)
+		}
+		return nil
+	}
 	return nil
+}
+
+func (s *Service) healthLogs(ctx context.Context, start, end time.Time) ([]downstream.HealthLog, bool, error) {
+	if source, ok := s.downstream.(partialHealthLogSource); ok {
+		return source.HealthLogsPartial(ctx, start, end)
+	}
+	logs, err := s.downstream.HealthLogs(ctx, start, end)
+	return logs, err == nil, err
 }
 
 func resolveCollectionStart(start time.Time, targets []storage.HealthTarget, now time.Time, force bool) time.Time {

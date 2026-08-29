@@ -73,7 +73,7 @@ func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routin
 		proposedIDs := make(map[int64]struct{}, len(group.ProposedPrimary))
 		for _, channel := range group.ProposedPrimary {
 			proposedIDs[channel.ID] = struct{}{}
-			if channel.HealthState != storage.HealthStateHealthy {
+			if channel.HealthState != storage.HealthStateHealthy && !allowedAutomaticTargetHealth(policy, channel.HealthState) {
 				hasUnsafeTarget = true
 				if channel.HealthState == storage.HealthStateUnknown && unknownChannel == "" {
 					unknownChannel = channel.Name
@@ -87,10 +87,20 @@ func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routin
 			switch channel.HealthState {
 			case storage.HealthStateDegraded, storage.HealthStateOpen, storage.HealthStateManualOff:
 				hasHealthFailover = true
-			case storage.HealthStateHalfOpen, storage.HealthStateUnknown:
-				hasUncertainSource = true
-				if channel.HealthState == storage.HealthStateUnknown && unknownChannel == "" {
-					unknownChannel = channel.Name
+			case storage.HealthStateHalfOpen:
+				if !policy.AutoAllowHalfOpenSource {
+					hasUncertainSource = true
+				} else {
+					hasHealthFailover = true
+				}
+			case storage.HealthStateUnknown:
+				if !policy.AutoAllowUnknownSource {
+					hasUncertainSource = true
+					if unknownChannel == "" {
+						unknownChannel = channel.Name
+					}
+				} else {
+					hasHealthFailover = true
 				}
 			}
 		}
@@ -139,6 +149,18 @@ func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routin
 	}
 }
 
+func allowedAutomaticTargetHealth(policy storage.StrategyPolicy, state storage.HealthState) bool {
+	switch state {
+	case storage.HealthStateDegraded:
+		return policy.AutoAllowDegradedTarget
+	case storage.HealthStateHalfOpen:
+		return policy.AutoAllowHalfOpenTarget
+	case storage.HealthStateUnknown:
+		return policy.AutoAllowUnknownTarget
+	default:
+		return false
+	}
+}
 func changedInt(before, after *int) bool {
 	return before != nil && after != nil && *before != *after
 }

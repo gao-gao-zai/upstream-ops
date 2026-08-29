@@ -142,7 +142,7 @@ export function ExternalAPIClientsPanel() {
             外部 API 客户端
           </div>
           <p className="max-w-3xl text-sm leading-6 text-muted-foreground">
-            为外部程序创建独立机器凭据，可调用只读 REST API 或通过{" "}
+            为外部程序创建独立机器凭据，可调用业务 REST API 或通过{" "}
             <code className="rounded bg-muted px-1 py-0.5 text-xs">
               /v1/events/ws
             </code>{" "}
@@ -368,7 +368,7 @@ function ExternalClientFormDialog({
   const [form, setForm] = useState<FormState>(() =>
     initialForm(
       client,
-      scopeDefinitions.map((definition) => definition.scope),
+      defaultExternalScopes,
     ),
   )
   const [submitting, setSubmitting] = useState(false)
@@ -380,7 +380,7 @@ function ExternalClientFormDialog({
       setForm(
         initialForm(
           client,
-          scopeDefinitions.map((definition) => definition.scope),
+          defaultExternalScopes,
         ),
       )
       setError(null)
@@ -586,9 +586,44 @@ const defaultScopeDefinitions = [
     description: "通过 WebSocket 订阅事件",
   },
   {
+    scope: "channels:read",
+    name: "渠道只读",
+    description: "读取渠道配置和运行状态",
+  },
+  {
+    scope: "channels:manage",
+    name: "渠道管理",
+    description: "创建、修改、删除和启停渠道",
+  },
+  {
+    scope: "channels:operate",
+    name: "渠道操作",
+    description: "执行登录测试、同步、刷新、兑换、充值和订阅",
+  },
+  {
+    scope: "channels:credentials:read",
+    name: "渠道凭据只读",
+    description: "读取渠道 API Key 元数据",
+  },
+  {
+    scope: "channels:credentials:write",
+    name: "渠道凭据管理",
+    description: "创建、修改、删除或一次性揭示渠道 API Key",
+  },
+  {
     scope: "downstream:read",
     name: "下游只读",
     description: "读取下游实例和渠道绑定信息",
+  },
+  {
+    scope: "downstream:manage",
+    name: "下游管理",
+    description: "修改或删除下游配置",
+  },
+  {
+    scope: "bindings:manage",
+    name: "绑定管理",
+    description: "创建、修改和删除上下游渠道绑定",
   },
   {
     scope: "rates:read",
@@ -596,10 +631,94 @@ const defaultScopeDefinitions = [
     description: "读取倍率分组和倍率变化历史",
   },
   {
+    scope: "health:manage",
+    name: "健康管理",
+    description: "修改健康监控目标、设置和探测计划",
+  },
+  {
+    scope: "health:operate",
+    name: "健康操作",
+    description: "立即执行健康采集和探测用量采集",
+  },
+  {
+    scope: "strategy:read",
+    name: "策略只读",
+    description: "读取策略、计划和执行记录",
+  },
+  {
+    scope: "strategy:manage",
+    name: "策略管理",
+    description: "修改策略并审批或拒绝计划",
+  },
+  {
+    scope: "strategy:execute",
+    name: "策略执行",
+    description: "执行策略计划或单个动作",
+  },
+  {
+    scope: "notifications:read",
+    name: "通知只读",
+    description: "读取通知日志和渠道元数据",
+  },
+  {
+    scope: "notifications:manage",
+    name: "通知管理",
+    description: "管理通知渠道并执行测试",
+  },
+  {
+    scope: "captcha:manage",
+    name: "验证码管理",
+    description: "管理验证码服务配置和余额刷新",
+  },
+  {
+    scope: "margins:read",
+    name: "毛利只读",
+    description: "读取毛利汇总、趋势和明细",
+  },
+  {
+    scope: "margins:operate",
+    name: "毛利操作",
+    description: "刷新或清算毛利数据",
+  },
+  {
+    scope: "dashboard:read",
+    name: "仪表盘只读",
+    description: "读取仪表盘汇总和趋势",
+  },
+  {
+    scope: "logs:read",
+    name: "日志只读",
+    description: "读取监控日志",
+  },
+  {
+    scope: "settings:read",
+    name: "设置只读",
+    description: "读取脱敏后的运行设置",
+  },
+  {
+    scope: "settings:manage",
+    name: "设置管理",
+    description: "修改允许外部管理的运行设置",
+  },
+  {
     scope: "health:read",
     name: "健康只读",
     description: "读取渠道健康概览、趋势和探测消费",
   },
+]
+
+const defaultExternalScopes = [
+  "events:subscribe",
+  "channels:read",
+  "downstream:read",
+  "rates:read",
+  "health:read",
+  "strategy:read",
+  "margins:read",
+  "dashboard:read",
+  "logs:read",
+  "notifications:read",
+  "settings:read",
 ]
 
 function SecretDialog({

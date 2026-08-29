@@ -9,6 +9,7 @@ import type {
   CaptchaConfig,
   Channel,
   ChannelPage,
+  ChannelSubscriptionUsageInfo,
   CostTrendPoint,
   DashboardSummary,
   Downstream,
@@ -35,6 +36,7 @@ import type {
   StrategyExecution,
   StrategyOverview,
   StrategyPlanSummary,
+  SubscriptionQuotaSummary,
   UpstreamAnnouncementPage,
 } from "@/lib/api-types"
 
@@ -162,6 +164,68 @@ export function useDownstream() {
 
 export function useDownstreamSummary(enabled: boolean, days = 1) {
   return useApi<DownstreamSummary>(enabled ? `/downstream/summary?days=${days}` : null)
+}
+
+export function useSubscriptionQuotaSummary() {
+  const channels = useChannels()
+  const [data, setData] = useState<SubscriptionQuotaSummary | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const refreshTick = useRefreshTick()
+
+  useEffect(() => {
+    const supported = (channels.data ?? []).filter((channel) => channel.type === "sub2api" && channel.subscription_enabled)
+    if (!channels.data) return
+    if (!supported.length) {
+      setData({ subscription_count: 0, channels: 0, daily: null, weekly: null, monthly: null })
+      setLoading(false)
+      return
+    }
+
+    let cancelled = false
+    setLoading(true)
+    setError(null)
+    Promise.all(
+      supported.map((channel) => fetchShared<ChannelSubscriptionUsageInfo>(
+        `/channels/${channel.id}/subscription-usage`,
+        cacheKey(`/channels/${channel.id}/subscription-usage`, refreshTick, 0),
+      )),
+    ).then((results) => {
+      if (cancelled) return
+      const windows = ["daily", "weekly", "monthly"] as const
+      const totals = Object.fromEntries(windows.map((key) => [key, null])) as Record<typeof windows[number], SubscriptionQuotaSummary["daily"]>
+      let subscriptionCount = 0
+      for (const result of results) {
+        subscriptionCount += result.items.length
+        for (const key of windows) {
+          for (const item of result.items) {
+            const window = item[key]
+            if (!window || window.limit_usd <= 0) continue
+            const current = totals[key]
+            totals[key] = {
+              limit_usd: (current?.limit_usd ?? 0) + window.limit_usd,
+              used_usd: (current?.used_usd ?? 0) + window.used_usd,
+              remaining_usd: (current?.remaining_usd ?? 0) + window.remaining_usd,
+              remaining_percent: 0,
+            }
+          }
+          if (totals[key]) {
+            totals[key]!.remaining_percent = totals[key]!.limit_usd > 0
+              ? totals[key]!.remaining_usd / totals[key]!.limit_usd * 100
+              : 0
+          }
+        }
+      }
+      setData({ subscription_count: subscriptionCount, channels: supported.length, ...totals })
+    }).catch((e: Error) => {
+      if (!cancelled) setError(e.message || "加载订阅额度失败")
+    }).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [channels.data, refreshTick])
+
+  return { data, loading: channels.loading || loading, error: channels.error || error }
 }
 
 export function useHealthOverview(window: string) {

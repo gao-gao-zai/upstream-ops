@@ -10,7 +10,7 @@
 #   或在 docker-compose 里写 context: .
 
 # ---------- Stage 1: 前端 ----------
-FROM node:20-alpine AS frontend-builder
+FROM mirror.gcr.io/library/node:20-alpine AS frontend-builder
 WORKDIR /web
 
 # pnpm-workspace.yaml 用了 allowBuilds: 这种 pnpm 10.4+ 才支持的字段，
@@ -30,7 +30,7 @@ COPY frontend/ ./
 RUN pnpm build
 
 # ---------- Stage 2: 后端 ----------
-FROM golang:1.23-alpine AS go-builder
+FROM docker.m.daocloud.io/library/golang:1.23-alpine AS go-builder
 WORKDIR /src
 
 # 先 go.mod / go.sum 走缓存
@@ -54,7 +54,7 @@ RUN --mount=type=cache,id=upstream-ops-go-build,target=/root/.cache/go-build \
         ./cmd/server
 
 # ---------- Stage 3: 运行时 ----------
-FROM alpine:3.20
+FROM mirror.gcr.io/library/alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata wget && \
     mkdir -p /app/data
 WORKDIR /app
