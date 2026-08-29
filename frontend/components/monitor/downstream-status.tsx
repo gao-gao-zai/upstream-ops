@@ -134,7 +134,13 @@ export function DownstreamStatus() {
                     <div key={key} className="flex items-center justify-between gap-2 tabular-nums">
                       <span className="text-muted-foreground">{labels[key]}</span>
                       <span className="truncate text-right font-medium text-foreground">
-                        {value ? `${money(value.remaining_usd)} / ${money(value.limit_usd)}` : subscriptionQuota.loading ? "统计中" : "不限 / —"}
+                        {value
+                          ? value.unlimited
+                            ? value.limit_usd > 0
+                              ? `包含不限额 · ${money(value.remaining_usd)} / ${money(value.limit_usd)}`
+                              : "不限额"
+                            : `${money(value.remaining_usd)} / ${money(value.limit_usd)}`
+                          : subscriptionQuota.loading ? "统计中" : "不限 / —"}
                       </span>
                     </div>
                   )

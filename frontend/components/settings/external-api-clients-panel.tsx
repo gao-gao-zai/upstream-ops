@@ -385,7 +385,7 @@ function ExternalClientFormDialog({
       )
       setError(null)
     }
-  }, [open, client, scopeDefinitions])
+  }, [open, client])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

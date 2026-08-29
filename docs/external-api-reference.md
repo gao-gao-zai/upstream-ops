@@ -22,10 +22,10 @@ Accept: application/json
 成功响应：
 
 ```json
-{"data": {}, "meta": {"request_id": "..."}}
+{"data": {}}
 ```
 
-列表通常在 `data.items` 中返回，并可能包含 `total`、`page`、`page_size`、`pages`。错误响应：
+请求链路 ID 通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回。列表通常在 `data.items` 中返回，并可能包含 `total`、`page`、`page_size`、`pages`。错误响应：
 
 ```json
 {

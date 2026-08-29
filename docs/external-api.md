@@ -160,8 +160,7 @@ WebUI 可以为每个客户端选择 scope。新建客户端默认只有事件�
 Authorization: Bearer uoe_<key_id>_<secret>
 ```
 
-成功响应统一使用 `{"data": ..., "meta": ...}`。写操作必须携带
-`Idempotency-Key`，相同客户端、相同 Key 和相同请求体会重放第一次响应。
+成功响应使用 `{"data": ...}` 包装；服务端通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回请求链路 ID。错误响应包含顶层 `request_id`。写操作必须携带 `Idempotency-Key`，相同客户端、相同 Key、方法、路径、查询参数和请求体会重放第一次响应。
 外部 API 不接受 WebUI 登录 Token。
 
 ### 6.1 渠道
@@ -172,6 +171,8 @@ POST   /v1/channels
 GET    /v1/channels/{id}
 PUT    /v1/channels/{id}
 DELETE /v1/channels/{id}
+POST   /v1/channels/sync-all
+POST   /v1/channels/{id}/clear-login-info
 POST   /v1/channels/{id}/enable
 POST   /v1/channels/{id}/disable
 POST   /v1/channels/{id}/test-login
@@ -254,7 +255,7 @@ DELETE /v1/downstream/channels/{channel_id}/binding
 notifications、proxy 的非凭据字段和 upstream；认证配置、数据库、加密主密钥、
 外部 API 监听配置及代理密码不会通过外部接口读取或修改。
 
-### 6.1 下游实例
+### 6.6 下游实例
 
 ```text
 GET /v1/downstream
@@ -263,7 +264,7 @@ GET /v1/downstream
 需要 `downstream:read`。未配置下游实例时返回 `{"data": null}`。响应只包含展示
 状态所需字段，不返回站点地址、用户 ID、访问令牌或排除用户配置。
 
-### 6.2 下游渠道及绑定
+### 6.7 下游渠道及绑定
 
 ```text
 GET /v1/downstream/channels
@@ -273,7 +274,7 @@ GET /v1/downstream/channels
 信息。绑定信息包含上游渠道、上游 Key 元数据和倍率覆写状态，但不包含上游 Key
 明文。
 
-### 6.3 倍率分组
+### 6.8 倍率分组
 
 ```text
 GET /v1/rate-groups?scope=bound
@@ -282,7 +283,7 @@ GET /v1/rate-groups?scope=bound
 需要 `rates:read`。`scope` 支持 `all`、`with_key`、`bound`，默认是 `all`。
 `bound` 只返回已经绑定到下游的上游倍率分组。
 
-### 6.4 倍率变化历史
+### 6.9 倍率变化历史
 
 ```text
 GET /v1/rate-changes?scope=bound&page=1&page_size=50&channel_id=7
@@ -303,7 +304,7 @@ GET /v1/rate-changes?scope=bound&page=1&page_size=50&channel_id=7
 }
 ```
 
-### 6.5 健康概览
+### 6.10 健康概览
 
 ```text
 GET /v1/health/overview?window=24h
@@ -344,7 +345,7 @@ Connection: Upgrade
 
 ## 8. 订阅事件
 
-### 7.1 订阅全部事件
+### 8.1 订阅全部事件
 
 ```json
 {
@@ -355,7 +356,7 @@ Connection: Upgrade
 
 `*` 会匹配当前所有事件以及系统后续新增的事件类型。
 
-### 7.2 按事件前缀订阅
+### 8.2 按事件前缀订阅
 
 ```json
 {
@@ -377,7 +378,7 @@ Connection: Upgrade
 
 只允许在规则末尾使用 `*`。
 
-### 7.3 使用其他过滤条件
+### 8.3 使用其他过滤条件
 
 ```json
 {
@@ -409,7 +410,7 @@ Connection: Upgrade
 
 ## 9. 服务端消息
 
-### 8.1 订阅确认
+### 9.1 订阅确认
 
 ```json
 {
@@ -424,7 +425,7 @@ Connection: Upgrade
 `high_watermark` 是建立可靠实时流时的事件高水位。服务端会先补发
 `after_sequence` 到该高水位之间的事件，再发送实时事件。
 
-### 8.2 事件消息
+### 9.2 事件消息
 
 ```json
 {
@@ -462,7 +463,7 @@ Connection: Upgrade
 
 外部 DTO 不包含 Actor、IP、Trace、Correlation、Causation 和内部 Visibility。
 
-### 8.3 心跳
+### 9.3 心跳
 
 ```json
 {

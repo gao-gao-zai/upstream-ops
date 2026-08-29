@@ -531,6 +531,7 @@ export interface SubscriptionQuotaSummaryWindow {
   used_usd: number
   remaining_usd: number
   remaining_percent: number
+  unlimited: boolean
 }
 
 export interface SubscriptionQuotaSummary {

@@ -63,16 +63,15 @@ curl --fail-with-body \
   http://127.0.0.1:8420/v1/dashboard/summary
 ```
 
-成功响应使用统一包装：
+成功响应使用统一 `data` 包装：
 
 ```json
 {
-  "data": {"...": "..."},
-  "meta": {"request_id": "..."}
+  "data": {"...": "..."}
 }
 ```
 
-响应头还会返回 `X-Request-ID` 和 `X-Trace-ID`。可以自行传入同名请求头，便于在自动化系统中关联日志。
+响应头还会返回 `X-Request-ID` 和 `X-Trace-ID`。错误响应会包含顶层 `request_id`。可以自行传入同名请求头，便于在自动化系统中关联日志。
 
 ## 4. 第一个写请求
 

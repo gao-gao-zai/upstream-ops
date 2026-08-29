@@ -194,27 +194,43 @@ export function useSubscriptionQuotaSummary() {
       if (cancelled) return
       const windows = ["daily", "weekly", "monthly"] as const
       const totals = Object.fromEntries(windows.map((key) => [key, null])) as Record<typeof windows[number], SubscriptionQuotaSummary["daily"]>
+      const unlimited = Object.fromEntries(windows.map((key) => [key, false])) as Record<typeof windows[number], boolean>
       let subscriptionCount = 0
       for (const result of results) {
         subscriptionCount += result.items.length
         for (const key of windows) {
           for (const item of result.items) {
             const window = item[key]
-            if (!window || window.limit_usd <= 0) continue
+            if (!window || window.limit_usd <= 0) {
+              unlimited[key] = true
+              continue
+            }
             const current = totals[key]
             totals[key] = {
               limit_usd: (current?.limit_usd ?? 0) + window.limit_usd,
               used_usd: (current?.used_usd ?? 0) + window.used_usd,
               remaining_usd: (current?.remaining_usd ?? 0) + window.remaining_usd,
               remaining_percent: 0,
+              unlimited: current?.unlimited ?? false,
             }
           }
-          if (totals[key]) {
-            totals[key]!.remaining_percent = totals[key]!.limit_usd > 0
-              ? totals[key]!.remaining_usd / totals[key]!.limit_usd * 100
-              : 0
-          }
         }
+      }
+      for (const key of windows) {
+        const current = totals[key]
+        if (!current && !unlimited[key]) continue
+        const value = current ?? {
+          limit_usd: 0,
+          used_usd: 0,
+          remaining_usd: 0,
+          remaining_percent: 0,
+          unlimited: false,
+        }
+        value.unlimited = unlimited[key]
+        value.remaining_percent = value.limit_usd > 0
+          ? value.remaining_usd / value.limit_usd * 100
+          : 0
+        totals[key] = value
       }
       setData({ subscription_count: subscriptionCount, channels: supported.length, ...totals })
     }).catch((e: Error) => {
