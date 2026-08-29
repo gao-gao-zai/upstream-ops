@@ -15,7 +15,7 @@ Accept: application/json
 
 发送 JSON 时增加 `Content-Type: application/json`。可选的 `X-Request-ID` 和 `X-Trace-ID` 会原样用于链路关联；服务端始终在响应头返回这两个 ID。
 
-所有 `POST`、`PUT`、`DELETE` 必须携带 `Idempotency-Key`。服务端保留 24 小时结果，幂等键按“客户端 + 方法 + 路径 + 查询参数 + 请求体”隔离。
+所有 `POST`、`PUT`、`DELETE` 必须携带 `Idempotency-Key`。服务端保留 24 小时结果，幂等键按“客户端 + 方法 + 路径 + 查询参数 + 请求体”隔离。相同 Key 用于其他请求会得到 `409 idempotency_key_reused`，处理中会得到 `409 idempotency_in_progress`；完成后的响应（包括 5xx）也会被保存并重放。
 
 ### 响应格式
 

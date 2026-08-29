@@ -649,8 +649,9 @@ X-Trace-ID: automation-trace-001
 ```
 
 所有 `POST`、`PUT`、`DELETE` 请求都必须带 `Idempotency-Key`。服务端保留 24 小时的
-结果；同一 Key 复用到不同方法、路径或请求体时返回 `409 idempotency_key_reused`，
-相同请求正在执行时返回 `409 idempotency_in_progress`。
+结果；幂等键按客户端、方法、路径、查询参数和请求体隔离。相同 Key 用于不同请求时返回
+`409 idempotency_key_reused`，相同请求正在执行时返回 `409 idempotency_in_progress`；请求
+完成后的响应（包括 5xx）会被保存并重放，避免远程副作用结果未知时因重试造成重复操作。
 
 外部响应使用独立 DTO 和字段投影。密码、Cookie、Token、代理凭据、通知配置、
 登录附加参数和 API Key 默认不会出现在响应中；事件 `data` 也经过目录投影。

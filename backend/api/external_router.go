@@ -307,10 +307,8 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 		if len(body) == 0 {
 			if idempotency != nil && d != nil && d.DB != nil {
 				idempotency.Status = buffered.statusOr(http.StatusOK)
-				if idempotency.Status >= http.StatusInternalServerError {
-					_ = storage.DeleteExternalAPIIdempotency(d.DB, idempotency)
-				} else {
-					_ = storage.UpdateExternalAPIIdempotency(d.DB, idempotency)
+				if err := storage.UpdateExternalAPIIdempotency(d.DB, idempotency); err != nil && d.Log != nil {
+					d.Log.Warn("update external API idempotency record failed", "err", err)
 				}
 			}
 			if buffered.wrote {
@@ -323,10 +321,8 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 			if idempotency != nil && d != nil && d.DB != nil {
 				idempotency.Status = buffered.statusOr(http.StatusOK)
 				idempotency.ResponseBody = string(body)
-				if idempotency.Status >= http.StatusInternalServerError {
-					_ = storage.DeleteExternalAPIIdempotency(d.DB, idempotency)
-				} else {
-					_ = storage.UpdateExternalAPIIdempotency(d.DB, idempotency)
+				if err := storage.UpdateExternalAPIIdempotency(d.DB, idempotency); err != nil && d.Log != nil {
+					d.Log.Warn("update external API idempotency record failed", "err", err)
 				}
 			}
 			original.WriteHeader(buffered.statusOr(http.StatusOK))
@@ -348,14 +344,12 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 			_, _ = original.Write([]byte(`{"error":{"code":"serialization_error","message":"响应序列化失败"}}`))
 			return
 		}
-		if idempotency != nil && d != nil && d.DB != nil && buffered.statusOr(http.StatusOK) < http.StatusInternalServerError {
+		if idempotency != nil && d != nil && d.DB != nil {
 			idempotency.Status = buffered.statusOr(http.StatusOK)
 			idempotency.ResponseBody = string(encoded)
 			if err := storage.UpdateExternalAPIIdempotency(d.DB, idempotency); err != nil && d.Log != nil {
 				d.Log.Warn("update external API idempotency record failed", "err", err)
 			}
-		} else if idempotency != nil && d != nil && d.DB != nil {
-			_ = storage.DeleteExternalAPIIdempotency(d.DB, idempotency)
 		}
 		original.Header().Set("Content-Type", "application/json; charset=utf-8")
 		original.WriteHeader(buffered.statusOr(http.StatusOK))

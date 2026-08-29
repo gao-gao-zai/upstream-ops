@@ -85,7 +85,7 @@ curl --fail-with-body -X POST \
   http://127.0.0.1:8420/v1/channels/12/refresh-balance
 ```
 
-相同客户端在 24 小时内使用相同幂等键、方法、路径、查询参数和请求体，会重放第一次响应；把同一个键用于其他请求会得到 `409 idempotency_key_reused`。请求正在执行时会得到 `409 idempotency_in_progress`。
+相同客户端在 24 小时内使用相同幂等键、方法、路径、查询参数和请求体，会重放第一次响应；把同一个键用于其他请求会得到 `409 idempotency_key_reused`。请求正在执行时会得到 `409 idempotency_in_progress`；请求完成后的响应（包括 5xx）也会被保存并重放，请先核对业务状态再决定是否使用新幂等键重试。
 
 ## 5. 订阅事件
 

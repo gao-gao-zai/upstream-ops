@@ -124,6 +124,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := ensureRateSnapshotIndexes(db); err != nil {
 		return err
 	}
+	if err := prepareExternalAPIIdempotencyIndex(db); err != nil {
+		return fmt.Errorf("prepare external API idempotency index: %w", err)
+	}
 	if err := db.AutoMigrate(
 		&Channel{},
 		&AuthSession{},
@@ -173,6 +176,9 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	if err := migrateHealthProbePlans(db); err != nil {
 		return err
+	}
+	if err := backfillExternalAPIIdempotencyKeyHashes(db); err != nil {
+		return fmt.Errorf("backfill external API idempotency key hashes: %w", err)
 	}
 	return backfillInitialRatios(db)
 }

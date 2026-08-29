@@ -126,6 +126,50 @@ func TestExternalRouterHasIndependentAuthScopeAndRedaction(t *testing.T) {
 	}
 }
 
+func TestExternalResponseReplaysServerErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "server-error.db")})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := storage.AutoMigrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	client := &externalapi.AuthorizedClient{Client: &storage.ExternalAPIClient{ID: 1}}
+	calls := 0
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(externalAuthorizedClientKey, client)
+		c.Next()
+	}, externalResponseMiddleware(&Deps{DB: db, Log: log}))
+	router.POST("/test", func(c *gin.Context) {
+		calls++
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "remote operation outcome is unknown"})
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(`{}`))
+	request.Header.Set("Idempotency-Key", "server-error-1")
+	first := httptest.NewRecorder()
+	router.ServeHTTP(first, request)
+	request = httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(`{}`))
+	request.Header.Set("Idempotency-Key", "server-error-1")
+	second := httptest.NewRecorder()
+	router.ServeHTTP(second, request)
+	if first.Code != http.StatusInternalServerError || second.Code != first.Code || second.Body.String() != first.Body.String() || second.Header().Get("X-Idempotent-Replay") != "true" {
+		t.Fatalf("server error replay mismatch: first=%d/%s second=%d/%s replay=%q", first.Code, first.Body.String(), second.Code, second.Body.String(), second.Header().Get("X-Idempotent-Replay"))
+	}
+	if calls != 1 {
+		t.Fatalf("server error handler calls=%d, want 1", calls)
+	}
+}
+
 func TestExternalResponseRedactsSensitiveValues(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	value := sanitizeExternalValue(map[string]any{
