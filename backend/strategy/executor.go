@@ -127,6 +127,28 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 		return nil, err
 	}
 	executable := selection.actions
+	hasRatioAction := false
+	for _, action := range executable {
+		if action.ActionType == "set_group_ratio" {
+			hasRatioAction = true
+			break
+		}
+	}
+	if automatic && hasRatioAction {
+		policy, policyErr := s.repo.Policy()
+		if policyErr != nil {
+			return nil, policyErr
+		}
+		summary := decodeMap(plan.SummaryJSON)
+		plannedVersion, ok := numberInt(summary["policy_version"])
+		if !ok || plannedVersion != policy.Version {
+			_ = s.repo.UpdatePlanStatus(planID, "superseded", "策略配置已变化")
+			return nil, errors.New("策略配置已变化，请重新生成建议")
+		}
+		if gateErr := s.validateAutomaticRatioActions(executable, *policy, time.Now()); gateErr != nil {
+			return nil, gateErr
+		}
+	}
 	if err := s.validateExecutionScenarios(planID, executable); err != nil {
 		return nil, err
 	}
@@ -265,6 +287,37 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 		Data:          map[string]any{"run_id": run.ID, "plan_id": planID, "action_count": len(applied), "status": run.Status},
 	})
 	return s.Execution(run.ID)
+}
+
+func (s *Service) validateAutomaticRatioActions(actions []storage.RecommendationAction, policy storage.StrategyPolicy, now time.Time) error {
+	for _, action := range actions {
+		if action.ActionType != "set_group_ratio" {
+			continue
+		}
+		before, beforeOK := numberFloat(decodeMap(action.BeforeJSON)["ratio"])
+		after, afterOK := numberFloat(decodeMap(action.AfterJSON)["ratio"])
+		if !beforeOK || !afterOK || before <= 0 || after <= 0 {
+			return fmt.Errorf("倍率动作 %d 参数无效", action.ID)
+		}
+		direction := "lower"
+		if after > before {
+			direction = "raise"
+		}
+		impact := decodeMap(action.ImpactJSON)
+		prefix := direction
+		revenue, _ := numberFloat(impact[prefix+"_revenue"])
+		coverage, _ := numberFloat(impact[prefix+"_coverage"])
+		emergency, _ := impact["emergency_raise"].(bool)
+		control := storage.EffectiveStrategyPriceControlForGroup(policy, action.ScopeID)
+		control.LowerConfirmations = 1
+		assessment := s.assessRatioAutomation(action.ScopeID, direction, before, after, storage.MarginAggregate{
+			Revenue: revenue, CoverageRate: coverage,
+		}, control, emergency, now)
+		if !assessment.eligible {
+			return fmt.Errorf("倍率动作 %d 的自动执行门禁已变化：%s", action.ID, strings.Join(assessment.reasons, "；"))
+		}
+	}
+	return nil
 }
 
 func canExecutePlan(status string) bool {

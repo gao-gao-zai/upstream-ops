@@ -92,7 +92,24 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 
 	for _, group := range mapKeysSorted(groups24) {
 		targetMargin, bandLow, bandHigh := storage.StrategyMarginBandForGroup(policy, group)
+		_, controlLow, controlHigh := storage.StrategyPriceControlBandForGroup(policy, group)
+		priceControl := storage.EffectiveStrategyPriceControlForGroup(policy, group)
 		rows24 := groups24[group]
+		raiseRows := marginFactsWithin(rows24, now, priceControl.RaiseWindowMinutes)
+		lowerRows := marginFactsWithin(rows24, now, priceControl.LowerWindowMinutes)
+		stableRows := marginFactsWithin(rows24, now, priceControl.LowerStableWindowMinutes)
+		if priceControl.RaiseWindowMinutes == 60 {
+			raiseRows = groups1[group]
+		}
+		if priceControl.LowerWindowMinutes == 60 {
+			lowerRows = groups1[group]
+		}
+		if priceControl.LowerStableWindowMinutes == 60 {
+			stableRows = groups1[group]
+		}
+		raiseAggregate := storage.AggregateMargins(raiseRows)
+		lowerAggregate := storage.AggregateMargins(lowerRows)
+		stableAggregate := storage.AggregateMargins(stableRows)
 		aggregate24 := storage.AggregateMargins(rows24)
 		aggregate1 := storage.AggregateMargins(groups1[group])
 		currentMargin := aggregate24.ExpectedMarginRate
@@ -121,7 +138,18 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		totalRevenue += aggregate24.Revenue
 		requiredModels := modelsFromFacts(rows24)
 		currentMaxPriority := maxPriorityForGroup(state.Channels, group)
-		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, rows24, healthSignals)
+		raiseMargin := preferredAggregateMargin(raiseAggregate)
+		lowerWindowMargin := lowerAggregate.GrossMarginRate
+		stableMargin := stableAggregate.GrossMarginRate
+		raiseEvidence := raiseMargin != nil && *raiseMargin < controlLow
+		lowerEvidence := lowerWindowMargin != nil && stableMargin != nil && *lowerWindowMargin > controlHigh && *stableMargin > targetMargin
+		pricingRows := rows24
+		if raiseEvidence && len(raiseRows) > 0 {
+			pricingRows = raiseRows
+		} else if lowerEvidence && len(lowerRows) > 0 {
+			pricingRows = lowerRows
+		}
+		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals)
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
 			reason, blocked := candidateBlockedReason(candidateResult)
@@ -140,6 +168,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			groupSummaries = append(groupSummaries, map[string]any{
 				"group": group, "confidence": confidence, "current_margin": *currentMargin,
 				"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
+				"price_control_mode": policy.PriceControlMode, "target_deadband": priceControl.TargetDeadband,
+				"control_low": controlLow, "control_high": controlHigh,
 				"current_ratio": currentRatio, "blocked": true, "blocked_reason": blocked,
 				"required_models": sortedModelKeys(requiredModels), "missing_models": candidateResult.eligibleMissingModels,
 			})
@@ -203,21 +233,41 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		}
 		currentRouteResults := simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		currentRouteMargin := currentRouteResults[0].Margin
-		pricingMargin := *currentMargin
-		if currentRouteMargin != nil {
+		pricingMargin := targetMargin
+		if raiseEvidence && currentRouteMargin != nil && *currentRouteMargin < controlLow {
+			pricingMargin = *currentRouteMargin
+		} else if lowerEvidence && currentRouteMargin != nil && *currentRouteMargin > controlHigh {
 			pricingMargin = *currentRouteMargin
 		}
-		allowLower := confidence == "high" && aggregate1.GrossMarginRate != nil && *aggregate1.GrossMarginRate > bandHigh &&
-			*currentMargin > bandHigh && currentRouteMargin != nil && *currentRouteMargin > bandHigh
+		allowLower := lowerEvidence && qualityConfidence(lowerAggregate) == "high" && currentRouteMargin != nil && *currentRouteMargin > controlHigh
+		emergencyRaise := priceControl.EmergencyRaiseEnabled && raiseMargin != nil && *raiseMargin <= priceControl.EmergencyMargin &&
+			currentRouteMargin != nil && *currentRouteMargin < controlLow
+		maxRaisePct := policy.MaxRaisePct
+		if emergencyRaise && priceControl.EmergencyMaxRaisePct > maxRaisePct {
+			maxRaisePct = priceControl.EmergencyMaxRaisePct
+		}
+		gain := policy.PriceGain
+		if emergencyRaise {
+			gain = 1
+		}
 		ratioPrecision := optimizer.NormalizeRatioPrecision(policy.RatioPrecision)
 		rawProposedRatio := optimizer.ProposeRatioRaw(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: pricingMargin, WeightedCost: weightedCostBase,
-			TargetMargin: targetMargin, BandLow: bandLow, BandHigh: bandHigh,
-			Gain: policy.PriceGain, MaxRaisePct: policy.MaxRaisePct, MaxLowerPct: policy.MaxLowerPct, AllowLower: allowLower,
+			TargetMargin: targetMargin, BandLow: controlLow, BandHigh: controlHigh,
+			Gain: gain, MaxRaisePct: maxRaisePct, MaxLowerPct: policy.MaxLowerPct, AllowLower: allowLower,
 		})
 		minimumRatio := currentRatio * (1 - policy.MaxLowerPct)
-		maximumRatio := currentRatio * (1 + policy.MaxRaisePct)
-		proposedRatio, results := selectModelSafeRatioCandidate(rawProposedRatio, currentRatio, minimumRatio, maximumRatio, ratioPrecision, routes, routesByModel, policy.HardFloor, policy.MaxPrimaryShare)
+		maximumRatio := currentRatio * (1 + maxRaisePct)
+		proposedRatio, results := selectModelSafeRatioCandidate(rawProposedRatio, currentRatio, minimumRatio, maximumRatio, ratioPrecision, routes, routesByModel, policy.HardFloor, policy.MaxPrimaryShare, targetMargin)
+		ratioMovePct := 0.0
+		if currentRatio > 0 {
+			ratioMovePct = math.Abs(proposedRatio-currentRatio) / currentRatio
+		}
+		if !emergencyRaise && ratioMovePct+1e-12 < priceControl.MinRatioChangePct {
+			proposedRatio = currentRatio
+			results = simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
+			ratioMovePct = 0
+		}
 		rawResults := simulator.Evaluate(routes, rawProposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		rawProposedMargin := rawResults[0].Margin
 		rawWorstMargin := simulator.WorstMargin(rawResults)
@@ -273,6 +323,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		impact := map[string]any{
 			"group": group, "current_margin": *currentMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
 			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
+			"price_control_mode": policy.PriceControlMode, "target_deadband": priceControl.TargetDeadband,
+			"control_low": controlLow, "control_high": controlHigh,
+			"raise_window_minutes": priceControl.RaiseWindowMinutes, "lower_window_minutes": priceControl.LowerWindowMinutes,
+			"lower_stable_window_minutes": priceControl.LowerStableWindowMinutes,
+			"raise_margin":                floatValue(raiseMargin), "raise_revenue": raiseAggregate.Revenue, "raise_coverage": raiseAggregate.CoverageRate,
+			"lower_margin": floatValue(lowerWindowMargin), "lower_revenue": lowerAggregate.Revenue, "lower_coverage": lowerAggregate.CoverageRate,
+			"stable_margin": floatValue(stableMargin), "ratio_move_pct": ratioMovePct, "emergency_raise": emergencyRaise,
 			"model_routes":         modelRoutes,
 			"model_scenarios":      modelScenarios,
 			"model_data_warning":   modelDataBlockedReason,
@@ -307,25 +364,54 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			priorityProposals[channel.ID] = append(priorityProposals[channel.ID], controlProposal{group: group, value: currentMaxPriority - 1, passed: passed})
 		}
 		if !ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision) {
+			direction := "lower"
+			evidence := lowerAggregate
+			if proposedRatio > currentRatio {
+				direction = "raise"
+				evidence = raiseAggregate
+			}
+			assessment := s.assessRatioAutomation(group, direction, currentRatio, proposedRatio, evidence, priceControl, emergencyRaise, now)
+			if direction == "raise" && !priceControl.AutoRaisePrice {
+				assessment.reasons = append(assessment.reasons, "该分组未启用自动涨价")
+				assessment.eligible = false
+			}
+			if direction == "lower" && !priceControl.AutoLowerPrice {
+				assessment.reasons = append(assessment.reasons, "该分组未启用自动降价")
+				assessment.eligible = false
+			}
+			impact["automation_block_reasons"] = assessment.reasons
+			impact["daily_direction_pct"] = assessment.dailyDirectionPct
+			impact["consecutive_direction_count"] = assessment.consecutiveDirectionCount
+			impact["direction_confirmation_count"] = assessment.confirmationCount
+			reason := "margin_band_control"
+			if policy.PriceControlMode == "target" {
+				reason = "margin_target_control"
+			}
+			if emergencyRaise && direction == "raise" {
+				reason = "emergency_raise"
+			}
 			risk := 2
+			if emergencyRaise {
+				risk = 4
+			}
 			if healthRisk > risk {
 				risk = healthRisk
 			}
 			action := pendingAction{
 				actionType: "set_group_ratio", risk: risk,
-				scopeType: "group", scopeID: group, reason: "margin_band_control",
+				scopeType: "group", scopeID: group, reason: reason,
 				affectedGroups: []string{group},
 				before:         map[string]any{"ratio": currentRatio}, after: map[string]any{"ratio": proposedRatio},
 				impact: impact, blockedReason: blockReason, manualOverrideAllowed: manualOverrideAllowed,
 			}
 			if proposedRatio > currentRatio {
-				action.autoEligible = policy.AutoRaisePrice && passed && healthAutoEligible
+				action.autoEligible = priceControl.AutoRaisePrice && passed && healthAutoEligible && assessment.eligible
 				ratioRaises = append(ratioRaises, action)
 			} else {
 				action.risk = 3
-				action.autoEligible = policy.AutoLowerPrice && passed && allowLower && healthAutoEligible
+				action.autoEligible = priceControl.AutoLowerPrice && passed && allowLower && healthAutoEligible && assessment.eligible
 				if !allowLower {
-					action.blockedReason = "自动降价需要 1 小时和 24 小时高质量利润同时高于上限"
+					action.blockedReason = fmt.Sprintf("自动降价需要 %d 分钟利润高于调价上边界、%d 分钟利润高于中心目标，且当前路由利润高于调价上边界", priceControl.LowerWindowMinutes, priceControl.LowerStableWindowMinutes)
 					action.manualOverrideAllowed = false
 				}
 				ratioLowers = append(ratioLowers, action)
@@ -347,6 +433,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		groupSummaries = append(groupSummaries, map[string]any{
 			"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
 			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
+			"price_control_mode": policy.PriceControlMode, "target_deadband": priceControl.TargetDeadband,
+			"control_low": controlLow, "control_high": controlHigh,
 			"required_models": sortedModelKeys(requiredModels), "model_routes": modelRoutes, "model_scenarios": modelScenarios,
 			"newapi_managed_models": candidateResult.eligibleMissingModels,
 			"current_route_margin":  currentRouteMargin,
@@ -425,6 +513,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		"groups": groupSummaries, "action_count": len(actions), "executable_count": executable, "blocked_count": blocked,
 		"modeled_revenue": modeledRevenue, "total_revenue": totalRevenue, "modeled_revenue_coverage": modeledRevenueCoverage,
 		"scenario_coverage_complete": scenarioCoverageComplete,
+		"policy_version":             policy.Version,
 		"health_signals_used":        health.used,
 		"health_summary":             map[string]any{"configured": health.configured, "healthy": health.healthy, "degraded": health.degraded, "half_open": health.halfOpen, "open": health.open, "unknown": health.unknown, "manual_off": health.manualOff},
 	}
@@ -442,6 +531,161 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	return plan, actions, scenarioRows, nil
 }
 
+type ratioAutomationAssessment struct {
+	eligible                  bool
+	reasons                   []string
+	dailyDirectionPct         float64
+	consecutiveDirectionCount int
+	confirmationCount         int
+}
+
+func (s *Service) assessRatioAutomation(group, direction string, currentRatio, proposedRatio float64, evidence storage.MarginAggregate, control storage.EffectiveStrategyPriceControl, emergency bool, now time.Time) ratioAutomationAssessment {
+	result := ratioAutomationAssessment{eligible: true, confirmationCount: 1}
+	if evidence.Revenue+1e-9 < control.MinRevenue {
+		result.reasons = append(result.reasons, fmt.Sprintf("窗口收入 %.4f 低于最低有效收入 %.4f", evidence.Revenue, control.MinRevenue))
+	}
+	minimumCoverage := control.RaiseMinCoverage
+	if direction == "lower" {
+		minimumCoverage = control.LowerMinCoverage
+	}
+	if evidence.CoverageRate+1e-9 < minimumCoverage {
+		result.reasons = append(result.reasons, fmt.Sprintf("成本覆盖率 %.2f%% 低于门槛 %.2f%%", evidence.CoverageRate*100, minimumCoverage*100))
+	}
+	if s.repo == nil {
+		if direction == "lower" && control.LowerConfirmations > 1 {
+			result.reasons = append(result.reasons, "无法读取降价确认历史")
+		}
+		result.eligible = len(result.reasons) == 0
+		return result
+	}
+
+	history, err := s.repo.SuccessfulRatioActions(group, now.AddDate(-1, 0, 0), now.Add(time.Second), 2000)
+	if err != nil {
+		result.reasons = append(result.reasons, "无法读取倍率执行历史")
+		result.eligible = false
+		return result
+	}
+	utcNow := now.UTC()
+	dayStart := time.Date(utcNow.Year(), utcNow.Month(), utcNow.Day(), 0, 0, 0, 0, time.UTC)
+	var lastRaiseAt, lastLowerAt *time.Time
+	streakOpen := true
+	for _, item := range history {
+		historyDirection, movePct, ok := ratioHistoryDirection(item)
+		if !ok || item.ExecutedAt == nil {
+			continue
+		}
+		if item.ExecutedAt.UTC().Before(dayStart) == false && historyDirection == direction {
+			result.dailyDirectionPct += movePct
+		}
+		if lastRaiseAt == nil && historyDirection == "raise" {
+			value := *item.ExecutedAt
+			lastRaiseAt = &value
+		}
+		if lastLowerAt == nil && historyDirection == "lower" {
+			value := *item.ExecutedAt
+			lastLowerAt = &value
+		}
+		if streakOpen {
+			if historyDirection == direction {
+				result.consecutiveDirectionCount++
+			} else {
+				streakOpen = false
+			}
+		}
+	}
+
+	movePct := 0.0
+	if currentRatio > 0 {
+		movePct = math.Abs(proposedRatio-currentRatio) / currentRatio
+	}
+	if !emergency {
+		if direction == "raise" {
+			if lastRaiseAt != nil && now.Sub(*lastRaiseAt) < time.Duration(control.RaiseCooldownMinutes)*time.Minute {
+				result.reasons = append(result.reasons, "涨价冷却尚未结束")
+			}
+			if lastLowerAt != nil && now.Sub(*lastLowerAt) < time.Duration(control.LowerToRaiseLockMinutes)*time.Minute {
+				result.reasons = append(result.reasons, "降价后的反向涨价锁定尚未结束")
+			}
+			if control.DailyMaxRaisePct > 0 && result.dailyDirectionPct+movePct > control.DailyMaxRaisePct+1e-9 {
+				result.reasons = append(result.reasons, "本次涨价将超过 UTC 单日累计涨幅上限")
+			}
+			if control.MaxConsecutiveRaises > 0 && result.consecutiveDirectionCount >= control.MaxConsecutiveRaises {
+				result.reasons = append(result.reasons, "连续涨价次数已达到上限")
+			}
+		} else {
+			if lastLowerAt != nil && now.Sub(*lastLowerAt) < time.Duration(control.LowerCooldownMinutes)*time.Minute {
+				result.reasons = append(result.reasons, "降价冷却尚未结束")
+			}
+			if lastRaiseAt != nil && now.Sub(*lastRaiseAt) < time.Duration(control.RaiseToLowerLockMinutes)*time.Minute {
+				result.reasons = append(result.reasons, "涨价后的反向降价锁定尚未结束")
+			}
+			if control.DailyMaxLowerPct > 0 && result.dailyDirectionPct+movePct > control.DailyMaxLowerPct+1e-9 {
+				result.reasons = append(result.reasons, "本次降价将超过 UTC 单日累计降幅上限")
+			}
+			if control.MaxConsecutiveLowers > 0 && result.consecutiveDirectionCount >= control.MaxConsecutiveLowers {
+				result.reasons = append(result.reasons, "连续降价次数已达到上限")
+			}
+		}
+	}
+	if direction == "lower" && control.LowerConfirmations > 1 {
+		recommendations, queryErr := s.repo.RecentRatioRecommendations(group, now, control.LowerConfirmations-1)
+		if queryErr != nil {
+			result.reasons = append(result.reasons, "无法读取降价确认历史")
+		} else {
+			cutoff := now.Add(-time.Duration(control.LowerStableWindowMinutes) * time.Minute)
+			for _, item := range recommendations {
+				historyDirection, _, ok := ratioHistoryDirection(item)
+				if !ok || historyDirection != "lower" || item.ObservationAt.Before(cutoff) {
+					break
+				}
+				result.confirmationCount++
+			}
+			if result.confirmationCount < control.LowerConfirmations {
+				result.reasons = append(result.reasons, fmt.Sprintf("降价连续确认 %d/%d", result.confirmationCount, control.LowerConfirmations))
+			}
+		}
+	}
+	result.eligible = len(result.reasons) == 0
+	return result
+}
+
+func ratioHistoryDirection(item storage.RatioActionHistory) (string, float64, bool) {
+	before, beforeOK := numberFloat(decodeMap(item.BeforeJSON)["ratio"])
+	after, afterOK := numberFloat(decodeMap(item.AfterJSON)["ratio"])
+	if !beforeOK || !afterOK || before <= 0 || math.Abs(after-before) <= 1e-12 {
+		return "", 0, false
+	}
+	if after > before {
+		return "raise", (after - before) / before, true
+	}
+	return "lower", (before - after) / before, true
+}
+
+func preferredAggregateMargin(aggregate storage.MarginAggregate) *float64 {
+	if aggregate.GrossMarginRate != nil {
+		return aggregate.GrossMarginRate
+	}
+	return aggregate.ExpectedMarginRate
+}
+
+func marginFactsWithin(facts []storage.MarginFact, now time.Time, minutes int) []storage.MarginFact {
+	if minutes <= 0 {
+		return nil
+	}
+	cutoff := now.Add(-time.Duration(minutes) * time.Minute)
+	result := make([]storage.MarginFact, 0, len(facts))
+	for _, fact := range facts {
+		observedAt := fact.BucketEnd
+		if observedAt.IsZero() {
+			observedAt = fact.UpdatedAt
+		}
+		if observedAt.IsZero() || !observedAt.Before(cutoff) {
+			result = append(result, fact)
+		}
+	}
+	return result
+}
+
 func groupFacts(facts []storage.MarginFact) map[string][]storage.MarginFact {
 	out := map[string][]storage.MarginFact{}
 	for _, fact := range facts {
@@ -453,14 +697,14 @@ func groupFacts(facts []storage.MarginFact) map[string][]storage.MarginFact {
 	return out
 }
 
-func selectRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, hardFloor, maxPrimaryShare float64) (float64, []simulator.Result) {
+func selectRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, hardFloor, maxPrimaryShare float64, targetMargins ...float64) (float64, []simulator.Result) {
 	return selectRatioCandidateWithEvaluator(raw, current, minimum, maximum, precision, func(ratio float64) ([]simulator.Result, bool) {
 		results := simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)
 		return results, scenarioResultsPassed(results)
-	})
+	}, targetMargins...)
 }
 
-func selectModelSafeRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, routesByModel map[string][]simulator.Route, hardFloor, maxPrimaryShare float64) (float64, []simulator.Result) {
+func selectModelSafeRatioCandidate(raw, current, minimum, maximum float64, precision int, routes []simulator.Route, routesByModel map[string][]simulator.Route, hardFloor, maxPrimaryShare, targetMargin float64) (float64, []simulator.Result) {
 	return selectRatioCandidateWithEvaluator(raw, current, minimum, maximum, precision, func(ratio float64) ([]simulator.Result, bool) {
 		results := simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)
 		if !scenarioResultsPassed(results) {
@@ -472,19 +716,55 @@ func selectModelSafeRatioCandidate(raw, current, minimum, maximum float64, preci
 			}
 		}
 		return results, true
-	})
+	}, targetMargin)
 }
 
-func selectRatioCandidateWithEvaluator(raw, current, minimum, maximum float64, precision int, evaluate func(float64) ([]simulator.Result, bool)) (float64, []simulator.Result) {
-	if ratioEqualAtPrecision(raw, current, precision) {
+func selectRatioCandidateWithEvaluator(raw, current, minimum, maximum float64, precision int, evaluate func(float64) ([]simulator.Result, bool), targetMargins ...float64) (float64, []simulator.Result) {
+	targeted := len(targetMargins) > 0 && !math.IsNaN(targetMargins[0]) && !math.IsInf(targetMargins[0], 0)
+	if math.Abs(raw-current) < 1e-9 || (!targeted && ratioEqualAtPrecision(raw, current, precision)) {
 		results, _ := evaluate(current)
 		return current, results
 	}
 	candidates := optimizer.RatioGridCandidates(raw, current, minimum, maximum, precision)
-	for _, candidate := range candidates {
-		results, passed := evaluate(candidate)
-		if passed {
-			return candidate, results
+	if targeted {
+		// The grid candidates are already limited to the values around the
+		// gain-limited proposal. Pick the safe one whose simulated normal
+		// margin is closest to the configured target instead of the one that
+		// happens to be closest to the raw ratio.
+		bestDistance := math.Inf(1)
+		bestMoveDistance := math.Inf(1)
+		var bestRatio float64
+		var bestResults []simulator.Result
+		if ratioEqualAtPrecision(raw, current, precision) {
+			results, passed := evaluate(current)
+			if passed && len(results) > 0 && results[0].Margin != nil {
+				bestDistance = math.Abs(*results[0].Margin - targetMargins[0])
+				bestMoveDistance = math.Abs(current - raw)
+				bestRatio, bestResults = current, results
+			}
+		}
+		for _, candidate := range candidates {
+			results, passed := evaluate(candidate)
+			if !passed || len(results) == 0 || results[0].Margin == nil {
+				continue
+			}
+			distance := math.Abs(*results[0].Margin - targetMargins[0])
+			moveDistance := math.Abs(candidate - raw)
+			if distance < bestDistance-1e-12 ||
+				(math.Abs(distance-bestDistance) <= 1e-12 && moveDistance < bestMoveDistance-1e-12) {
+				bestDistance, bestMoveDistance = distance, moveDistance
+				bestRatio, bestResults = candidate, results
+			}
+		}
+		if bestResults != nil {
+			return bestRatio, bestResults
+		}
+	} else {
+		for _, candidate := range candidates {
+			results, passed := evaluate(candidate)
+			if passed {
+				return candidate, results
+			}
 		}
 	}
 

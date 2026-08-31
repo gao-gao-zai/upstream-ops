@@ -945,6 +945,17 @@ export interface MarginJobState {
 }
 
 export type StrategyMode = "observe" | "recommend" | "execute"
+export type StrategyPriceControlMode = "band" | "target"
+
+export interface StrategyGroupPriceControl {
+  target_deadband?: number
+  raise_window_minutes?: number
+  lower_window_minutes?: number
+  lower_stable_window_minutes?: number
+  min_revenue?: number
+  auto_raise_price?: boolean
+  auto_lower_price?: boolean
+}
 
 export interface StrategyPolicy {
   id: number
@@ -955,6 +966,27 @@ export interface StrategyPolicy {
   band_low: number
   band_high: number
   hard_floor: number
+  price_control_mode: StrategyPriceControlMode
+  target_deadband: number
+  raise_window_minutes: number
+  lower_window_minutes: number
+  lower_stable_window_minutes: number
+  lower_confirmations: number
+  min_ratio_change_pct: number
+  raise_cooldown_minutes: number
+  lower_cooldown_minutes: number
+  raise_min_coverage: number
+  lower_min_coverage: number
+  min_revenue: number
+  daily_max_raise_pct: number
+  daily_max_lower_pct: number
+  max_consecutive_raises: number
+  max_consecutive_lowers: number
+  raise_to_lower_lock_minutes: number
+  lower_to_raise_lock_minutes: number
+  emergency_raise_enabled: boolean
+  emergency_margin: number
+  emergency_max_raise_pct: number
   max_primary_share: number
   min_primary_channels: number
   max_raise_pct: number
@@ -978,6 +1010,7 @@ export interface StrategyPolicy {
   group_target_margins: Record<string, number>
   group_band_lows: Record<string, number>
   group_band_highs: Record<string, number>
+  group_price_controls: Record<string, StrategyGroupPriceControl>
   event_debounce_seconds: number
   version: number
   created_at: string

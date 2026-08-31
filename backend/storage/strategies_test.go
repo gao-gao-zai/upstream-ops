@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func TestStrategyGroupPriceControlsColumnMigratesExistingSQLiteRows(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewStrategies(db)
+	if _, err := repo.EnsureDefaultPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE strategy_policies DROP COLUMN group_price_controls_json").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := db.Table("strategy_policies").Select("group_price_controls_json").Where("id = ?", 1).Scan(&raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	if raw != "{}" {
+		t.Fatalf("migrated group price controls = %q", raw)
+	}
+}
+
 func TestStrategyGroupTargetMarginsPersistNormalizedValues(t *testing.T) {
 	db := openTestDB(t)
 	repo := NewStrategies(db)
@@ -20,6 +41,11 @@ func TestStrategyGroupTargetMarginsPersistNormalizedValues(t *testing.T) {
 	}
 	policy.GroupBandLows = map[string]float64{" vip ": 0.21}
 	policy.GroupBandHighs = map[string]float64{" vip ": 0.31}
+	lowerWindow := 240
+	autoLower := true
+	policy.GroupPriceControls = map[string]StrategyGroupPriceControl{
+		" vip ": {LowerWindowMinutes: &lowerWindow, AutoLowerPrice: &autoLower},
+	}
 	if err := repo.SavePolicy(policy); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +66,9 @@ func TestStrategyGroupTargetMarginsPersistNormalizedValues(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.GroupBandHighs, map[string]float64{"vip": 0.31}) || got.GroupBandHighsJSON != `{"vip":0.31}` {
 		t.Fatalf("group band highs = %#v, json = %q", got.GroupBandHighs, got.GroupBandHighsJSON)
+	}
+	if got.GroupPriceControls["vip"].LowerWindowMinutes == nil || *got.GroupPriceControls["vip"].LowerWindowMinutes != 240 || got.GroupPriceControlsJSON == "" {
+		t.Fatalf("group price controls = %#v, json = %q", got.GroupPriceControls, got.GroupPriceControlsJSON)
 	}
 	target, low, high := StrategyMarginBandForGroup(*got, "vip")
 	if math.Abs(target-0.25) > 1e-9 || math.Abs(low-0.21) > 1e-9 || math.Abs(high-0.31) > 1e-9 {

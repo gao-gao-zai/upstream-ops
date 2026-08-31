@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 12
+const plannerVersion = 13
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -66,46 +66,127 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 }
 
 type PolicyUpdate struct {
-	Enabled                 bool               `json:"enabled"`
-	Mode                    string             `json:"mode"`
-	TargetMargin            float64            `json:"target_margin"`
-	BandLow                 float64            `json:"band_low"`
-	BandHigh                float64            `json:"band_high"`
-	HardFloor               float64            `json:"hard_floor"`
-	MaxPrimaryShare         float64            `json:"max_primary_share"`
-	MinPrimaryChannels      int                `json:"min_primary_channels"`
-	MaxRaisePct             float64            `json:"max_raise_pct"`
-	MaxLowerPct             float64            `json:"max_lower_pct"`
-	PriceGain               float64            `json:"price_gain"`
-	RatioPrecision          int                `json:"ratio_precision"`
-	AutoWeight              bool               `json:"auto_weight"`
-	AutoPriority            bool               `json:"auto_priority"`
-	EnforceModelCoverage    bool               `json:"enforce_model_coverage"`
-	AutoHealthFailover      bool               `json:"auto_health_failover"`
-	AutoAllowHalfOpenSource bool               `json:"auto_allow_half_open_source"`
-	AutoAllowUnknownSource  bool               `json:"auto_allow_unknown_source"`
-	AutoAllowDegradedTarget bool               `json:"auto_allow_degraded_target"`
-	AutoAllowHalfOpenTarget bool               `json:"auto_allow_half_open_target"`
-	AutoAllowUnknownTarget  bool               `json:"auto_allow_unknown_target"`
-	AutoMinCostConfidence   string             `json:"auto_min_cost_confidence"`
-	AutoRaisePrice          bool               `json:"auto_raise_price"`
-	AutoLowerPrice          bool               `json:"auto_lower_price"`
-	CooldownMinutes         int                `json:"cooldown_minutes"`
-	EventTriggers           []string           `json:"event_triggers"`
-	GroupTargetMargins      map[string]float64 `json:"group_target_margins"`
-	GroupBandLows           map[string]float64 `json:"group_band_lows"`
-	GroupBandHighs          map[string]float64 `json:"group_band_highs"`
-	EventDebounceSecs       int                `json:"event_debounce_seconds"`
+	Enabled                  bool                                         `json:"enabled"`
+	Mode                     string                                       `json:"mode"`
+	TargetMargin             float64                                      `json:"target_margin"`
+	BandLow                  float64                                      `json:"band_low"`
+	BandHigh                 float64                                      `json:"band_high"`
+	HardFloor                float64                                      `json:"hard_floor"`
+	PriceControlMode         string                                       `json:"price_control_mode"`
+	TargetDeadband           float64                                      `json:"target_deadband"`
+	RaiseWindowMinutes       int                                          `json:"raise_window_minutes"`
+	LowerWindowMinutes       int                                          `json:"lower_window_minutes"`
+	LowerStableWindowMinutes int                                          `json:"lower_stable_window_minutes"`
+	LowerConfirmations       int                                          `json:"lower_confirmations"`
+	MinRatioChangePct        float64                                      `json:"min_ratio_change_pct"`
+	RaiseCooldownMinutes     int                                          `json:"raise_cooldown_minutes"`
+	LowerCooldownMinutes     int                                          `json:"lower_cooldown_minutes"`
+	RaiseMinCoverage         float64                                      `json:"raise_min_coverage"`
+	LowerMinCoverage         float64                                      `json:"lower_min_coverage"`
+	MinRevenue               float64                                      `json:"min_revenue"`
+	DailyMaxRaisePct         float64                                      `json:"daily_max_raise_pct"`
+	DailyMaxLowerPct         float64                                      `json:"daily_max_lower_pct"`
+	MaxConsecutiveRaises     int                                          `json:"max_consecutive_raises"`
+	MaxConsecutiveLowers     int                                          `json:"max_consecutive_lowers"`
+	RaiseToLowerLockMinutes  int                                          `json:"raise_to_lower_lock_minutes"`
+	LowerToRaiseLockMinutes  int                                          `json:"lower_to_raise_lock_minutes"`
+	EmergencyRaiseEnabled    bool                                         `json:"emergency_raise_enabled"`
+	EmergencyMargin          float64                                      `json:"emergency_margin"`
+	EmergencyMaxRaisePct     float64                                      `json:"emergency_max_raise_pct"`
+	MaxPrimaryShare          float64                                      `json:"max_primary_share"`
+	MinPrimaryChannels       int                                          `json:"min_primary_channels"`
+	MaxRaisePct              float64                                      `json:"max_raise_pct"`
+	MaxLowerPct              float64                                      `json:"max_lower_pct"`
+	PriceGain                float64                                      `json:"price_gain"`
+	RatioPrecision           int                                          `json:"ratio_precision"`
+	AutoWeight               bool                                         `json:"auto_weight"`
+	AutoPriority             bool                                         `json:"auto_priority"`
+	EnforceModelCoverage     bool                                         `json:"enforce_model_coverage"`
+	AutoHealthFailover       bool                                         `json:"auto_health_failover"`
+	AutoAllowHalfOpenSource  bool                                         `json:"auto_allow_half_open_source"`
+	AutoAllowUnknownSource   bool                                         `json:"auto_allow_unknown_source"`
+	AutoAllowDegradedTarget  bool                                         `json:"auto_allow_degraded_target"`
+	AutoAllowHalfOpenTarget  bool                                         `json:"auto_allow_half_open_target"`
+	AutoAllowUnknownTarget   bool                                         `json:"auto_allow_unknown_target"`
+	AutoMinCostConfidence    string                                       `json:"auto_min_cost_confidence"`
+	AutoRaisePrice           bool                                         `json:"auto_raise_price"`
+	AutoLowerPrice           bool                                         `json:"auto_lower_price"`
+	CooldownMinutes          int                                          `json:"cooldown_minutes"`
+	EventTriggers            []string                                     `json:"event_triggers"`
+	GroupTargetMargins       map[string]float64                           `json:"group_target_margins"`
+	GroupBandLows            map[string]float64                           `json:"group_band_lows"`
+	GroupBandHighs           map[string]float64                           `json:"group_band_highs"`
+	GroupPriceControls       map[string]storage.StrategyGroupPriceControl `json:"group_price_controls"`
+	EventDebounceSecs        int                                          `json:"event_debounce_seconds"`
 }
 
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
 
 func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, error) {
+	floatValues := []float64{
+		input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor, input.TargetDeadband,
+		input.MinRatioChangePct, input.RaiseMinCoverage, input.LowerMinCoverage, input.MinRevenue,
+		input.DailyMaxRaisePct, input.DailyMaxLowerPct, input.EmergencyMargin, input.EmergencyMaxRaisePct,
+		input.MaxPrimaryShare, input.MaxRaisePct, input.MaxLowerPct, input.PriceGain,
+	}
+	for _, value := range floatValues {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, errors.New("策略数值必须是有限数")
+		}
+	}
 	if input.Mode != "observe" && input.Mode != "recommend" && input.Mode != "execute" {
 		return nil, errors.New("策略模式必须是 observe、recommend 或 execute")
 	}
 	if input.HardFloor < 0 || input.HardFloor >= input.BandLow || input.BandLow >= input.TargetMargin || input.TargetMargin >= input.BandHigh || input.BandHigh >= 1 {
 		return nil, errors.New("利润率必须满足 hard_floor < band_low < target < band_high < 1")
+	}
+	if input.PriceControlMode == "" {
+		input.PriceControlMode = "band"
+	}
+	if input.PriceControlMode != "band" && input.PriceControlMode != "target" {
+		return nil, errors.New("调价触发方式必须是 band 或 target")
+	}
+	if input.TargetDeadband < 0 || input.TargetDeadband > 0.25 {
+		return nil, errors.New("中心目标死区必须在 0 到 25% 之间")
+	}
+	if input.PriceControlMode == "target" && input.TargetDeadband <= 0 {
+		return nil, errors.New("向中心靠拢模式的目标死区必须大于 0")
+	}
+	if input.RaiseWindowMinutes < 15 || input.RaiseWindowMinutes > 1440 || input.LowerWindowMinutes < 15 || input.LowerWindowMinutes > 1440 {
+		return nil, errors.New("涨价和降价统计窗口必须在 15 到 1440 分钟之间")
+	}
+	if input.LowerStableWindowMinutes < input.LowerWindowMinutes || input.LowerStableWindowMinutes > 1440 {
+		return nil, errors.New("降价稳定窗口必须不短于降价窗口且不超过 1440 分钟")
+	}
+	if input.LowerConfirmations < 1 || input.LowerConfirmations > 12 {
+		return nil, errors.New("降价连续确认次数必须在 1 到 12 之间")
+	}
+	if input.MinRatioChangePct < 0 || input.MinRatioChangePct > 0.25 {
+		return nil, errors.New("最小倍率变化必须在 0 到 25% 之间")
+	}
+	if input.RaiseCooldownMinutes < 0 || input.RaiseCooldownMinutes > 10080 || input.LowerCooldownMinutes < 0 || input.LowerCooldownMinutes > 10080 {
+		return nil, errors.New("涨跌价冷却必须在 0 到 10080 分钟之间")
+	}
+	if input.RaiseMinCoverage < 0 || input.RaiseMinCoverage > 1 || input.LowerMinCoverage < 0 || input.LowerMinCoverage > 1 {
+		return nil, errors.New("成本覆盖率门槛必须在 0% 到 100% 之间")
+	}
+	if input.MinRevenue < 0 || input.MinRevenue > 1e9 {
+		return nil, errors.New("最低有效收入必须在 0 到 10 亿之间")
+	}
+	if input.DailyMaxRaisePct < 0 || input.DailyMaxRaisePct > 1 || input.DailyMaxLowerPct < 0 || input.DailyMaxLowerPct > 1 {
+		return nil, errors.New("单日累计涨跌幅必须在 0% 到 100% 之间")
+	}
+	if input.MaxConsecutiveRaises < 0 || input.MaxConsecutiveRaises > 100 || input.MaxConsecutiveLowers < 0 || input.MaxConsecutiveLowers > 100 {
+		return nil, errors.New("连续同向调整次数必须在 0 到 100 之间")
+	}
+	if input.RaiseToLowerLockMinutes < 0 || input.RaiseToLowerLockMinutes > 10080 || input.LowerToRaiseLockMinutes < 0 || input.LowerToRaiseLockMinutes > 10080 {
+		return nil, errors.New("反向调价锁定时间必须在 0 到 10080 分钟之间")
+	}
+	if input.EmergencyMargin < 0 || input.EmergencyMargin >= input.TargetMargin {
+		return nil, errors.New("紧急止损利润率必须大于等于 0 且低于中心目标")
+	}
+	if input.EmergencyMaxRaisePct < 0 || input.EmergencyMaxRaisePct > 1 || (input.EmergencyRaiseEnabled && input.EmergencyMaxRaisePct < input.MaxRaisePct) {
+		return nil, errors.New("紧急最大涨幅必须在 0% 到 100% 之间，启用时不得小于普通最大涨幅")
 	}
 	if input.AutoMinCostConfidence == "" {
 		input.AutoMinCostConfidence = "high"
@@ -125,15 +206,64 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	if err != nil {
 		return nil, err
 	}
+	groupControls, err := storage.NormalizeStrategyGroupPriceControls(input.GroupPriceControls)
+	if err != nil {
+		return nil, err
+	}
 	validationPolicy := storage.StrategyPolicy{
 		TargetMargin: input.TargetMargin, BandLow: input.BandLow,
 		BandHigh: input.BandHigh, HardFloor: input.HardFloor,
+		PriceControlMode: input.PriceControlMode, TargetDeadband: input.TargetDeadband,
+		RaiseWindowMinutes: input.RaiseWindowMinutes, LowerWindowMinutes: input.LowerWindowMinutes,
+		LowerStableWindowMinutes: input.LowerStableWindowMinutes, LowerConfirmations: input.LowerConfirmations,
+		MinRatioChangePct: input.MinRatioChangePct, RaiseCooldownMinutes: input.RaiseCooldownMinutes,
+		LowerCooldownMinutes: input.LowerCooldownMinutes, RaiseMinCoverage: input.RaiseMinCoverage,
+		LowerMinCoverage: input.LowerMinCoverage, MinRevenue: input.MinRevenue,
+		DailyMaxRaisePct: input.DailyMaxRaisePct, DailyMaxLowerPct: input.DailyMaxLowerPct,
+		MaxConsecutiveRaises: input.MaxConsecutiveRaises, MaxConsecutiveLowers: input.MaxConsecutiveLowers,
+		RaiseToLowerLockMinutes: input.RaiseToLowerLockMinutes, LowerToRaiseLockMinutes: input.LowerToRaiseLockMinutes,
+		EmergencyRaiseEnabled: input.EmergencyRaiseEnabled, EmergencyMargin: input.EmergencyMargin,
+		EmergencyMaxRaisePct: input.EmergencyMaxRaisePct,
+		AutoRaisePrice:       input.AutoRaisePrice, AutoLowerPrice: input.AutoLowerPrice,
 		GroupTargetMargins: groupTargets, GroupBandLows: groupLows, GroupBandHighs: groupHighs,
+		GroupPriceControls: groupControls,
 	}
 	for _, group := range storage.StrategyMarginBandOverrideGroups(validationPolicy) {
 		target, low, high := storage.StrategyMarginBandForGroup(validationPolicy, group)
 		if low <= input.HardFloor || target <= low || target >= high || high >= 1 {
 			return nil, fmt.Errorf("分组 %s 的利润率必须满足硬底线 < 下限 < 目标 < 上限 < 100%%", group)
+		}
+	}
+	for group := range groupControls {
+		control := storage.EffectiveStrategyPriceControlForGroup(validationPolicy, group)
+		if control.RaiseWindowMinutes < 15 || control.RaiseWindowMinutes > 1440 || control.LowerWindowMinutes < 15 || control.LowerWindowMinutes > 1440 {
+			return nil, fmt.Errorf("分组 %s 的涨跌统计窗口必须在 15 到 1440 分钟之间", group)
+		}
+		if control.LowerStableWindowMinutes < control.LowerWindowMinutes || control.LowerStableWindowMinutes > 1440 {
+			return nil, fmt.Errorf("分组 %s 的降价稳定窗口必须不短于降价窗口且不超过 1440 分钟", group)
+		}
+		if math.IsNaN(control.TargetDeadband) || math.IsInf(control.TargetDeadband, 0) || math.IsNaN(control.MinRevenue) || math.IsInf(control.MinRevenue, 0) {
+			return nil, fmt.Errorf("分组 %s 的调价数值必须是有限数", group)
+		}
+		if control.TargetDeadband < 0 || control.TargetDeadband > 0.25 || (input.PriceControlMode == "target" && control.TargetDeadband <= 0) || control.MinRevenue < 0 || control.MinRevenue > 1e9 {
+			return nil, fmt.Errorf("分组 %s 的中心死区或最低收入无效", group)
+		}
+	}
+	if input.PriceControlMode == "target" {
+		controlPolicy := validationPolicy
+		controlPolicy.PriceControlMode = input.PriceControlMode
+		controlPolicy.TargetDeadband = input.TargetDeadband
+		groups := storage.StrategyMarginBandOverrideGroups(controlPolicy)
+		groups = append(groups, "")
+		for _, group := range groups {
+			_, low, high := storage.StrategyPriceControlBandForGroup(controlPolicy, group)
+			if low <= input.HardFloor || high >= 1 {
+				label := group
+				if label == "" {
+					label = "默认"
+				}
+				return nil, fmt.Errorf("%s分组的中心死区必须满足硬底线 < 下边界 < 上边界 < 100%%", label)
+			}
 		}
 	}
 	if input.MaxPrimaryShare <= 0 || input.MaxPrimaryShare > 1 || input.MinPrimaryChannels < 1 || input.MinPrimaryChannels > 20 {
@@ -164,6 +294,16 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	}
 	policy.Enabled, policy.Mode = input.Enabled, input.Mode
 	policy.TargetMargin, policy.BandLow, policy.BandHigh, policy.HardFloor = input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor
+	policy.PriceControlMode, policy.TargetDeadband = input.PriceControlMode, input.TargetDeadband
+	policy.RaiseWindowMinutes, policy.LowerWindowMinutes = input.RaiseWindowMinutes, input.LowerWindowMinutes
+	policy.LowerStableWindowMinutes, policy.LowerConfirmations = input.LowerStableWindowMinutes, input.LowerConfirmations
+	policy.MinRatioChangePct = input.MinRatioChangePct
+	policy.RaiseCooldownMinutes, policy.LowerCooldownMinutes = input.RaiseCooldownMinutes, input.LowerCooldownMinutes
+	policy.RaiseMinCoverage, policy.LowerMinCoverage, policy.MinRevenue = input.RaiseMinCoverage, input.LowerMinCoverage, input.MinRevenue
+	policy.DailyMaxRaisePct, policy.DailyMaxLowerPct = input.DailyMaxRaisePct, input.DailyMaxLowerPct
+	policy.MaxConsecutiveRaises, policy.MaxConsecutiveLowers = input.MaxConsecutiveRaises, input.MaxConsecutiveLowers
+	policy.RaiseToLowerLockMinutes, policy.LowerToRaiseLockMinutes = input.RaiseToLowerLockMinutes, input.LowerToRaiseLockMinutes
+	policy.EmergencyRaiseEnabled, policy.EmergencyMargin, policy.EmergencyMaxRaisePct = input.EmergencyRaiseEnabled, input.EmergencyMargin, input.EmergencyMaxRaisePct
 	policy.MaxPrimaryShare, policy.MinPrimaryChannels = input.MaxPrimaryShare, input.MinPrimaryChannels
 	policy.MaxRaisePct, policy.MaxLowerPct, policy.PriceGain = input.MaxRaisePct, input.MaxLowerPct, input.PriceGain
 	policy.RatioPrecision = input.RatioPrecision
@@ -182,6 +322,7 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.GroupTargetMargins = groupTargets
 	policy.GroupBandLows = groupLows
 	policy.GroupBandHighs = groupHighs
+	policy.GroupPriceControls = groupControls
 	policy.EventDebounceSecs = input.EventDebounceSecs
 	policy.Version++
 	if err := s.repo.SavePolicy(policy); err != nil {
@@ -193,6 +334,7 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 		Summary: "策略配置已更新",
 		Data: map[string]any{
 			"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode,
+			"price_control_mode": policy.PriceControlMode, "target_deadband": policy.TargetDeadband,
 			"enforce_model_coverage": policy.EnforceModelCoverage,
 			"event_triggers":         policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
 			"group_target_margins": policy.GroupTargetMargins,
@@ -394,7 +536,7 @@ func (s *Service) maybeExecuteAutomatically(ctx context.Context, policy storage.
 	if !hasAutomaticExecution(actions) {
 		return detail
 	}
-	if cooldownReason := s.automaticCooldownReason(policy, now); cooldownReason != "" {
+	if cooldownReason := s.automaticCooldownReason(policy, actions, now); cooldownReason != "" {
 		reason := mergePlanBlockedReasons(intrinsicPlanBlockedReason(actions), cooldownReason)
 		_ = s.repo.UpdatePlanStatus(detail.ID, "approval_required", reason)
 		if refreshed, err := s.Plan(detail.ID); err == nil {
@@ -547,7 +689,17 @@ func summarizeChannelHealth(channels []downstream.RemoteChannel, signals map[int
 	return summary
 }
 
-func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, now time.Time) string {
+func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, actions []storage.RecommendationAction, now time.Time) string {
+	hasPendingNonPriceAction := false
+	for _, action := range actions {
+		if action.ActionType != "notify_only" && action.ActionType != "set_group_ratio" && action.Status != "applied" {
+			hasPendingNonPriceAction = true
+			break
+		}
+	}
+	if !hasPendingNonPriceAction {
+		return ""
+	}
 	if policy.CooldownMinutes <= 0 {
 		return ""
 	}

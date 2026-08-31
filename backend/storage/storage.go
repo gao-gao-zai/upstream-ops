@@ -127,6 +127,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := prepareExternalAPIIdempotencyIndex(db); err != nil {
 		return fmt.Errorf("prepare external API idempotency index: %w", err)
 	}
+	if err := prepareStrategyGroupPriceControlsColumn(db); err != nil {
+		return fmt.Errorf("prepare strategy group price controls column: %w", err)
+	}
 	if err := db.AutoMigrate(
 		&Channel{},
 		&AuthSession{},
@@ -181,6 +184,28 @@ func AutoMigrate(db *gorm.DB) error {
 		return fmt.Errorf("backfill external API idempotency key hashes: %w", err)
 	}
 	return backfillInitialRatios(db)
+}
+
+func prepareStrategyGroupPriceControlsColumn(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&StrategyPolicy{}) {
+		return nil
+	}
+	const column = "group_price_controls_json"
+	if !db.Migrator().HasColumn(&StrategyPolicy{}, column) {
+		var statement string
+		switch db.Dialector.Name() {
+		case "mysql":
+			statement = "ALTER TABLE strategy_policies ADD COLUMN group_price_controls_json TEXT NULL"
+		case "sqlite":
+			statement = "ALTER TABLE strategy_policies ADD COLUMN group_price_controls_json TEXT NOT NULL DEFAULT '{}'"
+		default:
+			return fmt.Errorf("unsupported database dialect %q", db.Dialector.Name())
+		}
+		if err := db.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
+	return db.Exec("UPDATE strategy_policies SET group_price_controls_json = ? WHERE group_price_controls_json IS NULL OR group_price_controls_json = ''", "{}").Error
 }
 
 // ensureRateSnapshotIndexes removes the pre-MySQL unique model-name index.

@@ -110,7 +110,18 @@ func defaultPolicyUpdate(policy storage.StrategyPolicy) PolicyUpdate {
 		Enabled: policy.Enabled, Mode: policy.Mode,
 		TargetMargin: policy.TargetMargin, BandLow: policy.BandLow,
 		BandHigh: policy.BandHigh, HardFloor: policy.HardFloor,
-		MaxPrimaryShare: policy.MaxPrimaryShare, MinPrimaryChannels: policy.MinPrimaryChannels,
+		PriceControlMode: policy.PriceControlMode, TargetDeadband: policy.TargetDeadband,
+		RaiseWindowMinutes: policy.RaiseWindowMinutes, LowerWindowMinutes: policy.LowerWindowMinutes,
+		LowerStableWindowMinutes: policy.LowerStableWindowMinutes, LowerConfirmations: policy.LowerConfirmations,
+		MinRatioChangePct:    policy.MinRatioChangePct,
+		RaiseCooldownMinutes: policy.RaiseCooldownMinutes, LowerCooldownMinutes: policy.LowerCooldownMinutes,
+		RaiseMinCoverage: policy.RaiseMinCoverage, LowerMinCoverage: policy.LowerMinCoverage, MinRevenue: policy.MinRevenue,
+		DailyMaxRaisePct: policy.DailyMaxRaisePct, DailyMaxLowerPct: policy.DailyMaxLowerPct,
+		MaxConsecutiveRaises: policy.MaxConsecutiveRaises, MaxConsecutiveLowers: policy.MaxConsecutiveLowers,
+		RaiseToLowerLockMinutes: policy.RaiseToLowerLockMinutes, LowerToRaiseLockMinutes: policy.LowerToRaiseLockMinutes,
+		EmergencyRaiseEnabled: policy.EmergencyRaiseEnabled, EmergencyMargin: policy.EmergencyMargin,
+		EmergencyMaxRaisePct: policy.EmergencyMaxRaisePct,
+		MaxPrimaryShare:      policy.MaxPrimaryShare, MinPrimaryChannels: policy.MinPrimaryChannels,
 		MaxRaisePct: policy.MaxRaisePct, MaxLowerPct: policy.MaxLowerPct,
 		PriceGain: policy.PriceGain, RatioPrecision: policy.RatioPrecision,
 		AutoWeight: policy.AutoWeight, AutoPriority: policy.AutoPriority,
@@ -121,6 +132,7 @@ func defaultPolicyUpdate(policy storage.StrategyPolicy) PolicyUpdate {
 		EventTriggers:   policy.EventTriggers, EventDebounceSecs: policy.EventDebounceSecs,
 		GroupTargetMargins: policy.GroupTargetMargins,
 		GroupBandLows:      policy.GroupBandLows, GroupBandHighs: policy.GroupBandHighs,
+		GroupPriceControls: policy.GroupPriceControls,
 	}
 }
 
@@ -161,6 +173,30 @@ func TestUpdatePolicyValidatesAndPersistsGroupTargetMargins(t *testing.T) {
 	input.GroupBandLows = map[string]float64{" vip ": 0.20}
 	input.GroupBandHighs = map[string]float64{" vip ": 0.30}
 	input.EnforceModelCoverage = false
+	input.PriceControlMode = "target"
+	input.TargetDeadband = 0.02
+	input.RaiseWindowMinutes = 120
+	input.LowerStableWindowMinutes = 720
+	input.LowerConfirmations = 3
+	input.MinRatioChangePct = 0.015
+	input.RaiseCooldownMinutes = 20
+	input.LowerCooldownMinutes = 90
+	input.RaiseMinCoverage = 0.60
+	input.LowerMinCoverage = 0.95
+	input.MinRevenue = 12.5
+	input.DailyMaxRaisePct = 0.12
+	input.DailyMaxLowerPct = 0.04
+	input.MaxConsecutiveRaises = 4
+	input.MaxConsecutiveLowers = 2
+	input.RaiseToLowerLockMinutes = 180
+	input.LowerToRaiseLockMinutes = 75
+	input.EmergencyRaiseEnabled = true
+	input.EmergencyMargin = 0.08
+	input.EmergencyMaxRaisePct = 0.10
+	groupWindow, groupAutoLower := 240, true
+	input.GroupPriceControls = map[string]storage.StrategyGroupPriceControl{
+		" vip ": {LowerWindowMinutes: &groupWindow, AutoLowerPrice: &groupAutoLower},
+	}
 	updated, err := (&Service{repo: repo}).UpdatePolicy(input)
 	if err != nil {
 		t.Fatal(err)
@@ -173,6 +209,31 @@ func TestUpdatePolicyValidatesAndPersistsGroupTargetMargins(t *testing.T) {
 	}
 	if updated.EnforceModelCoverage {
 		t.Fatal("enforce_model_coverage should persist as false")
+	}
+	if updated.PriceControlMode != "target" || updated.TargetDeadband != 0.02 {
+		t.Fatalf("price control = %s / %f", updated.PriceControlMode, updated.TargetDeadband)
+	}
+	if updated.RaiseWindowMinutes != 120 || updated.LowerStableWindowMinutes != 720 || updated.LowerConfirmations != 3 || updated.MinRatioChangePct != 0.015 {
+		t.Fatalf("price timing controls were not persisted: %#v", updated)
+	}
+	if updated.RaiseMinCoverage != 0.60 || updated.LowerMinCoverage != 0.95 || updated.MinRevenue != 12.5 || updated.DailyMaxRaisePct != 0.12 {
+		t.Fatalf("price data controls were not persisted: %#v", updated)
+	}
+	if updated.GroupPriceControls["vip"].LowerWindowMinutes == nil || *updated.GroupPriceControls["vip"].LowerWindowMinutes != 240 {
+		t.Fatalf("group price controls = %#v", updated.GroupPriceControls)
+	}
+
+	input = defaultPolicyUpdate(*updated)
+	input.TargetDeadband = math.NaN()
+	if _, err := (&Service{repo: repo}).UpdatePolicy(input); err == nil || !strings.Contains(err.Error(), "有限数") {
+		t.Fatalf("non-finite policy error = %v", err)
+	}
+
+	input = defaultPolicyUpdate(*updated)
+	invalidRevenue := math.Inf(1)
+	input.GroupPriceControls = map[string]storage.StrategyGroupPriceControl{"vip": {MinRevenue: &invalidRevenue}}
+	if _, err := (&Service{repo: repo}).UpdatePolicy(input); err == nil || !strings.Contains(err.Error(), "有限数") {
+		t.Fatalf("non-finite group policy error = %v", err)
 	}
 
 	input = defaultPolicyUpdate(*updated)
@@ -951,6 +1012,162 @@ func TestCurrentGroupWithoutCandidateStillProducesNotice(t *testing.T) {
 	}
 }
 
+func TestRatioAutomationHistoryGates(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	now := time.Now().UTC()
+	plan := &storage.RecommendationPlan{
+		PolicyID: 1, Status: "applied", Trigger: "test", PlannerVersion: plannerVersion,
+		ObservationAt: now.Add(-11 * time.Minute), ValidUntil: now.Add(time.Hour), BaseStateHash: "state",
+		InputDigest: "history-input", PlanDigest: "history-plan", Confidence: "high", SummaryJSON: "{}",
+	}
+	actions := []storage.RecommendationAction{{
+		Sequence: 1, ActionType: "set_group_ratio", Status: "pending", ScopeType: "group", ScopeID: "Plus",
+		ReasonCode: "test", BeforeJSON: `{"ratio":1}`, AfterJSON: `{"ratio":1.05}`, ImpactJSON: "{}",
+	}}
+	if err := repo.CreatePlan(plan, actions, nil); err != nil {
+		t.Fatal(err)
+	}
+	finishedAt := now.Add(-10 * time.Minute)
+	run := &storage.StrategyExecutionRun{PlanID: plan.ID, Status: "applied", StartedAt: finishedAt.Add(-time.Minute), FinishedAt: &finishedAt}
+	if err := repo.CreateRun(run); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.UpdateActionExecution(actions[0].ID, "applied", "test", &run.ID, &finishedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	control := storage.EffectiveStrategyPriceControlForGroup(storage.DefaultStrategyPolicy(), "Plus")
+	control.RaiseCooldownMinutes = 60
+	control.DailyMaxRaisePct = 0.08
+	assessment := (&Service{repo: repo}).assessRatioAutomation(
+		"Plus", "raise", 1.05, 1.1025,
+		storage.MarginAggregate{Revenue: 100, CoverageRate: 1}, control, false, now,
+	)
+	joined := strings.Join(assessment.reasons, "；")
+	if assessment.eligible || !strings.Contains(joined, "冷却") || !strings.Contains(joined, "累计涨幅") {
+		t.Fatalf("history assessment = %#v", assessment)
+	}
+}
+
+func TestLowerRecommendationConfirmationHistory(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	now := time.Now()
+	plan := &storage.RecommendationPlan{
+		PolicyID: 1, Status: "approval_required", Trigger: "test", PlannerVersion: plannerVersion,
+		ObservationAt: now.Add(-10 * time.Minute), ValidUntil: now.Add(time.Hour), BaseStateHash: "state",
+		InputDigest: "confirm-input", PlanDigest: "confirm-plan", Confidence: "high", SummaryJSON: "{}",
+	}
+	actions := []storage.RecommendationAction{
+		{
+			Sequence: 1, ActionType: "set_group_ratio", Status: "pending", ScopeType: "group", ScopeID: "Plus",
+			ReasonCode: "test", BeforeJSON: `{"ratio":1}`, AfterJSON: `{"ratio":0.98}`, ImpactJSON: "{}",
+		},
+		{
+			Sequence: 2, ActionType: "set_group_ratio", Status: "pending", ScopeType: "group", ScopeID: "Plus",
+			ReasonCode: "test", BeforeJSON: `{"ratio":1}`, AfterJSON: `{"ratio":0.97}`, ImpactJSON: "{}",
+			BlockedReason: "压力场景未通过",
+		},
+	}
+	if err := repo.CreatePlan(plan, actions, nil); err != nil {
+		t.Fatal(err)
+	}
+	control := storage.EffectiveStrategyPriceControlForGroup(storage.DefaultStrategyPolicy(), "Plus")
+	control.LowerConfirmations = 2
+	control.LowerStableWindowMinutes = 60
+	assessment := (&Service{repo: repo}).assessRatioAutomation(
+		"Plus", "lower", 1, 0.98,
+		storage.MarginAggregate{Revenue: 100, CoverageRate: 1}, control, false, now,
+	)
+	if !assessment.eligible || assessment.confirmationCount != 2 {
+		t.Fatalf("confirmation assessment = %#v", assessment)
+	}
+}
+
+func TestRatioAutomationDataGates(t *testing.T) {
+	control := storage.EffectiveStrategyPriceControlForGroup(storage.DefaultStrategyPolicy(), "Plus")
+	control.MinRevenue = 10
+	control.RaiseMinCoverage = 0.8
+	assessment := (&Service{}).assessRatioAutomation(
+		"Plus", "raise", 1, 1.05,
+		storage.MarginAggregate{Revenue: 5, CoverageRate: 0.4},
+		control, false, time.Now(),
+	)
+	if assessment.eligible || len(assessment.reasons) != 2 {
+		t.Fatalf("automation assessment = %#v", assessment)
+	}
+	joined := strings.Join(assessment.reasons, "；")
+	if !strings.Contains(joined, "收入") || !strings.Contains(joined, "覆盖率") {
+		t.Fatalf("automation reasons = %#v", assessment.reasons)
+	}
+}
+
+func TestTargetControlMovesMarginInsideConfiguredBand(t *testing.T) {
+	now := time.Now()
+	binding := storage.DownstreamKeyBinding{
+		DownstreamChannelID: 23,
+		UpstreamChannelID:   1,
+		UpstreamKeyID:       3886,
+		UpstreamKeyGroup:    "plus",
+		UpstreamRatio:       0.8,
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"Plus": 1},
+		Channels: []downstream.RemoteChannel{{
+			ID: 23, Name: "plus", Status: 1, Models: "gpt-test",
+			Priority: 100, Weight: 100, Groups: []string{"Plus"}, Binding: &binding,
+		}},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{{
+		DownstreamChannelID: 23, DownstreamGroup: "Plus", ModelName: "gpt-test",
+		Revenue: 100, Cost: 80, ExpectedRevenue: 100, ExpectedCost: 80,
+		Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now,
+	}}
+	policy := storage.DefaultStrategyPolicy()
+	policy.TargetMargin = 0.15
+	policy.BandLow = 0.10
+	policy.BandHigh = 0.25
+	policy.HardFloor = 0.05
+	policy.TargetDeadband = 0.01
+	policy.MaxPrimaryShare = 1
+	policy.MinPrimaryChannels = 1
+	policy.MaxLowerPct = 0.05
+	policy.RatioPrecision = 3
+
+	_, bandActions, _, err := (&Service{}).buildPlan(policy, state, facts, facts, nil, healthSummary{}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range bandActions {
+		if action.ActionType == "set_group_ratio" {
+			t.Fatalf("band mode changed ratio inside configured band: %#v", action)
+		}
+	}
+
+	policy.PriceControlMode = "target"
+	_, targetActions, _, err := (&Service{}).buildPlan(policy, state, facts, facts, nil, healthSummary{}, "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range targetActions {
+		if action.ActionType != "set_group_ratio" {
+			continue
+		}
+		if action.ReasonCode != "margin_target_control" {
+			t.Fatalf("reason code = %s", action.ReasonCode)
+		}
+		var after map[string]float64
+		if err := json.Unmarshal([]byte(action.AfterJSON), &after); err != nil {
+			t.Fatal(err)
+		}
+		if after["ratio"] >= 1 {
+			t.Fatalf("target control ratio = %f, want lower than current", after["ratio"])
+		}
+		return
+	}
+	t.Fatal("target control did not produce a ratio action")
+}
+
 func TestRatioPrecisionSelectsPassingGridCandidate(t *testing.T) {
 	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.04}}
 	ratio, results := selectRatioCandidate(0.0627, 0.06, 0.057, 0.063, 3, routes, 0.33, 1)
@@ -980,6 +1197,36 @@ func TestRatioPrecisionFindsNextSafeGridValue(t *testing.T) {
 	}
 	if !scenarioResultsPassed(results) {
 		t.Fatalf("selected results did not pass: %#v", results)
+	}
+}
+
+func TestRatioPrecisionSelectsSafeGridCandidateClosestToTarget(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.04}}
+	ratio, results := selectRatioCandidate(0.0624, 0.06, 0.057, 0.063, 3, routes, 0.10, 1, 0.36)
+	if ratio != 0.063 {
+		t.Fatalf("selected ratio = %f, want 0.063", ratio)
+	}
+	if !scenarioResultsPassed(results) {
+		t.Fatalf("selected results did not pass: %#v", results)
+	}
+}
+
+func TestRatioPrecisionUsesNextGridWhenProposalRoundsToCurrent(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.8}}
+	ratio, results := selectRatioCandidate(1.001, 1, 0.9, 1.1, 2, routes, 0.10, 1, 0.25)
+	if ratio != 1.01 {
+		t.Fatalf("selected ratio = %f, want 1.01", ratio)
+	}
+	if !scenarioResultsPassed(results) {
+		t.Fatalf("selected results did not pass: %#v", results)
+	}
+}
+
+func TestRatioPrecisionKeepsCurrentWhenNextGridOvershootsTarget(t *testing.T) {
+	routes := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.9}}
+	ratio, _ := selectRatioCandidate(1.001, 1, 0.9, 1.1, 2, routes, 0, 1, 0.101)
+	if ratio != 1 {
+		t.Fatalf("selected ratio = %f, want current 1", ratio)
 	}
 }
 

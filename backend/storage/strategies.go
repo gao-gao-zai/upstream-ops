@@ -20,6 +20,14 @@ func DefaultStrategyPolicy() StrategyPolicy {
 	return StrategyPolicy{
 		Name: "默认利润策略", Enabled: true, Mode: "recommend",
 		TargetMargin: 0.15, BandLow: 0.13, BandHigh: 0.17, HardFloor: 0.10,
+		PriceControlMode: "band", TargetDeadband: 0.01,
+		RaiseWindowMinutes: 1440, LowerWindowMinutes: 60, LowerStableWindowMinutes: 1440, LowerConfirmations: 1,
+		MinRatioChangePct: 0, RaiseCooldownMinutes: 30, LowerCooldownMinutes: 30,
+		RaiseMinCoverage: 0, LowerMinCoverage: 0, MinRevenue: 0,
+		DailyMaxRaisePct: 0, DailyMaxLowerPct: 0,
+		MaxConsecutiveRaises: 0, MaxConsecutiveLowers: 0,
+		RaiseToLowerLockMinutes: 0, LowerToRaiseLockMinutes: 0,
+		EmergencyRaiseEnabled: false, EmergencyMargin: 0.08, EmergencyMaxRaisePct: 0.05,
 		MaxPrimaryShare: 0.70, MinPrimaryChannels: 2,
 		MaxRaisePct: 0.05, MaxLowerPct: 0.02, PriceGain: 0.40,
 		RatioPrecision: 4,
@@ -36,6 +44,8 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		GroupBandLows:          map[string]float64{},
 		GroupBandHighsJSON:     "{}",
 		GroupBandHighs:         map[string]float64{},
+		GroupPriceControlsJSON: "{}",
+		GroupPriceControls:     map[string]StrategyGroupPriceControl{},
 		EventDebounceSecs:      30,
 		Version:                1,
 	}
@@ -76,6 +86,9 @@ func (r *Strategies) SavePolicy(policy *StrategyPolicy) error {
 }
 
 func decodeStrategyPolicy(policy *StrategyPolicy) error {
+	if strings.TrimSpace(policy.PriceControlMode) == "" {
+		policy.PriceControlMode = "band"
+	}
 	if err := decodeStrategyEventTriggers(policy); err != nil {
 		return err
 	}
@@ -91,9 +104,14 @@ func decodeStrategyPolicy(policy *StrategyPolicy) error {
 	if err != nil {
 		return err
 	}
+	groupControls, err := decodeStrategyGroupPriceControls(policy.GroupPriceControlsJSON)
+	if err != nil {
+		return err
+	}
 	policy.GroupTargetMargins = groupTargets
 	policy.GroupBandLows = groupLows
 	policy.GroupBandHighs = groupHighs
+	policy.GroupPriceControls = groupControls
 	return nil
 }
 
@@ -113,12 +131,18 @@ func encodeStrategyPolicy(policy *StrategyPolicy) error {
 	if err != nil {
 		return err
 	}
+	groupControls, controlsJSON, err := encodeStrategyGroupPriceControls(policy.GroupPriceControls)
+	if err != nil {
+		return err
+	}
 	policy.GroupTargetMargins = groupTargets
 	policy.GroupTargetMarginsJSON = targetsJSON
 	policy.GroupBandLows = groupLows
 	policy.GroupBandLowsJSON = lowsJSON
 	policy.GroupBandHighs = groupHighs
 	policy.GroupBandHighsJSON = highsJSON
+	policy.GroupPriceControls = groupControls
+	policy.GroupPriceControlsJSON = controlsJSON
 	return nil
 }
 
@@ -184,8 +208,54 @@ func encodeStrategyGroupMarginMap(values map[string]float64, kind string) (map[s
 	return normalized, string(value), nil
 }
 
+func NormalizeStrategyGroupPriceControls(values map[string]StrategyGroupPriceControl) (map[string]StrategyGroupPriceControl, error) {
+	if len(values) > 500 {
+		return nil, errors.New("分组调价覆写数量不能超过 500")
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	normalized := make(map[string]StrategyGroupPriceControl, len(values))
+	for _, key := range keys {
+		group := strings.TrimSpace(key)
+		if group == "" || len(group) > 191 {
+			return nil, errors.New("分组名称无效")
+		}
+		if _, exists := normalized[group]; exists {
+			return nil, fmt.Errorf("分组 %s 的调价覆写重复", group)
+		}
+		normalized[group] = values[key]
+	}
+	return normalized, nil
+}
+
+func decodeStrategyGroupPriceControls(raw string) (map[string]StrategyGroupPriceControl, error) {
+	values := map[string]StrategyGroupPriceControl{}
+	if strings.TrimSpace(raw) == "" {
+		return values, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return nil, err
+	}
+	return NormalizeStrategyGroupPriceControls(values)
+}
+
+func encodeStrategyGroupPriceControls(values map[string]StrategyGroupPriceControl) (map[string]StrategyGroupPriceControl, string, error) {
+	normalized, err := NormalizeStrategyGroupPriceControls(values)
+	if err != nil {
+		return nil, "", err
+	}
+	value, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, "", err
+	}
+	return normalized, string(value), nil
+}
+
 func StrategyMarginBandOverrideGroups(policy StrategyPolicy) []string {
-	groups := make(map[string]struct{}, len(policy.GroupTargetMargins)+len(policy.GroupBandLows)+len(policy.GroupBandHighs))
+	groups := make(map[string]struct{}, len(policy.GroupTargetMargins)+len(policy.GroupBandLows)+len(policy.GroupBandHighs)+len(policy.GroupPriceControls))
 	for group := range policy.GroupTargetMargins {
 		groups[strings.TrimSpace(group)] = struct{}{}
 	}
@@ -193,6 +263,9 @@ func StrategyMarginBandOverrideGroups(policy StrategyPolicy) []string {
 		groups[strings.TrimSpace(group)] = struct{}{}
 	}
 	for group := range policy.GroupBandHighs {
+		groups[strings.TrimSpace(group)] = struct{}{}
+	}
+	for group := range policy.GroupPriceControls {
 		groups[strings.TrimSpace(group)] = struct{}{}
 	}
 	result := make([]string, 0, len(groups))
@@ -218,6 +291,94 @@ func StrategyMarginBandForGroup(policy StrategyPolicy, group string) (target, lo
 	}
 	if override, ok := policy.GroupBandHighs[group]; ok {
 		high = override
+	}
+	return target, low, high
+}
+
+type EffectiveStrategyPriceControl struct {
+	TargetDeadband           float64
+	RaiseWindowMinutes       int
+	LowerWindowMinutes       int
+	LowerStableWindowMinutes int
+	LowerConfirmations       int
+	MinRatioChangePct        float64
+	RaiseCooldownMinutes     int
+	LowerCooldownMinutes     int
+	RaiseMinCoverage         float64
+	LowerMinCoverage         float64
+	MinRevenue               float64
+	DailyMaxRaisePct         float64
+	DailyMaxLowerPct         float64
+	MaxConsecutiveRaises     int
+	MaxConsecutiveLowers     int
+	RaiseToLowerLockMinutes  int
+	LowerToRaiseLockMinutes  int
+	EmergencyRaiseEnabled    bool
+	EmergencyMargin          float64
+	EmergencyMaxRaisePct     float64
+	AutoRaisePrice           bool
+	AutoLowerPrice           bool
+}
+
+func EffectiveStrategyPriceControlForGroup(policy StrategyPolicy, group string) EffectiveStrategyPriceControl {
+	value := EffectiveStrategyPriceControl{
+		TargetDeadband:           policy.TargetDeadband,
+		RaiseWindowMinutes:       policy.RaiseWindowMinutes,
+		LowerWindowMinutes:       policy.LowerWindowMinutes,
+		LowerStableWindowMinutes: policy.LowerStableWindowMinutes,
+		LowerConfirmations:       policy.LowerConfirmations,
+		MinRatioChangePct:        policy.MinRatioChangePct,
+		RaiseCooldownMinutes:     policy.RaiseCooldownMinutes,
+		LowerCooldownMinutes:     policy.LowerCooldownMinutes,
+		RaiseMinCoverage:         policy.RaiseMinCoverage,
+		LowerMinCoverage:         policy.LowerMinCoverage,
+		MinRevenue:               policy.MinRevenue,
+		DailyMaxRaisePct:         policy.DailyMaxRaisePct,
+		DailyMaxLowerPct:         policy.DailyMaxLowerPct,
+		MaxConsecutiveRaises:     policy.MaxConsecutiveRaises,
+		MaxConsecutiveLowers:     policy.MaxConsecutiveLowers,
+		RaiseToLowerLockMinutes:  policy.RaiseToLowerLockMinutes,
+		LowerToRaiseLockMinutes:  policy.LowerToRaiseLockMinutes,
+		EmergencyRaiseEnabled:    policy.EmergencyRaiseEnabled,
+		EmergencyMargin:          policy.EmergencyMargin,
+		EmergencyMaxRaisePct:     policy.EmergencyMaxRaisePct,
+		AutoRaisePrice:           policy.AutoRaisePrice,
+		AutoLowerPrice:           policy.AutoLowerPrice,
+	}
+	override, ok := policy.GroupPriceControls[strings.TrimSpace(group)]
+	if !ok {
+		return value
+	}
+	if override.TargetDeadband != nil {
+		value.TargetDeadband = *override.TargetDeadband
+	}
+	if override.RaiseWindowMinutes != nil {
+		value.RaiseWindowMinutes = *override.RaiseWindowMinutes
+	}
+	if override.LowerWindowMinutes != nil {
+		value.LowerWindowMinutes = *override.LowerWindowMinutes
+	}
+	if override.LowerStableWindowMinutes != nil {
+		value.LowerStableWindowMinutes = *override.LowerStableWindowMinutes
+	}
+	if override.MinRevenue != nil {
+		value.MinRevenue = *override.MinRevenue
+	}
+	if override.AutoRaisePrice != nil {
+		value.AutoRaisePrice = *override.AutoRaisePrice
+	}
+	if override.AutoLowerPrice != nil {
+		value.AutoLowerPrice = *override.AutoLowerPrice
+	}
+	return value
+}
+
+func StrategyPriceControlBandForGroup(policy StrategyPolicy, group string) (target, low, high float64) {
+	target, low, high = StrategyMarginBandForGroup(policy, group)
+	if policy.PriceControlMode == "target" {
+		control := EffectiveStrategyPriceControlForGroup(policy, group)
+		low = target - control.TargetDeadband
+		high = target + control.TargetDeadband
 	}
 	return target, low, high
 }
@@ -291,6 +452,46 @@ func (r *Strategies) ListPlans(limit int) ([]RecommendationPlan, error) {
 func (r *Strategies) Actions(planID uint) ([]RecommendationAction, error) {
 	var list []RecommendationAction
 	err := r.db.Where("plan_id = ?", planID).Order("sequence ASC").Find(&list).Error
+	return list, err
+}
+
+type RatioActionHistory struct {
+	ID            uint
+	Status        string
+	ScopeID       string
+	BeforeJSON    string
+	AfterJSON     string
+	ExecutedAt    *time.Time
+	ObservationAt time.Time
+}
+
+func (r *Strategies) SuccessfulRatioActions(group string, from, to time.Time, limit int) ([]RatioActionHistory, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 2000
+	}
+	var list []RatioActionHistory
+	err := r.db.Table("recommendation_actions AS a").
+		Select("a.id, a.status, a.scope_id, a.before_json, a.after_json, a.executed_at, p.observation_at").
+		Joins("JOIN recommendation_plans AS p ON p.id = a.plan_id").
+		Joins("JOIN strategy_execution_runs AS r ON r.id = a.execution_run_id AND r.status = ?", "applied").
+		Where("a.action_type = ? AND a.scope_type = ? AND a.scope_id = ?", "set_group_ratio", "group", strings.TrimSpace(group)).
+		Where("a.status = ? AND a.executed_at IS NOT NULL AND a.executed_at >= ? AND a.executed_at < ?", "applied", from, to).
+		Order("a.executed_at DESC, a.id DESC").Limit(limit).Scan(&list).Error
+	return list, err
+}
+
+func (r *Strategies) RecentRatioRecommendations(group string, before time.Time, limit int) ([]RatioActionHistory, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	var list []RatioActionHistory
+	err := r.db.Table("recommendation_actions AS a").
+		Select("a.id, a.status, a.scope_id, a.before_json, a.after_json, a.executed_at, p.observation_at").
+		Joins("JOIN recommendation_plans AS p ON p.id = a.plan_id").
+		Where("a.action_type = ? AND a.scope_type = ? AND a.scope_id = ?", "set_group_ratio", "group", strings.TrimSpace(group)).
+		Where("(a.blocked_reason IS NULL OR a.blocked_reason = '')").
+		Where("p.observation_at < ?", before).
+		Order("p.observation_at DESC, a.id DESC").Limit(limit).Scan(&list).Error
 	return list, err
 }
 

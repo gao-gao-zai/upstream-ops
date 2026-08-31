@@ -274,6 +274,16 @@ func RatioGridCandidates(raw, current, minimum, maximum float64, precision int) 
 		}
 		return left < right
 	})
+	if len(values) == 0 {
+		// A raw move smaller than one precision step can round back to the
+		// current ratio. Probe the next representable value in the requested
+		// direction so a useful discrete move is still possible.
+		if raw > current {
+			add((math.Floor(current*scale+1e-9) + 1) / scale)
+		} else if raw < current {
+			add((math.Ceil(current*scale-1e-9) - 1) / scale)
+		}
+	}
 	return values
 }
 

@@ -130,6 +130,7 @@ function groupMarginOverrideGroups(policy: StrategyPolicy | null | undefined) {
     ...Object.keys(policy.group_target_margins ?? {}),
     ...Object.keys(policy.group_band_lows ?? {}),
     ...Object.keys(policy.group_band_highs ?? {}),
+    ...Object.keys(policy.group_price_controls ?? {}),
   ]))
 }
 
@@ -218,9 +219,18 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
     if (!policy || initializedForOpen.current) return
     setForm({
       ...policy,
+      price_control_mode: policy.price_control_mode || "band",
+      target_deadband: policy.target_deadband ?? 0.01,
+      raise_window_minutes: policy.raise_window_minutes || 1440,
+      lower_window_minutes: policy.lower_window_minutes || 60,
+      lower_stable_window_minutes: policy.lower_stable_window_minutes || 1440,
+      lower_confirmations: policy.lower_confirmations || 1,
+      emergency_margin: policy.emergency_margin ?? 0.08,
+      emergency_max_raise_pct: policy.emergency_max_raise_pct ?? policy.max_raise_pct,
       group_target_margins: { ...(policy.group_target_margins ?? {}) },
       group_band_lows: { ...(policy.group_band_lows ?? {}) },
       group_band_highs: { ...(policy.group_band_highs ?? {}) },
+      group_price_controls: { ...(policy.group_price_controls ?? {}) },
     })
     initializedForOpen.current = true
   }, [policy, open])
@@ -283,6 +293,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
   const groupTargets = form.group_target_margins ?? {}
   const groupLows = form.group_band_lows ?? {}
   const groupHighs = form.group_band_highs ?? {}
+  const groupPriceControls = form.group_price_controls ?? {}
   const groupOverrideCount = groupMarginOverrideGroups(form).length
   const toggleEventTrigger = (value: string, enabled: boolean) => {
     const next = enabled
@@ -294,21 +305,33 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
     const nextTargets = { ...groupTargets }
     const nextLows = { ...groupLows }
     const nextHighs = { ...groupHighs }
+    const nextControls = { ...groupPriceControls }
     if (enabled) {
       const band = groupMarginBand(form, group)
       nextTargets[group] = band.target
       nextLows[group] = band.low
       nextHighs[group] = band.high
+      nextControls[group] = {
+        target_deadband: form.target_deadband,
+        raise_window_minutes: form.raise_window_minutes,
+        lower_window_minutes: form.lower_window_minutes,
+        lower_stable_window_minutes: form.lower_stable_window_minutes,
+        min_revenue: form.min_revenue,
+        auto_raise_price: form.auto_raise_price,
+        auto_lower_price: form.auto_lower_price,
+      }
     } else {
       delete nextTargets[group]
       delete nextLows[group]
       delete nextHighs[group]
+      delete nextControls[group]
     }
     setForm({
       ...form,
       group_target_margins: nextTargets,
       group_band_lows: nextLows,
       group_band_highs: nextHighs,
+      group_price_controls: nextControls,
     })
   }
   const updateGroupBand = (group: string, field: "group_band_lows" | "group_target_margins" | "group_band_highs", event: ChangeEvent<HTMLInputElement>) => {
@@ -316,6 +339,15 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       ...form,
       [field]: { ...(form[field] ?? {}), [group]: Number(event.target.value) / 100 },
     })
+  }
+  const updateGroupControl = (group: string, key: "target_deadband" | "raise_window_minutes" | "lower_window_minutes" | "lower_stable_window_minutes" | "min_revenue" | "auto_raise_price" | "auto_lower_price", value: number | boolean) => {
+    setForm((current) => current ? {
+      ...current,
+      group_price_controls: {
+        ...(current.group_price_controls ?? {}),
+        [group]: { ...(current.group_price_controls?.[group] ?? {}), [key]: value },
+      },
+    } : current)
   }
 
   return (
@@ -341,6 +373,30 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
 
           <div className="border-t border-border pt-4">
             <p className="mb-3 text-sm font-semibold">利润区间</p>
+            <div className="mb-3 grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>调价触发方式</Label>
+                <Select value={form.price_control_mode} onValueChange={(price_control_mode) => setForm({ ...form, price_control_mode: price_control_mode as StrategyPolicy["price_control_mode"] })}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="band">超出上下限时调整</SelectItem>
+                    <SelectItem value="target">持续向中心靠拢</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>中心死区（百分点）</Label>
+                <Input
+                  type="number"
+                  min="0.1"
+                  max="25"
+                  step="0.1"
+                  disabled={form.price_control_mode !== "target"}
+                  value={(form.target_deadband * 100).toString()}
+                  onChange={numberField("target_deadband", 100)}
+                />
+              </div>
+            </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5"><Label>硬底线 (%)</Label><Input type="number" step="0.1" value={(form.hard_floor * 100).toString()} onChange={numberField("hard_floor", 100)} /></div>
               <div className="space-y-1.5"><Label>目标下限 (%)</Label><Input type="number" step="0.1" value={(form.band_low * 100).toString()} onChange={numberField("band_low", 100)} /></div>
@@ -362,6 +418,8 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
                   const overridden = Object.prototype.hasOwnProperty.call(groupTargets, group)
                     || Object.prototype.hasOwnProperty.call(groupLows, group)
                     || Object.prototype.hasOwnProperty.call(groupHighs, group)
+                    || Object.prototype.hasOwnProperty.call(groupPriceControls, group)
+                  const priceOverride = groupPriceControls[group] ?? {}
                   const band = groupMarginBand(form, group)
                   const upstreamPrice = groupUpstreamPrices[group] ?? "1"
                   const upstreamPriceValue = upstreamPrice.trim() === "" ? Number.NaN : Number(upstreamPrice)
@@ -399,6 +457,32 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
                           </div>
                         ))}
                       </div>
+                      <div className="mt-2 grid grid-cols-2 gap-2 border-t border-border/70 pt-2 sm:grid-cols-5">
+                        {([
+                          ["target_deadband", "死区 (%)", (priceOverride.target_deadband ?? form.target_deadband) * 100, 100],
+                          ["raise_window_minutes", "涨价窗口", priceOverride.raise_window_minutes ?? form.raise_window_minutes, 1],
+                          ["lower_window_minutes", "降价窗口", priceOverride.lower_window_minutes ?? form.lower_window_minutes, 1],
+                          ["lower_stable_window_minutes", "稳定窗口", priceOverride.lower_stable_window_minutes ?? form.lower_stable_window_minutes, 1],
+                          ["min_revenue", "最低收入", priceOverride.min_revenue ?? form.min_revenue, 1],
+                        ] as const).map(([key, label, value, divisor]) => (
+                          <div key={key} className="space-y-1">
+                            <Label className="text-[11px] text-muted-foreground">{label}</Label>
+                            <Input
+                              type="number"
+                              min="0"
+                              step={key === "target_deadband" ? "0.1" : "1"}
+                              disabled={!overridden}
+                              value={value.toString()}
+                              onChange={(event) => updateGroupControl(group, key, Number(event.target.value) / divisor)}
+                              className="h-8 text-right tabular-nums"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-x-5 gap-y-2">
+                        <label className="flex items-center gap-2 text-xs"><Switch disabled={!overridden} checked={priceOverride.auto_raise_price ?? form.auto_raise_price} onCheckedChange={(value) => updateGroupControl(group, "auto_raise_price", value)} />自动涨价</label>
+                        <label className="flex items-center gap-2 text-xs"><Switch disabled={!overridden} checked={priceOverride.auto_lower_price ?? form.auto_lower_price} onCheckedChange={(value) => updateGroupControl(group, "auto_lower_price", value)} />自动降价</label>
+                      </div>
                       <div className="mt-2 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3 border-t border-border/70 pt-2">
                         <div className="space-y-1">
                           <Label className="text-[11px] text-muted-foreground">上游价格</Label>
@@ -430,6 +514,45 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
           </div>
 
           <div className="border-t border-border pt-4">
+            <p className="mb-3 text-sm font-semibold">调价节奏</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5"><Label>涨价统计窗口 (分钟)</Label><Input type="number" min="15" max="1440" value={form.raise_window_minutes.toString()} onChange={numberField("raise_window_minutes")} /></div>
+              <div className="space-y-1.5"><Label>降价统计窗口 (分钟)</Label><Input type="number" min="15" max="1440" value={form.lower_window_minutes.toString()} onChange={numberField("lower_window_minutes")} /></div>
+              <div className="space-y-1.5"><Label>降价稳定窗口 (分钟)</Label><Input type="number" min="15" max="1440" value={form.lower_stable_window_minutes.toString()} onChange={numberField("lower_stable_window_minutes")} /></div>
+              <div className="space-y-1.5"><Label>降价连续确认次数</Label><Input type="number" min="1" max="12" value={form.lower_confirmations.toString()} onChange={numberField("lower_confirmations")} /></div>
+              <div className="space-y-1.5"><Label>最小倍率变化 (%)</Label><Input type="number" min="0" max="25" step="0.1" value={(form.min_ratio_change_pct * 100).toString()} onChange={numberField("min_ratio_change_pct", 100)} /></div>
+              <div className="space-y-1.5"><Label>涨价冷却 (分钟)</Label><Input type="number" min="0" max="10080" value={form.raise_cooldown_minutes.toString()} onChange={numberField("raise_cooldown_minutes")} /></div>
+              <div className="space-y-1.5"><Label>降价冷却 (分钟)</Label><Input type="number" min="0" max="10080" value={form.lower_cooldown_minutes.toString()} onChange={numberField("lower_cooldown_minutes")} /></div>
+              <div className="space-y-1.5"><Label>涨价后禁止降价 (分钟)</Label><Input type="number" min="0" max="10080" value={form.raise_to_lower_lock_minutes.toString()} onChange={numberField("raise_to_lower_lock_minutes")} /></div>
+              <div className="space-y-1.5"><Label>降价后禁止涨价 (分钟)</Label><Input type="number" min="0" max="10080" value={form.lower_to_raise_lock_minutes.toString()} onChange={numberField("lower_to_raise_lock_minutes")} /></div>
+            </div>
+          </div>
+
+          <div className="border-t border-border pt-4">
+            <p className="mb-3 text-sm font-semibold">数据与累计限制</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5"><Label>涨价最低成本覆盖率 (%)</Label><Input type="number" min="0" max="100" step="1" value={(form.raise_min_coverage * 100).toString()} onChange={numberField("raise_min_coverage", 100)} /></div>
+              <div className="space-y-1.5"><Label>降价最低成本覆盖率 (%)</Label><Input type="number" min="0" max="100" step="1" value={(form.lower_min_coverage * 100).toString()} onChange={numberField("lower_min_coverage", 100)} /></div>
+              <div className="space-y-1.5"><Label>最低有效收入</Label><Input type="number" min="0" step="0.01" value={form.min_revenue.toString()} onChange={numberField("min_revenue")} /></div>
+              <div className="space-y-1.5"><Label>单日累计涨幅上限 (%)</Label><Input type="number" min="0" max="100" step="0.1" value={(form.daily_max_raise_pct * 100).toString()} onChange={numberField("daily_max_raise_pct", 100)} /></div>
+              <div className="space-y-1.5"><Label>单日累计降幅上限 (%)</Label><Input type="number" min="0" max="100" step="0.1" value={(form.daily_max_lower_pct * 100).toString()} onChange={numberField("daily_max_lower_pct", 100)} /></div>
+              <div className="space-y-1.5"><Label>最大连续涨价次数</Label><Input type="number" min="0" max="100" value={form.max_consecutive_raises.toString()} onChange={numberField("max_consecutive_raises")} /></div>
+              <div className="space-y-1.5"><Label>最大连续降价次数</Label><Input type="number" min="0" max="100" value={form.max_consecutive_lowers.toString()} onChange={numberField("max_consecutive_lowers")} /></div>
+            </div>
+          </div>
+
+          <div className="border-t border-border pt-4">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <p className="text-sm font-semibold">紧急止损</p>
+              <Switch checked={form.emergency_raise_enabled} onCheckedChange={(emergency_raise_enabled) => setForm({ ...form, emergency_raise_enabled })} />
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5"><Label>紧急利润率 (%)</Label><Input disabled={!form.emergency_raise_enabled} type="number" min="0" step="0.1" value={(form.emergency_margin * 100).toString()} onChange={numberField("emergency_margin", 100)} /></div>
+              <div className="space-y-1.5"><Label>紧急单次最大涨幅 (%)</Label><Input disabled={!form.emergency_raise_enabled} type="number" min="0" max="100" step="0.1" value={(form.emergency_max_raise_pct * 100).toString()} onChange={numberField("emergency_max_raise_pct", 100)} /></div>
+            </div>
+          </div>
+
+          <div className="border-t border-border pt-4">
             <p className="mb-3 text-sm font-semibold">路由与调价</p>
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5"><Label>单渠道最大份额 (%)</Label><Input type="number" value={(form.max_primary_share * 100).toString()} onChange={numberField("max_primary_share", 100)} /></div>
@@ -438,7 +561,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
               <div className="space-y-1.5"><Label>单次最大降价 (%)</Label><Input type="number" step="0.1" value={(form.max_lower_pct * 100).toString()} onChange={numberField("max_lower_pct", 100)} /></div>
               <div className="space-y-1.5"><Label>价格控制增益</Label><Input type="number" step="0.05" value={form.price_gain.toString()} onChange={numberField("price_gain")} /></div>
               <div className="space-y-1.5"><Label>倍率小数位数</Label><Select value={String(form.ratio_precision || 4)} onValueChange={(value) => setForm({ ...form, ratio_precision: Number(value) })}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{[2, 3, 4, 5, 6].map((value) => <SelectItem key={value} value={String(value)}>{value} 位（步长 0.{String(1).padStart(value - 1, "0")}1）</SelectItem>)}</SelectContent></Select></div>
-              <div className="space-y-1.5"><Label>冷却时间 (分钟)</Label><Input type="number" value={form.cooldown_minutes.toString()} onChange={numberField("cooldown_minutes")} /></div>
+              <div className="space-y-1.5"><Label>非价格动作冷却 (分钟)</Label><Input type="number" value={form.cooldown_minutes.toString()} onChange={numberField("cooldown_minutes")} /></div>
             </div>
           </div>
 
