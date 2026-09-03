@@ -22,7 +22,10 @@ import (
 
 const (
 	initialLookback    = time.Hour
-	maxCollectLookback = 24 * time.Hour
+	// maxCollectLookback 限制单轮最多回看多久的下游日志。健康判定只依赖近期
+	// 样本，24h 的回看会拉出 300+ 页日志、超过 collect_timeout，导致“永远拉
+	// 不完 → last_collected_at 冻结”的死循环；2h 保证单轮一定能在超时内完成。
+	maxCollectLookback = 2 * time.Hour
 	matchWindow        = 2 * time.Minute
 	probeMaxAttempts   = 3
 )
@@ -186,7 +189,11 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
-	if complete {
+	// 只要这一轮拿到了日志（哪怕不完整）就推进游标。原逻辑只在 complete=true
+	// 时才推进，一旦某轮没拉完，last_collected_at 就冻结，回看窗口被推到上限，
+	// 形成“拉不完 → 不推进 → 窗口更大 → 更拉不完”的死循环。没拉到的尾部日志
+	// 会被跳过（健康判定只看近期样本），但采集能持续前进。
+	if complete || len(logs) > 0 {
 		dueIDs := storage.SortedTargetIDs(collectTargets)
 		if err := s.repo.MarkTargetsCollected(dueIDs, now); err != nil {
 			return err

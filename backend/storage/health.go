@@ -790,12 +790,24 @@ func (r *Health) MarkTargetsCollected(targetIDs []uint, at time.Time) error {
 }
 
 func (r *Health) CollectionStart(downstreamID uint, fallback time.Time) (time.Time, error) {
-	var latest HealthObservation
-	result := r.db.
-		Joins("JOIN health_targets ON health_targets.id = health_observations.target_id").
-		Where("health_targets.downstream_id = ? AND health_observations.source = ?", downstreamID, "downstream").
-		Order("health_observations.started_at DESC").
-		Select("health_observations.started_at").
+	// 先取该下游的 target id（小表，走 downstream_id 索引），再单独查大表。
+	// 原来的 JOIN 会让 MySQL 走 (target_id, source, source_record_id) 唯一索引
+	// 并对数万行做 filesort，实测 9s+ 的超慢查询正是它；拆成两步后可直接用
+	// (source, started_at) 索引反向扫描，几乎 O(1)。
+	var targetIDs []uint
+	if err := r.db.Model(&HealthTarget{}).Where("downstream_id = ?", downstreamID).Pluck("id", &targetIDs).Error; err != nil {
+		return fallback, err
+	}
+	if len(targetIDs) == 0 {
+		return fallback, nil
+	}
+	var latest struct {
+		StartedAt time.Time
+	}
+	result := r.db.Model(&HealthObservation{}).
+		Select("started_at").
+		Where("target_id IN ? AND source = ?", targetIDs, "downstream").
+		Order("started_at DESC").
 		Limit(1).
 		Find(&latest)
 	if result.Error != nil {

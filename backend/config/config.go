@@ -364,7 +364,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.concurrency", 4)
 
 	// 历史清理：每天凌晨 3:17 跑一次（6 字段 cron 含秒），
-	// monitor 30 天 / balance 90 天 / notify 90 天。rate_change_logs 不清理（业务核心数据）。
+	// monitor 14 天 / balance 90 天 / notify 90 天。rate_change_logs 不清理（业务核心数据）。
 	v.SetDefault("scheduler.retention.cron", "0 17 3 * * *")
 	v.SetDefault("scheduler.retention.monitorLogsDays", 30)
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
@@ -372,7 +372,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.eventLogsDays", 180)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
 	v.SetDefault("scheduler.retention.marginFactsDays", 365)
-	v.SetDefault("scheduler.retention.healthObservationsDays", 30)
+	v.SetDefault("scheduler.retention.healthObservationsDays", 14)
 
 	v.SetDefault("auth.enabled", true)
 	v.SetDefault("auth.username", "admin")
