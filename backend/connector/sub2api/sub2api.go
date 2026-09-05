@@ -109,6 +109,21 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	for k, v := range ch.CaptchaParams {
 		body[k] = v
 	}
+	geeTestAliases := map[string]string{
+		"challenge":      "geetest_challenge",
+		"validate":       "geetest_validate",
+		"seccode":        "geetest_seccode",
+		"captcha_id":     "geetest_captcha_id",
+		"lot_number":     "geetest_lot_number",
+		"captcha_output": "geetest_captcha_output",
+		"pass_token":     "geetest_pass_token",
+		"gen_time":       "geetest_gen_time",
+	}
+	for source, target := range geeTestAliases {
+		if value := ch.CaptchaParams[source]; value != "" {
+			body[target] = value
+		}
+	}
 	if ch.TurnstileToken != "" {
 		body["turnstile_token"] = ch.TurnstileToken
 	}

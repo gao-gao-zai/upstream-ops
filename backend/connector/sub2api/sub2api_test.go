@@ -64,6 +64,9 @@ func TestLoginAddsGeeTestParams(t *testing.T) {
 		if body["lot_number"] != "lot" || body["captcha_output"] != "output" || body["pass_token"] != "pass" || body["gen_time"] != "time" {
 			t.Fatalf("body = %#v", body)
 		}
+		if body["geetest_lot_number"] != "lot" || body["geetest_captcha_output"] != "output" || body["geetest_pass_token"] != "pass" || body["geetest_gen_time"] != "time" {
+			t.Fatalf("missing upstream GeeTest fields: %#v", body)
+		}
 		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"access_token":"token","refresh_token":"refresh","expires_in":3600}}`))
 	}))
 	defer server.Close()

@@ -11,8 +11,23 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-// solveRemoteGeeTest implements the createTask/getTaskResult dialect shared by
-// the JSON APIs used by 2Captcha, Anti-Captcha, YesCaptcha and CapSolver.
+type remoteTaskCreateRequest struct {
+	ClientKey string                 `json:"clientKey"`
+	Task      remoteGeeTestTaskInput `json:"task"`
+}
+
+type remoteGeeTestTaskInput struct {
+	Type             string            `json:"type"`
+	WebsiteURL       string            `json:"websiteURL"`
+	GT               string            `json:"gt,omitempty"`
+	Challenge        string            `json:"challenge,omitempty"`
+	APIServer        string            `json:"apiServer,omitempty"`
+	CaptchaID        string            `json:"captchaId,omitempty"`
+	Version          int               `json:"version,omitempty"`
+	InitParameters   map[string]string `json:"initParameters,omitempty"`
+	GeeTestAPIServer string            `json:"geetestApiServerSubdomain,omitempty"`
+}
+
 func solveRemoteGeeTest(ctx context.Context, client *resty.Client, apiKey, base, provider string, req SolveRequest, taskType string) (*Solution, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("%s: api key is empty", provider)
@@ -24,31 +39,49 @@ func solveRemoteGeeTest(ctx context.Context, client *resty.Client, apiKey, base,
 		return nil, fmt.Errorf("%s: unsupported captcha type %q", provider, req.Type)
 	}
 
-	task := map[string]any{
-		"type":       taskType,
-		"websiteURL": req.PageURL,
+	task := remoteGeeTestTaskInput{
+		Type:       taskType,
+		WebsiteURL: req.PageURL,
 	}
 	if req.Type == CaptchaGeeTestV3 {
 		if strings.TrimSpace(req.SiteKey) == "" || strings.TrimSpace(req.Challenge) == "" {
 			return nil, fmt.Errorf("%s: GeeTest v3 requires gt and challenge", provider)
 		}
-		task["gt"] = req.SiteKey
-		task["challenge"] = req.Challenge
+		task.GT = req.SiteKey
+		task.Challenge = req.Challenge
 		if strings.TrimSpace(req.APIServer) != "" {
-			task["apiServer"] = req.APIServer
+			task.APIServer = req.APIServer
 		}
 	} else {
 		if strings.TrimSpace(req.CaptchaID) == "" {
 			return nil, fmt.Errorf("%s: GeeTest v4 requires captchaId", provider)
 		}
-		task["captchaId"] = req.CaptchaID
+		task.CaptchaID = req.CaptchaID
 	}
 
-	createBody := map[string]any{"clientKey": apiKey, "task": task}
+	if provider == "2captcha" {
+		task.Type = "GeeTestTaskProxyless"
+		task.GeeTestAPIServer = task.APIServer
+		task.APIServer = ""
+		if req.Type == CaptchaGeeTestV4 {
+			task.Version = 4
+			task.InitParameters = map[string]string{"captcha_id": req.CaptchaID}
+			task.CaptchaID = ""
+		}
+	}
+	createBody := remoteTaskCreateRequest{ClientKey: apiKey, Task: task}
+	payload, err := json.Marshal(createBody)
+	if err != nil {
+		return nil, fmt.Errorf("%s GeeTest createTask encode: %w", provider, err)
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(base), "/")
+	if strings.HasSuffix(endpoint, "/createTask") {
+		endpoint = strings.TrimSuffix(endpoint, "/createTask")
+	}
 	resp, err := client.R().SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
-		SetBody(createBody).
-		Post(strings.TrimRight(base, "/") + "/createTask")
+		SetBody(payload).
+		Post(endpoint + "/createTask")
 	if err != nil {
 		return nil, fmt.Errorf("%s GeeTest createTask http: %w", provider, err)
 	}
@@ -75,7 +108,7 @@ func solveRemoteGeeTest(ctx context.Context, client *resty.Client, apiKey, base,
 			if time.Now().After(deadline) {
 				return nil, fmt.Errorf("%s GeeTest: timed out waiting for solution", provider)
 			}
-			solution, ready, err := fetchRemoteGeeTestResult(ctx, client, apiKey, base, provider, taskID, req.Type)
+			solution, ready, err := fetchRemoteGeeTestResult(ctx, client, apiKey, endpoint, provider, taskID, req.Type)
 			if err != nil {
 				return nil, err
 			}
@@ -155,6 +188,8 @@ func fetchRemoteGeeTestResult(ctx context.Context, client *resty.Client, apiKey,
 
 func geeTestTaskType(provider, captchaType string) string {
 	switch provider {
+	case "2captcha":
+		return "GeeTestTaskProxyless"
 	case "capsolver":
 		if captchaType == CaptchaGeeTestV4 {
 			return "GeeTestV4TaskProxyLess"
