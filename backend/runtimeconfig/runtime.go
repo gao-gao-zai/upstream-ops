@@ -28,6 +28,7 @@ type Manager struct {
 	scheduler        *scheduler.Scheduler
 	proxyConfig      config.ProxyConfig
 	upstreamConfig   config.UpstreamConfig
+	schedulerConfig  config.SchedulerConfig
 }
 
 type ApplyResult struct {
@@ -83,6 +84,22 @@ func (m *Manager) CurrentUpstream() config.UpstreamConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.upstreamConfig
+}
+
+func (m *Manager) SetSchedulerConfig(cfg config.SchedulerConfig) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.schedulerConfig = cfg
+}
+
+func (m *Manager) CurrentSchedulerConcurrency() int {
+	m.mu.RLock()
+	concurrency := m.schedulerConfig.Concurrency
+	m.mu.RUnlock()
+	if concurrency <= 0 {
+		return 1
+	}
+	return concurrency
 }
 
 func (m *Manager) AuthMiddleware() gin.HandlerFunc {
@@ -166,6 +183,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	m.scheduler = newScheduler
 	m.proxyConfig = cfg.Proxy
 	m.upstreamConfig = cfg.Upstream.WithDefaults()
+	m.schedulerConfig = cfg.Scheduler
 	m.mu.Unlock()
 
 	if oldScheduler != nil {

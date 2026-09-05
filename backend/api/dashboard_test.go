@@ -10,15 +10,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/channel"
+	"github.com/bejix/upstream-ops/backend/config"
 	_ "github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/progress"
+	runtimeconfig "github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -742,6 +745,69 @@ func TestSyncAllChannelsEmitsChannelMetadata(t *testing.T) {
 	}
 }
 
+func TestSyncAllChannelsHonorsConfiguredConcurrency(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	for _, name := range []string{"a", "b", "c"} {
+		if err := channels.Create(&storage.Channel{
+			Name:           name,
+			Type:           storage.ChannelTypeNewAPI,
+			SiteURL:        "https://" + name + ".example.com",
+			PasswordCipher: "x",
+		}); err != nil {
+			t.Fatalf("create channel %s: %v", name, err)
+		}
+	}
+
+	monitor := &parallelSyncMonitor{
+		started: make(chan uint, 3),
+		release: make(chan struct{}),
+	}
+	runtime := runtimeconfig.New(
+		"", "", nil, nil, nil, nil, nil,
+		config.ProxyConfig{}, config.UpstreamConfig{}, nil,
+	)
+	runtime.SetSchedulerConfig(config.SchedulerConfig{Concurrency: 2})
+
+	r := gin.New()
+	registerChannels(r.Group("/api"), &Deps{
+		Channels: channels,
+		Monitor:  monitor,
+		Runtime:  runtime,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/channels/sync-all", nil)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		r.ServeHTTP(rec, req)
+		close(done)
+	}()
+
+	<-monitor.started
+	<-monitor.started
+	select {
+	case <-monitor.started:
+		t.Fatal("third channel started before a worker was released")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(monitor.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("batch sync did not finish")
+	}
+	if got := monitor.maxActive.Load(); got != 2 {
+		t.Fatalf("max active syncs = %d, want 2", got)
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "成功 3，失败 0") {
+		t.Fatalf("unexpected response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSyncChannelChecksSubscriptionAlerts(t *testing.T) {
 	syncSubscriptionAlertTest(t, "/api/channels/1/sync")
 }
@@ -862,6 +928,35 @@ func (s *stubMonitor) RefreshRates(ctx context.Context, c *storage.Channel) erro
 }
 
 func (s *stubMonitor) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.Channel) error {
+	return nil
+}
+
+type parallelSyncMonitor struct {
+	started   chan uint
+	release   chan struct{}
+	active    atomic.Int32
+	maxActive atomic.Int32
+}
+
+func (s *parallelSyncMonitor) RefreshBalance(_ context.Context, c *storage.Channel) error {
+	current := s.active.Add(1)
+	for {
+		previous := s.maxActive.Load()
+		if current <= previous || s.maxActive.CompareAndSwap(previous, current) {
+			break
+		}
+	}
+	s.started <- c.ID
+	<-s.release
+	s.active.Add(-1)
+	return nil
+}
+
+func (s *parallelSyncMonitor) RefreshRates(context.Context, *storage.Channel) error {
+	return nil
+}
+
+func (s *parallelSyncMonitor) CheckSubscriptionUsageAlerts(context.Context, *storage.Channel) error {
 	return nil
 }
 

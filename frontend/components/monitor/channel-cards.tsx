@@ -517,6 +517,7 @@ export function ChannelCards() {
   // 每个渠道当前 sync 进度（最新一条事件） + 历史事件
   const [syncState, setSyncState] = useState<Record<number, ChannelSyncState>>({})
   const [bulkSync, setBulkSync] = useState<BulkSyncState>({ running: false, completed: 0, total: 0 })
+  const bulkCompletedIDs = useRef<Set<number>>(new Set())
   const anySyncRunning = bulkSync.running || Object.values(syncState).some((s) => s.running)
   const channelPage = pageQuery.data
   const visibleChannels = channelPage?.items ?? []
@@ -637,6 +638,7 @@ export function ChannelCards() {
     }
 
     setBulkSync({ running: true, completed: 0, total: list.length })
+    bulkCompletedIDs.current.clear()
     try {
       await syncAllChannelsStream({
         onEvent: (ev) => {
@@ -652,12 +654,18 @@ export function ChannelCards() {
             if (ev.stage === "done") {
               scheduleHide(ev.channel_id)
             }
+            if (ev.stage === "done" || ev.stage === "error") {
+              bulkCompletedIDs.current.add(ev.channel_id)
+              setBulkSync((prev) => ({
+                ...prev,
+                completed: bulkCompletedIDs.current.size,
+              }))
+            }
           }
 
           if (ev.index != null && ev.total != null) {
             setBulkSync((prev) => ({
               ...prev,
-              completed: Math.max(prev.completed, ev.index ?? prev.completed),
               total: ev.total ?? prev.total,
             }))
           }

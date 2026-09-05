@@ -760,7 +760,7 @@ export default function SettingsPage() {
                 </Field>
                 <Field
                   label="并发数"
-                  description="调度器每轮最多同时处理的任务数。"
+                  description="调度器和手动批量同步每轮最多同时处理的渠道数。"
                 >
                   <Input
                     type="number"

@@ -836,7 +836,6 @@ func syncAllChannels(c *gin.Context, d *Deps) {
 	obs := setupSSE(c)
 	baseCtx := c.Request.Context()
 	total := len(list)
-	var successCount, failedCount int
 
 	if total == 0 {
 		obs.Emit(progress.Event{
@@ -847,42 +846,76 @@ func syncAllChannels(c *gin.Context, d *Deps) {
 		return
 	}
 
+	concurrency := 1
+	if d.Runtime != nil {
+		concurrency = d.Runtime.CurrentSchedulerConcurrency()
+	}
+	if concurrency > total {
+		concurrency = total
+	}
+
+	type syncJob struct {
+		index int
+		ch    storage.Channel
+	}
+	jobs := make(chan syncJob, total)
 	for i := range list {
-		ch := list[i]
-		scoped := channelScopedObserver{
-			base:        obs,
-			channelID:   ch.ID,
-			channelName: ch.Name,
-			index:       i + 1,
-			total:       total,
-		}
-		ctx := progress.WithObserver(baseCtx, scoped)
+		jobs <- syncJob{index: i + 1, ch: list[i]}
+	}
+	close(jobs)
+	results := make(chan progress.Stage, total)
 
-		if err := d.Monitor.RefreshBalance(ctx, &ch); err != nil {
-			failedCount++
-			scoped.Emit(progress.Event{
-				Stage:   progress.StageError,
-				Message: fmt.Sprintf("同步失败：%v", err),
-				Time:    time.Now(),
-			})
-			continue
-		}
-		if err := d.Monitor.CheckSubscriptionUsageAlerts(ctx, &ch); err != nil {
-			failedCount++
-			scoped.Emit(progress.Event{
-				Stage:   progress.StageError,
-				Message: fmt.Sprintf("订阅检查失败：%v", err),
-				Time:    time.Now(),
-			})
-			continue
-		}
+	var workers sync.WaitGroup
+	workers.Add(concurrency)
+	for range concurrency {
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				scoped := channelScopedObserver{
+					base:        obs,
+					channelID:   job.ch.ID,
+					channelName: job.ch.Name,
+					index:       job.index,
+					total:       total,
+				}
+				ctx := progress.WithObserver(baseCtx, scoped)
 
-		successCount++
-		scoped.Emit(progress.Event{
-			Stage:   progress.StageDone,
-			Message: "同步完成",
-			Time:    time.Now(),
-		})
+				var syncErr error
+				if err := d.Monitor.RefreshBalance(ctx, &job.ch); err != nil {
+					syncErr = err
+				} else if err := d.Monitor.CheckSubscriptionUsageAlerts(ctx, &job.ch); err != nil {
+					syncErr = err
+				}
+
+				if syncErr != nil {
+					scoped.Emit(progress.Event{
+						Stage:   progress.StageError,
+						Message: fmt.Sprintf("同步失败：%v", syncErr),
+						Time:    time.Now(),
+					})
+					results <- progress.StageError
+					continue
+				}
+				scoped.Emit(progress.Event{
+					Stage:   progress.StageDone,
+					Message: "同步完成",
+					Time:    time.Now(),
+				})
+				results <- progress.StageDone
+			}
+		}()
+	}
+	workers.Wait()
+	close(results)
+
+	var successCount, failedCount int
+	for stage := range results {
+		switch stage {
+		case progress.StageDone:
+			successCount++
+		case progress.StageError:
+			failedCount++
+		}
 	}
 
 	summary := fmt.Sprintf("批量同步完成：成功 %d，失败 %d", successCount, failedCount)

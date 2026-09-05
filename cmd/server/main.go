@@ -184,6 +184,7 @@ func main() {
 		cfg.Upstream,
 		schedulerFactory,
 	)
+	runtimeMgr.SetSchedulerConfig(cfg.Scheduler)
 
 	gin.SetMode(cfg.Server.Mode)
 	router := gin.New()

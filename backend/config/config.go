@@ -116,6 +116,8 @@ type ExternalAPIConfig struct {
 	AllowedOrigins          []string `mapstructure:"allowedOrigins" yaml:"allowedOrigins" json:"allowedOrigins"`
 }
 
+const DefaultSchedulerConcurrency = 4
+
 type SchedulerConfig struct {
 	BalanceCron          string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
 	RateCron             string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
@@ -361,7 +363,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.marginSettleCron", "0 15 * * * *")
 	v.SetDefault("scheduler.marginReconcileCron", "0 30 0 * * *")
 	v.SetDefault("scheduler.strategyCron", "0 25 * * * *")
-	v.SetDefault("scheduler.concurrency", 4)
+	v.SetDefault("scheduler.concurrency", DefaultSchedulerConcurrency)
 
 	// 历史清理：每天凌晨 3:17 跑一次（6 字段 cron 含秒），
 	// monitor 14 天 / balance 90 天 / notify 90 天。rate_change_logs 不清理（业务核心数据）。
