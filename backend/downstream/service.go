@@ -22,6 +22,13 @@ import (
 	"gorm.io/gorm"
 )
 
+const downstreamSummaryCacheTTL = 15 * time.Second
+
+type summaryCacheEntry struct {
+	value     *Summary
+	expiresAt time.Time
+}
+
 type Service struct {
 	items            *storage.Downstreams
 	cipher           *crypto.Cipher
@@ -29,6 +36,8 @@ type Service struct {
 	events           eventbus.Publisher
 	margins          *storage.Margins
 	temporaryRatioMu sync.Mutex
+	summaryMu        sync.Mutex
+	summaryCache     map[int]summaryCacheEntry
 }
 
 func (s *Service) SetEventPublisher(p eventbus.Publisher) {
@@ -243,17 +252,25 @@ func parseRemoteGroups(raw json.RawMessage, legacy string) []string {
 
 func NewService(items *storage.Downstreams, cipher *crypto.Cipher) *Service {
 	return &Service{
-		items:  items,
-		cipher: cipher,
-		http:   &http.Client{Timeout: 30 * time.Second},
+		items:        items,
+		cipher:       cipher,
+		http:         &http.Client{Timeout: 30 * time.Second},
+		summaryCache: make(map[int]summaryCacheEntry),
 	}
 }
 
 func (s *Service) SetMarginRepository(margins *storage.Margins) { s.margins = margins }
 
+func (s *Service) invalidateSummaryCache() {
+	s.summaryMu.Lock()
+	s.summaryCache = make(map[int]summaryCacheEntry)
+	s.summaryMu.Unlock()
+}
+
 func (s *Service) Get() (*storage.Downstream, error) { return s.items.Get() }
 
 func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
+	s.invalidateSummaryCache()
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return nil, errors.New("下游名称不能为空")
@@ -332,7 +349,10 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	return item, nil
 }
 
-func (s *Service) Delete() error { return s.items.Delete() }
+func (s *Service) Delete() error {
+	s.invalidateSummaryCache()
+	return s.items.Delete()
+}
 
 func (s *Service) Test(ctx context.Context) (*ProbeResult, error) {
 	item, err := s.items.Get()
@@ -374,6 +394,16 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 	if days < 1 || days > 365 {
 		return nil, errors.New("统计周期必须在 1 到 365 天之间")
 	}
+	now := time.Now()
+	s.summaryMu.Lock()
+	if cached, ok := s.summaryCache[days]; ok && now.Before(cached.expiresAt) {
+		value := *cached.value
+		s.summaryMu.Unlock()
+		return &value, nil
+	}
+	// Keep the lock during a cache miss so concurrent page widgets share one
+	// expensive remote aggregation instead of multiplying the downstream load.
+	defer s.summaryMu.Unlock()
 	item, err := s.items.Get()
 	if err != nil {
 		return nil, err
@@ -405,7 +435,7 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 		return nil, err
 	}
 
-	now := time.Now()
+	now = time.Now()
 	periodStart := startOfPeriod(now, days)
 	periodQuota, err := s.periodConsumption(ctx, item.SiteURL, item.UserID, token, periodStart, now, excludedUserIDs, item.ExcludePeriodConsumed)
 	if err != nil {
@@ -420,7 +450,7 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 		return nil, err
 	}
 
-	return &Summary{
+	result := &Summary{
 		UserCount:           userCount,
 		ActiveUserCount:     activeUserCount,
 		TotalBalance:        round4(balanceQuota / status.Data.QuotaPerUnit),
@@ -432,7 +462,9 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 		PeriodStart:         periodStart,
 		PeriodEnd:           now,
 		RefreshedAt:         now,
-	}, nil
+	}
+	s.summaryCache[days] = summaryCacheEntry{value: result, expiresAt: time.Now().Add(downstreamSummaryCacheTTL)}
+	return result, nil
 }
 
 func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {

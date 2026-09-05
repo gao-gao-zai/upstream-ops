@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		MaxRaisePct: 0.05, MaxLowerPct: 0.02, PriceGain: 0.40,
 		RatioPrecision: 4,
 		AutoWeight:     true, EnforceModelCoverage: true, AutoHealthFailover: false,
+		IgnoreChannelModels:     false,
 		AutoAllowHalfOpenSource: false, AutoAllowUnknownSource: false,
 		AutoAllowDegradedTarget: false, AutoAllowHalfOpenTarget: false, AutoAllowUnknownTarget: false,
 		AutoMinCostConfidence:  "high",
@@ -46,6 +48,8 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		GroupBandHighs:         map[string]float64{},
 		GroupPriceControlsJSON: "{}",
 		GroupPriceControls:     map[string]StrategyGroupPriceControl{},
+		ModelExclusionsJSON:    "{}",
+		ModelExclusions:        map[string][]string{},
 		EventDebounceSecs:      30,
 		Version:                1,
 	}
@@ -108,10 +112,15 @@ func decodeStrategyPolicy(policy *StrategyPolicy) error {
 	if err != nil {
 		return err
 	}
+	modelExclusions, err := decodeStrategyModelExclusions(policy.ModelExclusionsJSON)
+	if err != nil {
+		return err
+	}
 	policy.GroupTargetMargins = groupTargets
 	policy.GroupBandLows = groupLows
 	policy.GroupBandHighs = groupHighs
 	policy.GroupPriceControls = groupControls
+	policy.ModelExclusions = modelExclusions
 	return nil
 }
 
@@ -135,6 +144,10 @@ func encodeStrategyPolicy(policy *StrategyPolicy) error {
 	if err != nil {
 		return err
 	}
+	modelExclusions, exclusionsJSON, err := encodeStrategyModelExclusions(policy.ModelExclusions)
+	if err != nil {
+		return err
+	}
 	policy.GroupTargetMargins = groupTargets
 	policy.GroupTargetMarginsJSON = targetsJSON
 	policy.GroupBandLows = groupLows
@@ -143,6 +156,8 @@ func encodeStrategyPolicy(policy *StrategyPolicy) error {
 	policy.GroupBandHighsJSON = highsJSON
 	policy.GroupPriceControls = groupControls
 	policy.GroupPriceControlsJSON = controlsJSON
+	policy.ModelExclusions = modelExclusions
+	policy.ModelExclusionsJSON = exclusionsJSON
 	return nil
 }
 
@@ -244,6 +259,81 @@ func decodeStrategyGroupPriceControls(raw string) (map[string]StrategyGroupPrice
 
 func encodeStrategyGroupPriceControls(values map[string]StrategyGroupPriceControl) (map[string]StrategyGroupPriceControl, string, error) {
 	normalized, err := NormalizeStrategyGroupPriceControls(values)
+	if err != nil {
+		return nil, "", err
+	}
+	value, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, "", err
+	}
+	return normalized, string(value), nil
+}
+
+// NormalizeStrategyModelExclusions 校验并规范化渠道模型排除表。
+// 键为下游渠道 ID（字符串形式的正整数），值为该渠道被排除的模型名列表。
+// 排除的含义：策略规划时视为此渠道不提供这些模型，它们不参与成本置信度
+// 门禁、路由覆盖和权重计算。
+func NormalizeStrategyModelExclusions(values map[string][]string) (map[string][]string, error) {
+	if values == nil {
+		return map[string][]string{}, nil
+	}
+	if len(values) > 200 {
+		return nil, errors.New("模型排除的渠道数量不能超过 200")
+	}
+	normalized := make(map[string][]string, len(values))
+	for rawChannel, models := range values {
+		channel := strings.TrimSpace(rawChannel)
+		if channel == "" {
+			return nil, errors.New("模型排除的渠道 ID 无效")
+		}
+		channelID, err := strconv.ParseInt(channel, 10, 64)
+		if err != nil || channelID <= 0 {
+			return nil, fmt.Errorf("模型排除的渠道 ID 无效：%q", rawChannel)
+		}
+		if _, exists := normalized[channel]; exists {
+			return nil, fmt.Errorf("渠道 %d 的模型排除重复", channelID)
+		}
+		if len(models) > 100 {
+			return nil, fmt.Errorf("渠道 %d 的排除模型数量不能超过 100", channelID)
+		}
+		seen := map[string]struct{}{}
+		list := make([]string, 0, len(models))
+		for _, rawModel := range models {
+			model := strings.TrimSpace(rawModel)
+			if model == "" {
+				continue
+			}
+			if len(model) > 256 {
+				return nil, fmt.Errorf("渠道 %d 的排除模型名无效", channelID)
+			}
+			if _, exists := seen[model]; exists {
+				continue
+			}
+			seen[model] = struct{}{}
+			list = append(list, model)
+		}
+		if len(list) == 0 {
+			continue
+		}
+		sort.Strings(list)
+		normalized[channel] = list
+	}
+	return normalized, nil
+}
+
+func decodeStrategyModelExclusions(raw string) (map[string][]string, error) {
+	values := map[string][]string{}
+	if strings.TrimSpace(raw) == "" {
+		return values, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return nil, err
+	}
+	return NormalizeStrategyModelExclusions(values)
+}
+
+func encodeStrategyModelExclusions(values map[string][]string) (map[string][]string, string, error) {
+	normalized, err := NormalizeStrategyModelExclusions(values)
 	if err != nil {
 		return nil, "", err
 	}
@@ -453,6 +543,24 @@ func (r *Strategies) Actions(planID uint) ([]RecommendationAction, error) {
 	var list []RecommendationAction
 	err := r.db.Where("plan_id = ?", planID).Order("sequence ASC").Find(&list).Error
 	return list, err
+}
+
+// ActionsByPlanIDs loads actions for several plans with one indexed query.
+// The strategy list only needs per-plan counts, but returning the rows keeps
+// the counting rules in the service layer identical to Plan().
+func (r *Strategies) ActionsByPlanIDs(planIDs []uint) (map[uint][]RecommendationAction, error) {
+	result := make(map[uint][]RecommendationAction, len(planIDs))
+	if len(planIDs) == 0 {
+		return result, nil
+	}
+	var list []RecommendationAction
+	if err := r.db.Where("plan_id IN ?", planIDs).Order("plan_id ASC, sequence ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for _, action := range list {
+		result[action.PlanID] = append(result[action.PlanID], action)
+	}
+	return result, nil
 }
 
 type RatioActionHistory struct {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -16,6 +17,14 @@ import (
 )
 
 var downstreamKeyOptionsChannelTimeout = 10 * time.Second
+
+const downstreamKeyOptionsCacheTTL = 15 * time.Second
+
+type downstreamKeyOptionsCache struct {
+	mu        sync.Mutex
+	expiresAt time.Time
+	payload   any
+}
 
 type downstreamInput struct {
 	Name                  string   `json:"name" binding:"required"`
@@ -71,6 +80,7 @@ type temporaryGroupRatioInput struct {
 }
 
 func registerDownstream(g *gin.RouterGroup, d *Deps) {
+	keyOptionsCache := &downstreamKeyOptionsCache{}
 	g.GET("/downstream", func(c *gin.Context) {
 		item, err := d.DownstreamSvc.Get()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -184,13 +194,28 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": result})
 	})
 	g.GET("/downstream/key-options", func(c *gin.Context) {
+		keyOptionsCache.mu.Lock()
+		defer keyOptionsCache.mu.Unlock()
+		if keyOptionsCache.payload != nil && time.Now().Before(keyOptionsCache.expiresAt) {
+			c.JSON(http.StatusOK, keyOptionsCache.payload)
+			return
+		}
 		channels, err := d.Channels.List()
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
 		var bindings []storage.DownstreamKeyBinding
-		if err := d.DB.Find(&bindings).Error; err != nil {
+		bindingQuery := d.DB
+		if d.DownstreamSvc != nil {
+			if item, getErr := d.DownstreamSvc.Get(); getErr == nil {
+				bindingQuery = bindingQuery.Where("downstream_id = ?", item.ID)
+			} else if !errors.Is(getErr, gorm.ErrRecordNotFound) {
+				fail(c, http.StatusInternalServerError, getErr)
+				return
+			}
+		}
+		if err := bindingQuery.Find(&bindings).Error; err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
@@ -254,7 +279,10 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			}
 			cancel()
 		}
-		c.JSON(http.StatusOK, gin.H{"data": gin.H{"items": options, "errors": errorsByChannel}})
+		payload := gin.H{"data": gin.H{"items": options, "errors": errorsByChannel}}
+		keyOptionsCache.payload = payload
+		keyOptionsCache.expiresAt = time.Now().Add(downstreamKeyOptionsCacheTTL)
+		c.JSON(http.StatusOK, payload)
 	})
 	g.PUT("/downstream/channels/:channel_id/binding", func(c *gin.Context) {
 		downstreamChannelID, err := strconv.ParseInt(c.Param("channel_id"), 10, 64)

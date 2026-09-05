@@ -102,6 +102,7 @@ type PolicyUpdate struct {
 	AutoWeight               bool                                         `json:"auto_weight"`
 	AutoPriority             bool                                         `json:"auto_priority"`
 	EnforceModelCoverage     bool                                         `json:"enforce_model_coverage"`
+	IgnoreChannelModels      bool                                         `json:"ignore_channel_models"`
 	AutoHealthFailover       bool                                         `json:"auto_health_failover"`
 	AutoAllowHalfOpenSource  bool                                         `json:"auto_allow_half_open_source"`
 	AutoAllowUnknownSource   bool                                         `json:"auto_allow_unknown_source"`
@@ -117,6 +118,7 @@ type PolicyUpdate struct {
 	GroupBandLows            map[string]float64                           `json:"group_band_lows"`
 	GroupBandHighs           map[string]float64                           `json:"group_band_highs"`
 	GroupPriceControls       map[string]storage.StrategyGroupPriceControl `json:"group_price_controls"`
+	ModelExclusions          map[string][]string                          `json:"model_exclusions"`
 	EventDebounceSecs        int                                          `json:"event_debounce_seconds"`
 }
 
@@ -207,6 +209,10 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 		return nil, err
 	}
 	groupControls, err := storage.NormalizeStrategyGroupPriceControls(input.GroupPriceControls)
+	if err != nil {
+		return nil, err
+	}
+	modelExclusions, err := storage.NormalizeStrategyModelExclusions(input.ModelExclusions)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +315,7 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.RatioPrecision = input.RatioPrecision
 	policy.AutoWeight, policy.AutoPriority = input.AutoWeight, input.AutoPriority
 	policy.EnforceModelCoverage = input.EnforceModelCoverage
+	policy.IgnoreChannelModels = input.IgnoreChannelModels
 	policy.AutoHealthFailover = input.AutoHealthFailover
 	policy.AutoAllowHalfOpenSource = input.AutoAllowHalfOpenSource
 	policy.AutoAllowUnknownSource = input.AutoAllowUnknownSource
@@ -323,6 +330,7 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.GroupBandLows = groupLows
 	policy.GroupBandHighs = groupHighs
 	policy.GroupPriceControls = groupControls
+	policy.ModelExclusions = modelExclusions
 	policy.EventDebounceSecs = input.EventDebounceSecs
 	policy.Version++
 	if err := s.repo.SavePolicy(policy); err != nil {
@@ -336,9 +344,11 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 			"version": policy.Version, "enabled": policy.Enabled, "mode": policy.Mode,
 			"price_control_mode": policy.PriceControlMode, "target_deadband": policy.TargetDeadband,
 			"enforce_model_coverage": policy.EnforceModelCoverage,
+			"ignore_channel_models":  policy.IgnoreChannelModels,
 			"event_triggers":         policy.EventTriggers, "event_debounce_seconds": policy.EventDebounceSecs,
 			"group_target_margins": policy.GroupTargetMargins,
 			"group_band_lows":      policy.GroupBandLows, "group_band_highs": policy.GroupBandHighs,
+			"model_exclusions": policy.ModelExclusions,
 		},
 	})
 	return policy, nil
@@ -399,10 +409,17 @@ func (s *Service) ListPlans(limit int) ([]RecommendationPlanSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	planIDs := make([]uint, 0, len(plans))
+	for _, plan := range plans {
+		planIDs = append(planIDs, plan.ID)
+	}
+	actionsByPlan, err := s.repo.ActionsByPlanIDs(planIDs)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]RecommendationPlanSummary, 0, len(plans))
 	for _, plan := range plans {
-		actions, _ := s.repo.Actions(plan.ID)
-		actions = normalizeRecommendationActions(actions)
+		actions := normalizeRecommendationActions(actionsByPlan[plan.ID])
 		executable, blocked := 0, 0
 		for _, action := range actions {
 			if action.ActionType != "notify_only" && action.Status != "applied" && (action.BlockedReason == "" || action.ConfirmedAt != nil) {

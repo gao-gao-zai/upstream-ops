@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -9,7 +10,11 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const dashboardSummaryCacheTTL = 3 * time.Second
+const (
+	dashboardSummaryCacheTTL = 3 * time.Second
+	dashboardTrendCacheTTL   = 10 * time.Second
+	maxDashboardTrendDays    = 365
+)
 
 type dashboardSummaryCache struct {
 	mu        sync.Mutex
@@ -17,12 +22,23 @@ type dashboardSummaryCache struct {
 	payload   any
 }
 
+type dashboardTrendCacheEntry struct {
+	expiresAt time.Time
+	payload   any
+}
+
+type dashboardTrendCache struct {
+	mu      sync.RWMutex
+	entries map[int]dashboardTrendCacheEntry
+}
+
 // registerDashboard 提供首页所需聚合视图。
 func registerDashboard(g *gin.RouterGroup, d *Deps) {
-	cache := &dashboardSummaryCache{}
-	g.GET("/dashboard/summary", func(c *gin.Context) { dashboardSummary(c, d, cache) })
-	g.GET("/dashboard/balance-trend", func(c *gin.Context) { dashboardBalanceTrend(c, d) })
-	g.GET("/dashboard/cost-trend", func(c *gin.Context) { dashboardCostTrend(c, d) })
+	summaryCache := &dashboardSummaryCache{}
+	trendCache := &dashboardTrendCache{entries: make(map[int]dashboardTrendCacheEntry)}
+	g.GET("/dashboard/summary", func(c *gin.Context) { dashboardSummary(c, d, summaryCache) })
+	g.GET("/dashboard/balance-trend", func(c *gin.Context) { dashboardBalanceTrend(c, trendCache, d) })
+	g.GET("/dashboard/cost-trend", func(c *gin.Context) { dashboardCostTrend(c, trendCache, d) })
 }
 
 type dashboardLowest struct {
@@ -119,28 +135,80 @@ func dashboardSummary(c *gin.Context, d *Deps, cache *dashboardSummaryCache) {
 	c.JSON(http.StatusOK, cache.payload)
 }
 
-func dashboardBalanceTrend(c *gin.Context, d *Deps) {
-	days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
-	if days <= 0 {
-		days = 7
+func dashboardBalanceTrend(c *gin.Context, cache *dashboardTrendCache, d *Deps) {
+	days, err := dashboardTrendDays(c)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if payload, ok := dashboardTrendCacheGet(cache, days, "balance"); ok {
+		c.JSON(http.StatusOK, payload)
+		return
 	}
 	trend, err := d.Rates.AggregateBalanceTrend(days)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": trend})
+	payload := gin.H{"data": trend}
+	dashboardTrendCachePut(cache, days, "balance", payload)
+	c.JSON(http.StatusOK, payload)
 }
 
-func dashboardCostTrend(c *gin.Context, d *Deps) {
-	days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
-	if days <= 0 {
-		days = 7
+func dashboardCostTrend(c *gin.Context, cache *dashboardTrendCache, d *Deps) {
+	days, err := dashboardTrendDays(c)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if payload, ok := dashboardTrendCacheGet(cache, days, "cost"); ok {
+		c.JSON(http.StatusOK, payload)
+		return
 	}
 	trend, err := d.Rates.AggregateCostTrend(days)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"data": trend})
+	payload := gin.H{"data": trend}
+	dashboardTrendCachePut(cache, days, "cost", payload)
+	c.JSON(http.StatusOK, payload)
+}
+
+func dashboardTrendDays(c *gin.Context) (int, error) {
+	days, err := strconv.Atoi(c.DefaultQuery("days", "7"))
+	if err != nil || days < 1 || days > maxDashboardTrendDays {
+		return 0, fmt.Errorf("days 必须是 1 到 %d 之间的整数", maxDashboardTrendDays)
+	}
+	return days, nil
+}
+
+func dashboardTrendCacheGet(cache *dashboardTrendCache, days int, kind string) (any, bool) {
+	key := days
+	if kind == "cost" {
+		key = -days
+	}
+	cache.mu.RLock()
+	entry, ok := cache.entries[key]
+	cache.mu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	return entry.payload, true
+}
+
+func dashboardTrendCachePut(cache *dashboardTrendCache, days int, kind string, payload any) {
+	key := days
+	if kind == "cost" {
+		key = -days
+	}
+	now := time.Now()
+	cache.mu.Lock()
+	for existingKey, entry := range cache.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(cache.entries, existingKey)
+		}
+	}
+	cache.entries[key] = dashboardTrendCacheEntry{expiresAt: now.Add(dashboardTrendCacheTTL), payload: payload}
+	cache.mu.Unlock()
 }

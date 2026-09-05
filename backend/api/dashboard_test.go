@@ -137,6 +137,22 @@ func TestDashboardSummaryIncludesCosts(t *testing.T) {
 	}
 }
 
+func TestDashboardTrendDaysRejectsUnboundedHistory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, query := range []string{"?days=0", "?days=366", "?days=not-a-number"} {
+		context, _ := gin.CreateTestContext(httptest.NewRecorder())
+		context.Request = httptest.NewRequest(http.MethodGet, "/api/dashboard/balance-trend"+query, nil)
+		if _, err := dashboardTrendDays(context); err == nil {
+			t.Fatalf("query %s should be rejected", query)
+		}
+	}
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/dashboard/balance-trend?days=365", nil)
+	if days, err := dashboardTrendDays(context); err != nil || days != 365 {
+		t.Fatalf("days=365 returned %d/%v", days, err)
+	}
+}
+
 func TestNotificationsLogsPage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

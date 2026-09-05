@@ -478,7 +478,7 @@ func (HealthTarget) TableName() string { return "health_targets" }
 type HealthObservation struct {
 	ID                  uint       `gorm:"primaryKey" json:"id"`
 	TargetID            uint       `gorm:"not null;index;index:idx_health_observation_target_started,priority:1;index:idx_health_observation_target_source_started,priority:1;index:idx_health_observation_recovery_failure,priority:1;uniqueIndex:idx_health_observation_source" json:"target_id"`
-	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;index:idx_health_observation_pending_due,priority:1;index:idx_health_observation_pending_v2,priority:1;index:idx_health_observation_source_started,priority:1;index:idx_health_observation_recovery_failure,priority:2;index:idx_health_observation_recovery_probe,priority:2;uniqueIndex:idx_health_observation_source" json:"source"`
+	Source              string     `gorm:"size:24;not null;index;index:idx_health_observation_target_source_started,priority:2;index:idx_health_observation_pending,priority:1;index:idx_health_observation_pending_due,priority:1;index:idx_health_observation_pending_v2,priority:1;index:idx_health_observation_source_started,priority:1;index:idx_health_observation_recovery_failure,priority:2;index:idx_health_observation_recovery_probe,priority:2;index:idx_health_observation_probe_started,priority:1;uniqueIndex:idx_health_observation_source" json:"source"`
 	SourceRecordID      string     `gorm:"size:128;not null;uniqueIndex:idx_health_observation_source" json:"source_record_id"`
 	RequestID           string     `gorm:"size:128;index" json:"request_id,omitempty"`
 	ProbeRequestID      string     `gorm:"size:128;index:idx_health_observation_probe_request" json:"probe_request_id,omitempty"`
@@ -495,7 +495,7 @@ type HealthObservation struct {
 	ErrorClass          string     `gorm:"size:64;index" json:"error_class,omitempty"`
 	FailureOrigin       string     `gorm:"size:32;index" json:"failure_origin,omitempty"`
 	ErrorMessage        string     `gorm:"type:text" json:"error_message,omitempty"`
-	StartedAt           time.Time  `gorm:"not null;index;index:idx_health_observation_target_started,priority:2;index:idx_health_observation_target_source_started,priority:3;index:idx_health_observation_pending,priority:3;index:idx_health_observation_pending_due,priority:4;index:idx_health_observation_pending_v2,priority:4;index:idx_health_observation_source_started,priority:2;index:idx_health_observation_recovery_failure,priority:4;index:idx_health_observation_recovery_probe,priority:4" json:"started_at"`
+	StartedAt           time.Time  `gorm:"not null;index;index:idx_health_observation_target_started,priority:2;index:idx_health_observation_target_source_started,priority:3;index:idx_health_observation_pending,priority:3;index:idx_health_observation_pending_due,priority:4;index:idx_health_observation_pending_v2,priority:4;index:idx_health_observation_source_started,priority:2;index:idx_health_observation_recovery_failure,priority:4;index:idx_health_observation_recovery_probe,priority:4;index:idx_health_observation_probe_started,priority:3" json:"started_at"`
 	FirstTokenMS        *int64     `json:"first_token_ms,omitempty"`
 	TotalLatencyMS      *int64     `json:"total_latency_ms,omitempty"`
 	OutputDurationMS    *int64     `json:"output_duration_ms,omitempty"`
@@ -506,7 +506,7 @@ type HealthObservation struct {
 	OutputTPSEstimated  bool       `gorm:"not null;default:false" json:"output_tps_estimated"`
 	ReconcileStatus     string     `gorm:"size:24;not null;default:'complete';index;index:idx_health_observation_pending,priority:2;index:idx_health_observation_pending_due,priority:2;index:idx_health_observation_pending_v2,priority:2" json:"reconcile_status"`
 	ReconcileAttempts   int        `gorm:"not null;default:0;index:idx_health_observation_pending_due,priority:3;index:idx_health_observation_pending_v2,priority:3" json:"reconcile_attempts"`
-	MatchConfidence     string     `gorm:"size:24;index:idx_health_observation_recovery_probe,priority:3" json:"match_confidence,omitempty"`
+	MatchConfidence     string     `gorm:"size:24;index:idx_health_observation_recovery_probe,priority:3;index:idx_health_observation_probe_started,priority:2" json:"match_confidence,omitempty"`
 	ReconciledAt        *time.Time `json:"reconciled_at,omitempty"`
 	CollectedAt         time.Time  `gorm:"not null;index" json:"collected_at"`
 	CreatedAt           time.Time  `json:"created_at"`
@@ -518,7 +518,7 @@ func (HealthObservation) TableName() string { return "health_observations" }
 type HealthProbeUsageRecord struct {
 	ID                uint      `gorm:"primaryKey" json:"id"`
 	UsageKey          string    `gorm:"size:192;not null;uniqueIndex" json:"usage_key"`
-	ProbePlanID       *uint     `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
+	ProbePlanID       *uint     `gorm:"default:null;index;index:idx_health_probe_usage_used_plan,priority:2" json:"probe_plan_id,omitempty"`
 	UpstreamChannelID uint      `gorm:"not null;index" json:"upstream_channel_id"`
 	UpstreamKeyID     int64     `gorm:"not null;index" json:"upstream_key_id"`
 	UpstreamRecordID  int64     `gorm:"not null;index" json:"upstream_record_id"`
@@ -530,7 +530,7 @@ type HealthProbeUsageRecord struct {
 	PromptTokens      int64     `gorm:"not null" json:"prompt_tokens"`
 	CompletionTokens  int64     `gorm:"not null" json:"completion_tokens"`
 	CacheTokens       int64     `gorm:"not null" json:"cache_tokens"`
-	UsedAt            time.Time `gorm:"not null;index" json:"used_at"`
+	UsedAt            time.Time `gorm:"not null;index;index:idx_health_probe_usage_used_plan,priority:1" json:"used_at"`
 	CollectedAt       time.Time `gorm:"not null;index" json:"collected_at"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
