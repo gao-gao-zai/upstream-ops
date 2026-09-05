@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -155,6 +156,104 @@ func (r *Margins) ListFacts(downstreamID uint, start, end time.Time) ([]MarginFa
 	return list, err
 }
 
+func (r *Margins) ListFactsForDimension(downstreamID uint, scope, id string, start, end time.Time) ([]MarginFact, error) {
+	var list []MarginFact
+	query := r.db.Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end)
+	switch scope {
+	case "group":
+		query = query.Where("downstream_group = ?", id)
+	case "channel":
+		query = query.Where("downstream_channel_id = ?", id)
+	default:
+		return nil, fmt.Errorf("unsupported margin detail scope %q", scope)
+	}
+	err := query.Order("bucket_start ASC, downstream_channel_name ASC, downstream_group ASC, model_name ASC").Find(&list).Error
+	return list, err
+}
+
+// MarginAggregateRow contains narrow database aggregate columns so endpoints
+// do not load every margin fact into the application.
+type MarginAggregateRow struct {
+	Key             string  `gorm:"column:aggregate_key"`
+	Name            string  `gorm:"column:aggregate_name"`
+	Revenue         float64 `gorm:"column:revenue"`
+	ExpectedRevenue float64 `gorm:"column:expected_revenue"`
+	ExpectedCost    float64 `gorm:"column:expected_cost"`
+	CoveredRevenue  float64 `gorm:"column:covered_revenue"`
+	CoveredCost     float64 `gorm:"column:covered_cost"`
+	QualityRank     int     `gorm:"column:quality_rank"`
+	Pending         int     `gorm:"column:pending"`
+	UpdatedAt       string  `gorm:"column:updated_at"`
+}
+
+func marginAggregateMetricsSelect() string {
+	return `COALESCE(SUM(revenue), 0) AS revenue,
+		COALESCE(SUM(expected_revenue), 0) AS expected_revenue,
+		COALESCE(SUM(expected_cost), 0) AS expected_cost,
+		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN revenue ELSE 0 END), 0) AS covered_revenue,
+		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN cost ELSE 0 END), 0) AS covered_cost,
+		COALESCE(MAX(CASE quality WHEN 'exact' THEN 0 WHEN 'estimated' THEN 1 WHEN 'backfilled_estimate' THEN 2 WHEN 'incomplete' THEN 3 ELSE 4 END), 4) AS quality_rank,
+		COALESCE(MAX(CASE WHEN settlement_status <> 'settled' THEN 1 ELSE 0 END), 0) AS pending,
+		CAST(MAX(updated_at) AS CHAR) AS updated_at`
+}
+
+func marginAggregateSelect(keyExpr, nameExpr string) string {
+	return fmt.Sprintf("%s AS aggregate_key, %s AS aggregate_name, %s", keyExpr, nameExpr, marginAggregateMetricsSelect())
+}
+func (r *Margins) aggregateFacts(downstreamID uint, start, end time.Time, keyExpr, nameExpr, groupExpr string) ([]MarginAggregateRow, error) {
+	var rows []MarginAggregateRow
+	query := r.db.Model(&MarginFact{}).
+		Select(marginAggregateSelect(keyExpr, nameExpr)).
+		Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end)
+	if groupExpr != "" {
+		query = query.Group(groupExpr).Order("aggregate_name ASC")
+	}
+	if err := query.Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+type MarginBucketAggregateRow struct {
+	BucketStart     time.Time `gorm:"column:bucket_start"`
+	Revenue         float64   `gorm:"column:revenue"`
+	ExpectedRevenue float64   `gorm:"column:expected_revenue"`
+	ExpectedCost    float64   `gorm:"column:expected_cost"`
+	CoveredRevenue  float64   `gorm:"column:covered_revenue"`
+	CoveredCost     float64   `gorm:"column:covered_cost"`
+	QualityRank     int       `gorm:"column:quality_rank"`
+	Pending         int       `gorm:"column:pending"`
+	UpdatedAt       string    `gorm:"column:updated_at"`
+}
+
+func (r *Margins) AggregateFactsByBucket(downstreamID uint, start, end time.Time) ([]MarginBucketAggregateRow, error) {
+	var rows []MarginBucketAggregateRow
+	err := r.db.Model(&MarginFact{}).
+		Select("bucket_start, "+marginAggregateMetricsSelect()).
+		Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end).
+		Group("bucket_start").
+		Order("bucket_start ASC").Scan(&rows).Error
+	return rows, err
+}
+func (r *Margins) AggregateFacts(downstreamID uint, start, end time.Time) (MarginAggregateRow, error) {
+	rows, err := r.aggregateFacts(downstreamID, start, end, "''", "''", "")
+	if err != nil {
+		return MarginAggregateRow{}, err
+	}
+	if len(rows) == 0 {
+		return MarginAggregateRow{}, nil
+	}
+	return rows[0], nil
+}
+
+func (r *Margins) AggregateFactsByGroup(downstreamID uint, start, end time.Time) ([]MarginAggregateRow, error) {
+	return r.aggregateFacts(downstreamID, start, end, "downstream_group", "downstream_group", "downstream_group")
+}
+
+func (r *Margins) AggregateFactsByChannel(downstreamID uint, start, end time.Time) ([]MarginAggregateRow, error) {
+	return r.aggregateFacts(downstreamID, start, end, "CAST(downstream_channel_id AS CHAR)", "MAX(downstream_channel_name)", "downstream_channel_id")
+}
+
 func (r *Margins) SaveJob(state *MarginJobState) error {
 	return r.db.Save(state).Error
 }
@@ -189,6 +288,103 @@ type MarginAggregate struct {
 	Quality            MarginQuality `json:"quality"`
 	SettlementStatus   string        `json:"settlement_status"`
 	UpdatedAt          time.Time     `json:"updated_at"`
+}
+
+func parseMarginAggregateTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if parsed, err := time.ParseInLocation(layout, value, time.Local); err == nil {
+			return parsed
+		}
+	}
+	return time.Time{}
+}
+
+func MarginAggregateFromRow(row MarginAggregateRow) MarginAggregate {
+	result := MarginAggregate{
+		Revenue: row.Revenue, ExpectedRevenue: row.ExpectedRevenue, ExpectedCost: row.ExpectedCost,
+		UpdatedAt: parseMarginAggregateTime(row.UpdatedAt), SettlementStatus: "settled",
+	}
+	if row.Pending > 0 {
+		result.SettlementStatus = "pending"
+	}
+	if row.Revenue > 0 {
+		result.CoverageRate = row.CoveredRevenue / row.Revenue
+	}
+	if row.CoveredRevenue > 0 {
+		cost := row.CoveredCost
+		result.Cost = &cost
+		profit := row.CoveredRevenue - row.CoveredCost
+		result.GrossProfit = &profit
+		margin := profit / row.CoveredRevenue
+		result.GrossMarginRate = &margin
+	}
+	if row.ExpectedRevenue > 0 {
+		margin := (row.ExpectedRevenue - row.ExpectedCost) / row.ExpectedRevenue
+		result.ExpectedMarginRate = &margin
+	}
+	if result.GrossMarginRate != nil && result.ExpectedMarginRate != nil {
+		variance := (*result.GrossMarginRate - *result.ExpectedMarginRate) * 100
+		result.VariancePP = &variance
+	}
+	quality := []MarginQuality{MarginQualityExact, MarginQualityEstimated, MarginQualityBackfilledEstimate, MarginQualityIncomplete, MarginQualityUnavailable}
+	if row.QualityRank >= 0 && row.QualityRank < len(quality) {
+		result.Quality = quality[row.QualityRank]
+	} else {
+		result.Quality = MarginQualityUnavailable
+	}
+	return result
+}
+
+func CombineMarginAggregates(left, right MarginAggregate) MarginAggregate {
+	row := func(value MarginAggregate) MarginAggregateRow {
+		result := MarginAggregateRow{
+			Revenue: value.Revenue, ExpectedRevenue: value.ExpectedRevenue, ExpectedCost: value.ExpectedCost,
+			QualityRank: 4, Pending: 0, UpdatedAt: value.UpdatedAt.Format(time.RFC3339Nano),
+		}
+		if value.Cost != nil && value.GrossProfit != nil {
+			result.CoveredCost = *value.Cost
+			result.CoveredRevenue = *value.Cost + *value.GrossProfit
+		}
+		switch value.Quality {
+		case MarginQualityExact:
+			result.QualityRank = 0
+		case MarginQualityEstimated:
+			result.QualityRank = 1
+		case MarginQualityBackfilledEstimate:
+			result.QualityRank = 2
+		case MarginQualityIncomplete:
+			result.QualityRank = 3
+		}
+		if value.SettlementStatus != "settled" {
+			result.Pending = 1
+		}
+		return result
+	}
+	leftRow, rightRow := row(left), row(right)
+	if rightRow.QualityRank > leftRow.QualityRank {
+		leftRow.QualityRank = rightRow.QualityRank
+	}
+	if rightRow.Pending > leftRow.Pending {
+		leftRow.Pending = rightRow.Pending
+	}
+	leftRow.Revenue += rightRow.Revenue
+	leftRow.ExpectedRevenue += rightRow.ExpectedRevenue
+	leftRow.ExpectedCost += rightRow.ExpectedCost
+	leftRow.CoveredRevenue += rightRow.CoveredRevenue
+	leftRow.CoveredCost += rightRow.CoveredCost
+	if parseMarginAggregateTime(rightRow.UpdatedAt).After(parseMarginAggregateTime(leftRow.UpdatedAt)) {
+		leftRow.UpdatedAt = rightRow.UpdatedAt
+	}
+	return MarginAggregateFromRow(leftRow)
 }
 
 func AggregateMargins(facts []MarginFact) MarginAggregate {

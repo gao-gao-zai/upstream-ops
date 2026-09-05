@@ -34,6 +34,16 @@ type candidateInfo struct {
 	healthBlocked    string
 }
 
+// channelModelPolicy 汇总策略对渠道模型声明的处理方式：
+//   - ignoreAll：忽略所有下游渠道的模型声明。所有需求模型都按
+//     “NewAPI 托管”处理（路由按健康/成本/权重分配），成本置信度
+//     门禁不再因渠道声明了某模型但缺少该模型数据而阻断动作。
+//   - exclusions：渠道级模型排除表，ignoreAll 为真时冗余。
+type channelModelPolicy struct {
+	ignoreAll  bool
+	exclusions map[int64]map[string]struct{}
+}
+
 type groupCandidateResult struct {
 	candidates              []candidateInfo
 	healthExcluded          int
@@ -84,6 +94,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	notices := []pendingAction{}
 	scenarioRows := []storage.StrategyScenarioResult{}
 	groupSummaries := []map[string]any{}
+	channelModels := channelModelPolicy{ignoreAll: policy.IgnoreChannelModels, exclusions: strategyModelExclusionSets(policy.ModelExclusions)}
 	weightedMargin, weightedRevenue := 0.0, 0.0
 	totalRevenue, modeledRevenue := 0.0, 0.0
 	scenarioCoverageComplete := true
@@ -149,7 +160,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		} else if lowerEvidence && len(lowerRows) > 0 {
 			pricingRows = lowerRows
 		}
-		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals)
+		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels)
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
 			reason, blocked := candidateBlockedReason(candidateResult)
@@ -430,6 +441,18 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				"health_weight": candidate.healthWeight, "health_max_share": candidate.healthMaxShare,
 			})
 		}
+		exclusionViews := []map[string]any{}
+		if !channelModels.ignoreAll {
+			for _, channel := range state.Channels {
+				excluded := channelModels.exclusions[channel.ID]
+				if len(excluded) == 0 || !contains(channel.Groups, group) {
+					continue
+				}
+				exclusionViews = append(exclusionViews, map[string]any{
+					"id": channel.ID, "name": channel.Name, "models": sortedModelKeys(excluded),
+				})
+			}
+		}
 		groupSummaries = append(groupSummaries, map[string]any{
 			"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
 			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
@@ -437,6 +460,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"control_low": controlLow, "control_high": controlHigh,
 			"required_models": sortedModelKeys(requiredModels), "model_routes": modelRoutes, "model_scenarios": modelScenarios,
 			"newapi_managed_models": candidateResult.eligibleMissingModels,
+			"ignore_channel_models": channelModels.ignoreAll,
+			"model_exclusions":      exclusionViews,
 			"current_route_margin":  currentRouteMargin,
 			"raw_proposed_margin":   rawProposedMargin, "proposed_margin": normalMargin, "worst_margin": groupWorst,
 			"current_ratio": currentRatio, "raw_proposed_ratio": rawProposedRatio, "proposed_ratio": proposedRatio,
@@ -861,12 +886,12 @@ func hasCurrentChannelForGroup(channels []downstream.RemoteChannel, group string
 	return false
 }
 
-func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth) ([]candidateInfo, int) {
-	result := s.candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals)
+func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy) ([]candidateInfo, int) {
+	result := s.candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals, models)
 	return result.candidates, result.healthExcluded
 }
 
-func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth) groupCandidateResult {
+func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy) groupCandidateResult {
 	factsByChannel := map[int64][]storage.MarginFact{}
 	factsByChannelModel := map[int64]map[string][]storage.MarginFact{}
 	for _, fact := range facts {
@@ -894,6 +919,18 @@ func (s *Service) candidateResultForGroup(group string, currentRatio float64, ma
 		}
 		result.boundChannels++
 		supportedModels := supportedRequiredModels(channel, requiredModels)
+		// 模型声明处理：ignoreAll 时忽略全部渠道的模型声明；否则应用
+		// 渠道级排除表。被忽略/排除的模型不参与该渠道的成本置信度
+		// 门禁、路由覆盖和权重计算。
+		if models.ignoreAll {
+			supportedModels = map[string]struct{}{}
+		} else if excluded := models.exclusions[channel.ID]; len(excluded) > 0 {
+			for model := range supportedModels {
+				if _, drop := excluded[model]; drop {
+					delete(supportedModels, model)
+				}
+			}
+		}
 		capabilityCandidates = append(capabilityCandidates, candidateInfo{supportedModels: cloneModelSet(supportedModels)})
 		costRate, confidence, ok := s.channelCostRate(channel, currentRatio, factsByChannel[channel.ID])
 		if !ok || costRate <= 0 {
@@ -992,6 +1029,32 @@ func supportedRequiredModels(channel downstream.RemoteChannel, required map[stri
 		}
 	}
 	return supported
+}
+
+// strategyModelExclusionSets 把策略配置的渠道模型排除表转换为
+// 渠道 ID → 被排除模型集合 的索引。键为渠道 ID 的字符串形式。
+func strategyModelExclusionSets(values map[string][]string) map[int64]map[string]struct{} {
+	if len(values) == 0 {
+		return nil
+	}
+	sets := make(map[int64]map[string]struct{}, len(values))
+	for rawChannel, models := range values {
+		channelID, err := strconv.ParseInt(strings.TrimSpace(rawChannel), 10, 64)
+		if err != nil || channelID <= 0 {
+			continue
+		}
+		for _, model := range models {
+			model = strings.TrimSpace(model)
+			if model == "" {
+				continue
+			}
+			if sets[channelID] == nil {
+				sets[channelID] = map[string]struct{}{}
+			}
+			sets[channelID][model] = struct{}{}
+		}
+	}
+	return sets
 }
 
 func cloneModelSet(models map[string]struct{}) map[string]struct{} {

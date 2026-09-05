@@ -101,6 +101,7 @@ type healthService interface {
 	SyncTargets(ctx context.Context) error
 	Collect(ctx context.Context) error
 	Overview(start, end time.Time) (*healthservice.Overview, error)
+	OverviewContext(ctx context.Context, start, end time.Time) (*healthservice.Overview, error)
 	Targets(includeRetired bool) ([]storage.HealthTarget, error)
 	Settings(includeRetired bool) (*healthservice.SettingsView, error)
 	UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error

@@ -59,7 +59,7 @@ func DefaultCatalog() *Catalog {
 		{Type: "downstream.binding.ratio_override_changed", AllowedDataKeys: []string{"downstream_id", "downstream_channel_id", "upstream_channel_id", "ratio", "mode"}},
 		{Type: "margin.sync.started", AllowedDataKeys: []string{"job"}},
 		{Type: "strategy.plan.generated", AllowedDataKeys: []string{"plan_id", "trigger", "status", "action_count", "valid_until"}},
-		{Type: "strategy.policy.updated", AllowedDataKeys: []string{"version", "enabled", "mode", "enforce_model_coverage", "event_triggers", "event_debounce_seconds"}},
+		{Type: "strategy.policy.updated", AllowedDataKeys: []string{"version", "enabled", "mode", "enforce_model_coverage", "ignore_channel_models", "model_exclusions", "event_triggers", "event_debounce_seconds"}},
 		{Type: "strategy.evaluation.triggered", AllowedDataKeys: []string{"trigger", "event_triggers", "cause_types"}},
 		{Type: "strategy.evaluation.completed", AllowedDataKeys: []string{"trigger", "cause_types", "plan_id", "status"}},
 		{Type: "strategy.evaluation.failed", AllowedDataKeys: []string{"trigger", "cause_types", "error"}},

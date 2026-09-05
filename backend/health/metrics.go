@@ -1,6 +1,7 @@
 package health
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -275,28 +276,36 @@ type ProbeConsumptionOverview struct {
 }
 
 func (s *Service) Overview(start, end time.Time) (*Overview, error) {
-	targets, err := s.repo.ListTargets(true)
+	return s.OverviewContext(context.Background(), start, end)
+}
+
+func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*Overview, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	repo := s.repo.WithContext(ctx)
+	targets, err := repo.ListTargets(true)
 	if err != nil {
 		return nil, err
 	}
 	ids := storage.SortedTargetIDs(targets)
-	observations, err := s.repo.OverviewObservations(ids, start, end)
+	observations, err := repo.OverviewObservations(ids, start, end)
 	if err != nil {
 		return nil, err
 	}
-	probeRows, err := s.repo.ProbeConsumptionObservations(start, end)
+	probeRows, err := repo.ProbeConsumptionObservations(start, end)
 	if err != nil {
 		return nil, err
 	}
-	probeUsageRows, err := s.repo.ProbeUsageRecords(start, end)
+	probeUsageRows, err := repo.ProbeUsageAggregates(start, end)
 	if err != nil {
 		return nil, err
 	}
-	plans, err := s.repo.ListProbePlans()
+	plans, err := repo.ListProbePlans()
 	if err != nil {
 		return nil, err
 	}
-	snapshots, err := s.repo.ListSnapshots()
+	snapshots, err := repo.ListSnapshots()
 	if err != nil {
 		return nil, err
 	}
@@ -305,13 +314,18 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		snapshotByTarget[snapshot.TargetID] = snapshot
 	}
 	byTarget := make(map[uint][]storage.HealthObservation)
-	for _, observation := range observations {
+	for index, observation := range observations {
+		if index%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
 	}
 	result := &Overview{
 		Start:            start,
 		End:              end,
-		ProbeConsumption: aggregateProbeConsumption(probeRows, probeUsageRows, plans),
+		ProbeConsumption: aggregateProbeConsumptionAggregates(probeRows, probeUsageRows, plans),
 	}
 	groupRows := make(map[string]*GroupOverview)
 	groupObservations := make(map[string][]storage.HealthObservation)
@@ -320,11 +334,16 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	overall := make([]storage.HealthObservation, 0, len(observations))
 	actualRequests := make([]storage.HealthObservation, 0, len(observations))
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		policy := target.EffectiveThresholds
 		storage.NormalizeHealthThresholdPolicy(&policy)
 		rows := preferredObservations(byTarget[target.ID], policy)
-		metrics := summarizeWithPolicy(rows, policy)
-		relevantRows, _, _ := partitionHealthObservations(rows, policy)
+		relevantRows, ignored, clientErrors := partitionHealthObservations(rows, policy)
+		metrics := summarizeRelevant(relevantRows)
+		metrics.IgnoredErrorCount = ignored
+		metrics.ClientErrorCount = clientErrors
 		channel := ChannelOverview{
 			Target: target, DownstreamGroups: healthGroupNames(target),
 			Metrics: metrics, State: storage.HealthStateUnknown,
@@ -426,6 +445,9 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 		}
 	}
 	for key, group := range groupRows {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		rows := groupObservations[key]
 		group.Metrics = summarizeRelevant(rows)
 		group.Metrics.IgnoredErrorCount = groupIgnoredErrors[key]
@@ -443,11 +465,22 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	sort.Slice(result.Groups, func(i, j int) bool {
 		return result.Groups[i].Name < result.Groups[j].Name
 	})
-	actualRequestMetrics := summarizeRelevant(actualRequests)
-	result.Summary.RequestCount = actualRequestMetrics.RequestCount
-	result.Summary.Availability = actualRequestMetrics.Availability
+	result.Summary.RequestCount = len(actualRequests)
+	if len(actualRequests) > 0 {
+		successCount := 0
+		for i := range actualRequests {
+			if actualRequests[i].Success {
+				successCount++
+			}
+		}
+		availability := float64(successCount) / float64(len(actualRequests))
+		result.Summary.Availability = &availability
+	}
 	result.Trend = buildTrend(overall, start, end)
 	result.TotalAvailabilityTrend = buildTrend(actualRequests, start, end)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -541,6 +574,88 @@ func aggregateProbeConsumption(
 	return result
 }
 
+func aggregateProbeConsumptionAggregates(
+	rows []storage.ProbeConsumptionObservation,
+	usageRows []storage.ProbeUsageAggregateRow,
+	plans []storage.HealthProbePlan,
+) ProbeConsumptionOverview {
+	planNames := make(map[uint]string, len(plans))
+	for _, plan := range plans {
+		planNames[plan.ID] = plan.Name
+	}
+	planStats := make(map[string]*ProbePlanConsumption)
+	seen := make(map[string]struct{}, len(rows))
+	result := ProbeConsumptionOverview{}
+	for _, row := range rows {
+		requestID := strings.TrimSpace(row.ProbeRequestID)
+		if requestID == "" {
+			result.LegacyObservationCount++
+			continue
+		}
+		if _, ok := seen[requestID]; ok {
+			continue
+		}
+		seen[requestID] = struct{}{}
+		key := "unassigned"
+		name := "未归属计划"
+		if row.ProbePlanID != nil {
+			key = strconv.FormatUint(uint64(*row.ProbePlanID), 10)
+			name = strings.TrimSpace(planNames[*row.ProbePlanID])
+			if name == "" {
+				name = fmt.Sprintf("已删除计划 #%d", *row.ProbePlanID)
+			}
+		}
+		if planStats[key] == nil {
+			planStats[key] = &ProbePlanConsumption{ProbePlanID: row.ProbePlanID, Name: name}
+		}
+		stats := &planStats[key].ProbeConsumption
+		for _, target := range []*ProbeConsumption{&result.Total, stats} {
+			target.RequestCount++
+			if row.Success {
+				target.SuccessCount++
+			}
+			if row.PromptTokens != nil {
+				target.PromptTokens += *row.PromptTokens
+			}
+			if row.CompletionTokens != nil {
+				target.CompletionTokens += *row.CompletionTokens
+			}
+			if row.CacheTokens != nil {
+				target.CacheTokens += *row.CacheTokens
+			}
+			target.TotalTokens = target.PromptTokens + target.CompletionTokens + target.CacheTokens
+		}
+	}
+	for _, row := range usageRows {
+		key := "unassigned"
+		name := "未归属计划"
+		if row.ProbePlanID != nil {
+			key = strconv.FormatUint(uint64(*row.ProbePlanID), 10)
+			name = strings.TrimSpace(planNames[*row.ProbePlanID])
+			if name == "" {
+				name = fmt.Sprintf("已删除计划 #%d", *row.ProbePlanID)
+			}
+		}
+		if planStats[key] == nil {
+			planStats[key] = &ProbePlanConsumption{ProbePlanID: row.ProbePlanID, Name: name}
+		}
+		for _, target := range []*ProbeConsumption{&result.Total, &planStats[key].ProbeConsumption} {
+			target.UsageRecordCount += row.UsageRecordCount
+			target.ActualCost += row.ActualCost
+		}
+	}
+	result.Plans = make([]ProbePlanConsumption, 0, len(planStats))
+	for _, item := range planStats {
+		result.Plans = append(result.Plans, *item)
+	}
+	sort.Slice(result.Plans, func(i, j int) bool {
+		if result.Plans[i].Name == result.Plans[j].Name {
+			return probePlanConsumptionKey(result.Plans[i]) < probePlanConsumptionKey(result.Plans[j])
+		}
+		return result.Plans[i].Name < result.Plans[j].Name
+	})
+	return result
+}
 func probePlanConsumptionKey(item ProbePlanConsumption) uint {
 	if item.ProbePlanID == nil {
 		return 0
@@ -609,10 +724,31 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 	case duration > time.Hour:
 		interval = 15 * time.Minute
 	}
-	buckets := make(map[time.Time][]storage.HealthObservation)
-	for _, row := range rows {
-		bucket := row.StartedAt.Truncate(interval)
-		buckets[bucket] = append(buckets[bucket], row)
+	type trendBucket struct {
+		requestCount int
+		successCount int
+		ttft         []int64
+		outputTPS    []float64
+	}
+	buckets := make(map[time.Time]*trendBucket)
+	for i := range rows {
+		row := &rows[i]
+		key := row.StartedAt.Truncate(interval)
+		bucket := buckets[key]
+		if bucket == nil {
+			bucket = &trendBucket{}
+			buckets[key] = bucket
+		}
+		bucket.requestCount++
+		if row.Success {
+			bucket.successCount++
+		}
+		if row.FirstTokenMS != nil {
+			bucket.ttft = append(bucket.ttft, *row.FirstTokenMS)
+		}
+		if row.OutputTPS != nil {
+			bucket.outputTPS = append(bucket.outputTPS, *row.OutputTPS)
+		}
 	}
 	keys := make([]time.Time, 0, len(buckets))
 	for key := range buckets {
@@ -621,10 +757,11 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 	sort.Slice(keys, func(i, j int) bool { return keys[i].Before(keys[j]) })
 	out := make([]TrendPoint, 0, len(keys))
 	for _, key := range keys {
-		metrics := summarizeRelevant(buckets[key])
+		bucket := buckets[key]
+		availability := float64(bucket.successCount) / float64(bucket.requestCount)
 		out = append(out, TrendPoint{
-			Time: key, Availability: metrics.Availability, TTFTP95MS: metrics.TTFTP95MS,
-			OutputTPSP50: metrics.OutputTPSP50, RequestCount: metrics.RequestCount,
+			Time: key, Availability: &availability, TTFTP95MS: percentileInt64(bucket.ttft, 0.95),
+			OutputTPSP50: percentileFloat64(bucket.outputTPS, 0.50), RequestCount: bucket.requestCount,
 		})
 	}
 	return out

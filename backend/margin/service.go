@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"sort"
@@ -469,11 +468,11 @@ func (s *Service) Summary(ctx context.Context, start, end time.Time) (*Summary, 
 	if err != nil {
 		return nil, err
 	}
-	facts, err := s.repo.ListFacts(item.ID, start, end)
+	row, err := s.repo.AggregateFacts(item.ID, start, end)
 	if err != nil {
 		return nil, err
 	}
-	return &Summary{MarginAggregate: storage.AggregateMargins(facts), Start: start, End: end}, nil
+	return &Summary{MarginAggregate: storage.MarginAggregateFromRow(row), Start: start, End: end}, nil
 }
 
 type marginRouteCandidate struct {
@@ -642,14 +641,23 @@ func (s *Service) Trend(start, end time.Time, interval string) ([]TrendPoint, er
 	if err != nil {
 		return nil, err
 	}
-	facts, err := s.repo.ListFacts(item.ID, start, end)
+	rows, err := s.repo.AggregateFactsByBucket(item.ID, start, end)
 	if err != nil {
 		return nil, err
 	}
-	groups := make(map[time.Time][]storage.MarginFact)
-	for _, fact := range facts {
-		key := intervalStart(fact.BucketStart, interval)
-		groups[key] = append(groups[key], fact)
+	groups := make(map[time.Time]storage.MarginAggregate)
+	for _, row := range rows {
+		key := intervalStart(row.BucketStart, interval)
+		aggregate := storage.MarginAggregateFromRow(storage.MarginAggregateRow{
+			Revenue: row.Revenue, ExpectedRevenue: row.ExpectedRevenue, ExpectedCost: row.ExpectedCost,
+			CoveredRevenue: row.CoveredRevenue, CoveredCost: row.CoveredCost, QualityRank: row.QualityRank,
+			Pending: row.Pending, UpdatedAt: row.UpdatedAt,
+		})
+		if current, ok := groups[key]; ok {
+			groups[key] = storage.CombineMarginAggregates(current, aggregate)
+		} else {
+			groups[key] = aggregate
+		}
 	}
 	keys := make([]time.Time, 0, len(groups))
 	for key := range groups {
@@ -664,7 +672,7 @@ func (s *Service) Trend(start, end time.Time, interval string) ([]TrendPoint, er
 		} else if interval == "week" {
 			pointEnd = key.AddDate(0, 0, 7)
 		}
-		out = append(out, TrendPoint{MarginAggregate: storage.AggregateMargins(groups[key]), Start: key, End: pointEnd})
+		out = append(out, TrendPoint{MarginAggregate: groups[key], Start: key, End: pointEnd})
 	}
 	return out, nil
 }
@@ -674,7 +682,12 @@ func (s *Service) Breakdown(scope string, start, end time.Time, page, pageSize i
 	if err != nil {
 		return nil, err
 	}
-	facts, err := s.repo.ListFacts(item.ID, start, end)
+	var rows []storage.MarginAggregateRow
+	if scope == "channel" {
+		rows, err = s.repo.AggregateFactsByChannel(item.ID, start, end)
+	} else {
+		rows, err = s.repo.AggregateFactsByGroup(item.ID, start, end)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -682,30 +695,21 @@ func (s *Service) Breakdown(scope string, start, end time.Time, page, pageSize i
 	if err != nil {
 		return nil, err
 	}
-	groups := make(map[string][]storage.MarginFact)
-	names := make(map[string]string)
-	for _, fact := range facts {
-		key, name := fact.DownstreamGroup, fact.DownstreamGroup
-		if scope == "channel" {
-			key, name = fmt.Sprint(fact.DownstreamChannelID), fact.DownstreamChannelName
-		}
+	items := make([]BreakdownItem, 0, len(rows))
+	for _, row := range rows {
+		name := row.Name
 		if strings.TrimSpace(name) == "" {
 			name = "未分组"
 		}
-		groups[key] = append(groups[key], fact)
-		names[key] = name
-	}
-	items := make([]BreakdownItem, 0, len(groups))
-	for key, rows := range groups {
-		item := BreakdownItem{ID: key, Name: names[key], MarginAggregate: storage.AggregateMargins(rows)}
+		breakdownItem := BreakdownItem{ID: row.Key, Name: name, MarginAggregate: storage.MarginAggregateFromRow(row)}
 		if scope == "channel" {
-			if channelID, err := strconv.ParseInt(key, 10, 64); err == nil {
-				item.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForChannel(estimateCtx, channelID)
+			if channelID, parseErr := strconv.ParseInt(row.Key, 10, 64); parseErr == nil {
+				breakdownItem.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForChannel(estimateCtx, channelID)
 			}
 		} else {
-			item.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForGroup(estimateCtx, key)
+			breakdownItem.EstimatedExpectedMarginRate = s.estimatedExpectedMarginRateForGroup(estimateCtx, row.Key)
 		}
-		items = append(items, item)
+		items = append(items, breakdownItem)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		left, right := marginValue(items[i].GrossMarginRate), marginValue(items[j].GrossMarginRate)
@@ -737,17 +741,7 @@ func (s *Service) Detail(scope, id string, start, end time.Time) ([]storage.Marg
 	if err != nil {
 		return nil, err
 	}
-	facts, err := s.repo.ListFacts(item.ID, start, end)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]storage.MarginFact, 0)
-	for _, fact := range facts {
-		if (scope == "group" && fact.DownstreamGroup == id) || (scope == "channel" && fmt.Sprint(fact.DownstreamChannelID) == id) {
-			out = append(out, fact)
-		}
-	}
-	return out, nil
+	return s.repo.ListFactsForDimension(item.ID, scope, id, start, end)
 }
 
 func (s *Service) Jobs() ([]storage.MarginJobState, error) { return s.repo.ListJobs() }

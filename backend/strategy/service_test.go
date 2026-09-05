@@ -729,7 +729,7 @@ func TestCandidatesRespectHealthStates(t *testing.T) {
 		13: {state: storage.HealthStateOpen, reason: "不可用"},
 		14: {state: storage.HealthStateManualOff, reason: "手动停用"},
 	}
-	candidates, excluded := service.candidatesForGroup("default", 1, 10, map[string]struct{}{"gpt-4o": {}}, channels, facts, signals)
+	candidates, excluded := service.candidatesForGroup("default", 1, 10, map[string]struct{}{"gpt-4o": {}}, channels, facts, signals, channelModelPolicy{})
 	if excluded != 2 {
 		t.Fatalf("health excluded = %d, want 2", excluded)
 	}
@@ -1525,6 +1525,223 @@ func TestMissingModelDeclarationIsManagedByNewAPI(t *testing.T) {
 	channels, ok := modelB["channels"].([]any)
 	if !ok || len(channels) != 1 {
 		t.Fatalf("model-b fallback channels = %#v", modelB["channels"])
+	}
+}
+
+func TestModelExclusionRemovesDeclaredModelFromCandidates(t *testing.T) {
+	service := &Service{}
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+	}
+	channels := []downstream.RemoteChannel{
+		{ID: 11, Name: "phantom-b", Status: 1, Models: "model-a,model-b", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+		{ID: 12, Name: "model-a-only", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "model-a", Revenue: 100, Cost: 60, ExpectedRevenue: 100, ExpectedCost: 60, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "model-a", Revenue: 20, Cost: 12, ExpectedRevenue: 20, ExpectedCost: 12, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	signals := map[int64]channelHealth{
+		11: {state: storage.HealthStateHealthy, reason: "正常"},
+		12: {state: storage.HealthStateHealthy, reason: "正常"},
+	}
+	required := map[string]struct{}{"model-a": {}, "model-b": {}}
+
+	plain := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, channelModelPolicy{})
+	if block := modelCostConfidenceBlock(plain.candidates, required, "high"); block == "" {
+		t.Fatal("渠道声明了模型但没有该模型成本数据时，应当触发成本置信度门禁")
+	}
+
+	exclusions := channelModelPolicy{exclusions: strategyModelExclusionSets(map[string][]string{"11": {"model-b"}})}
+	excluded := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, exclusions)
+	if block := modelCostConfidenceBlock(excluded.candidates, required, "high"); block != "" {
+		t.Fatalf("排除后的模型仍然触发了门禁：%q", block)
+	}
+	for _, candidate := range excluded.candidates {
+		if candidate.channel.ID == 11 {
+			if _, ok := candidate.supportedModels["model-b"]; ok {
+				t.Fatal("被排除的模型不应再算作渠道支持的模型")
+			}
+		}
+	}
+	coveredByOther := false
+	for _, model := range excluded.capabilityMissingModels {
+		if model == "model-b" {
+			coveredByOther = true
+		}
+	}
+	if !coveredByOther {
+		t.Fatalf("排除后 model-b 应回退为 NewAPI 托管模型，got %#v", excluded.capabilityMissingModels)
+	}
+}
+
+func TestIgnoreChannelModelsSkipsAllDeclarations(t *testing.T) {
+	service := &Service{}
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+	}
+	channels := []downstream.RemoteChannel{
+		{ID: 11, Name: "phantom-b", Status: 1, Models: "model-a,model-b", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+		{ID: 12, Name: "model-a-only", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "model-a", Revenue: 100, Cost: 60, ExpectedRevenue: 100, ExpectedCost: 60, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "model-a", Revenue: 20, Cost: 12, ExpectedRevenue: 20, ExpectedCost: 12, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	signals := map[int64]channelHealth{
+		11: {state: storage.HealthStateHealthy, reason: "正常"},
+		12: {state: storage.HealthStateHealthy, reason: "正常"},
+	}
+	required := map[string]struct{}{"model-a": {}, "model-b": {}}
+
+	// ignoreAll 开启：即使配置了渠道级排除表也不需要，声明全部被忽略。
+	policy := channelModelPolicy{ignoreAll: true, exclusions: strategyModelExclusionSets(map[string][]string{"99": {"unused"}})}
+	result := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, policy)
+	for _, candidate := range result.candidates {
+		if len(candidate.supportedModels) != 0 {
+			t.Fatalf("ignoreAll 时候选不应保留任何声明模型：%#v", candidate.supportedModels)
+		}
+	}
+	if block := modelCostConfidenceBlock(result.candidates, required, "high"); block != "" {
+		t.Fatalf("ignoreAll 时不应有成本置信度阻断：%q", block)
+	}
+	missing := map[string]struct{}{}
+	for _, model := range result.capabilityMissingModels {
+		missing[model] = struct{}{}
+	}
+	if len(missing) != 2 {
+		t.Fatalf("全部需求模型应回退为 NewAPI 托管，got %#v", result.capabilityMissingModels)
+	}
+}
+
+func TestIgnoreChannelModelsPlanHasNoModelGateBlocks(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "phantom-b", Status: 1, Models: "model-a,model-b", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "model-a-only", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "model-a", Revenue: 90, Cost: 54, ExpectedRevenue: 90, ExpectedCost: 54, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "model-a", Revenue: 10, Cost: 6, ExpectedRevenue: 10, ExpectedCost: 6, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 99, DownstreamGroup: "default", ModelName: "model-b", Revenue: 10, Cost: 7, ExpectedRevenue: 10, ExpectedCost: 7, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+	policy.IgnoreChannelModels = true
+
+	plan, actions, _, err := (&Service{}).buildPlan(
+		policy, state, facts, nil,
+		map[int64]channelHealth{
+			11: {state: storage.HealthStateHealthy, reason: "正常"},
+			12: {state: storage.HealthStateHealthy, reason: "正常"},
+		},
+		healthSummary{used: true, configured: 2, healthy: 2}, "test", now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ReasonCode == "uncertain_model_cost" {
+			t.Fatalf("ignoreAll 时不应有 uncertain_model_cost 阻断：%#v", action)
+		}
+	}
+	summary := decodeMap(plan.SummaryJSON)
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group = %#v", groups[0])
+	}
+	if group["ignore_channel_models"] != true {
+		t.Fatalf("summary 应标记 ignore_channel_models = true，got %#v", group["ignore_channel_models"])
+	}
+	if views, ok := group["model_exclusions"].([]any); ok && len(views) > 0 {
+		t.Fatalf("ignoreAll 时不应展示渠道级排除视图：%#v", views)
+	}
+	managed, ok := group["newapi_managed_models"].([]any)
+	if !ok || len(managed) != 2 {
+		t.Fatalf("全部模型应回退为 NewAPI 托管，got %#v", group["newapi_managed_models"])
+	}
+}
+
+func TestModelExclusionSurfacesInPlanSummary(t *testing.T) {
+	now := time.Now()
+	bindings := []storage.DownstreamKeyBinding{
+		{DownstreamChannelID: 11, UpstreamChannelID: 1, UpstreamKeyID: 1, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+		{DownstreamChannelID: 12, UpstreamChannelID: 2, UpstreamKeyID: 2, UpstreamKeyGroup: "up", UpstreamRatio: 1},
+	}
+	state := &downstream.ControlState{
+		GroupRatios: map[string]float64{"default": 1},
+		Channels: []downstream.RemoteChannel{
+			{ID: 11, Name: "phantom-b", Status: 1, Models: "model-a,model-b", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[0]},
+			{ID: 12, Name: "model-a-only", Status: 1, Models: "model-a", Priority: 10, Weight: 100, Groups: []string{"default"}, Binding: &bindings[1]},
+		},
+		Hash: "state",
+	}
+	facts := []storage.MarginFact{
+		{DownstreamChannelID: 11, DownstreamGroup: "default", ModelName: "model-a", Revenue: 90, Cost: 54, ExpectedRevenue: 90, ExpectedCost: 54, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 12, DownstreamGroup: "default", ModelName: "model-a", Revenue: 10, Cost: 6, ExpectedRevenue: 10, ExpectedCost: 6, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+		{DownstreamChannelID: 99, DownstreamGroup: "default", ModelName: "model-b", Revenue: 10, Cost: 7, ExpectedRevenue: 10, ExpectedCost: 7, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	}
+	policy := storage.DefaultStrategyPolicy()
+	policy.MinPrimaryChannels = 1
+	policy.MaxPrimaryShare = 1
+	policy.ModelExclusions = map[string][]string{"11": {"model-b"}}
+
+	plan, actions, _, err := (&Service{}).buildPlan(
+		policy, state, facts, nil,
+		map[int64]channelHealth{
+			11: {state: storage.HealthStateHealthy, reason: "正常"},
+			12: {state: storage.HealthStateHealthy, reason: "正常"},
+		},
+		healthSummary{used: true, configured: 2, healthy: 2}, "test", now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range actions {
+		if action.ReasonCode == "uncertain_model_cost" {
+			t.Fatalf("排除后的模型仍然阻断了动作：%#v", action)
+		}
+	}
+	summary := decodeMap(plan.SummaryJSON)
+	groups, ok := summary["groups"].([]any)
+	if !ok || len(groups) != 1 {
+		t.Fatalf("groups = %#v", summary["groups"])
+	}
+	group, ok := groups[0].(map[string]any)
+	if !ok {
+		t.Fatalf("group = %#v", groups[0])
+	}
+	exclusionViews, ok := group["model_exclusions"].([]any)
+	if !ok || len(exclusionViews) != 1 {
+		t.Fatalf("model exclusions = %#v", group["model_exclusions"])
+	}
+	entry, ok := exclusionViews[0].(map[string]any)
+	if !ok || entry["id"] != float64(11) || entry["name"] != "phantom-b" {
+		t.Fatalf("exclusion entry = %#v", exclusionViews[0])
+	}
+	if models, ok := entry["models"].([]any); !ok || len(models) != 1 || models[0] != "model-b" {
+		t.Fatalf("excluded models = %#v", entry["models"])
+	}
+	managed, ok := group["newapi_managed_models"].([]any)
+	if !ok || len(managed) != 1 || managed[0] != "model-b" {
+		t.Fatalf("NewAPI-managed models = %#v", group["newapi_managed_models"])
 	}
 }
 

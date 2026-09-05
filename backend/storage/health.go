@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -14,6 +15,10 @@ import (
 type Health struct{ db *gorm.DB }
 
 func NewHealth(db *gorm.DB) *Health { return &Health{db: db} }
+
+func (r *Health) WithContext(ctx context.Context) *Health {
+	return NewHealth(r.db.WithContext(ctx))
+}
 
 func EncodeHealthTargetGroups(groups []string) string {
 	normalized := normalizeHealthTargetGroups(groups)
@@ -916,9 +921,20 @@ func (r *Health) OverviewObservations(targetIDs []uint, start, end time.Time) ([
 	return list, err
 }
 
-func (r *Health) ProbeConsumptionObservations(start, end time.Time) ([]HealthObservation, error) {
-	var list []HealthObservation
-	err := r.db.Select([]string{
+type ProbeConsumptionObservation struct {
+	ProbeRequestID   string
+	ProbePlanID      *uint
+	Success          bool
+	PromptTokens     *int64
+	CompletionTokens *int64
+	CacheTokens      *int64
+	StartedAt        time.Time
+	MatchConfidence  string
+}
+
+func (r *Health) ProbeConsumptionObservations(start, end time.Time) ([]ProbeConsumptionObservation, error) {
+	var list []ProbeConsumptionObservation
+	err := r.db.Model(&HealthObservation{}).Select([]string{
 		"probe_request_id",
 		"probe_plan_id",
 		"success",
@@ -960,6 +976,20 @@ func (r *Health) UpsertProbeUsageRecords(records []HealthProbeUsageRecord) error
 	}).Create(&records).Error
 }
 
+type ProbeUsageAggregateRow struct {
+	ProbePlanID      *uint   `gorm:"column:probe_plan_id"`
+	UsageRecordCount int     `gorm:"column:usage_record_count"`
+	ActualCost       float64 `gorm:"column:actual_cost"`
+}
+
+func (r *Health) ProbeUsageAggregates(start, end time.Time) ([]ProbeUsageAggregateRow, error) {
+	var rows []ProbeUsageAggregateRow
+	err := r.db.Model(&HealthProbeUsageRecord{}).
+		Select("probe_plan_id, COUNT(*) AS usage_record_count, COALESCE(SUM(actual_cost), 0) AS actual_cost").
+		Where("used_at >= ? AND used_at < ?", start, end).
+		Group("probe_plan_id").Scan(&rows).Error
+	return rows, err
+}
 func (r *Health) ProbeUsageRecords(start, end time.Time) ([]HealthProbeUsageRecord, error) {
 	var list []HealthProbeUsageRecord
 	err := r.db.Where("used_at >= ? AND used_at < ?", start, end).

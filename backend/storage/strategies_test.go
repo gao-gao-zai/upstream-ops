@@ -84,3 +84,99 @@ func TestStrategyGroupTargetMarginsPersistNormalizedValues(t *testing.T) {
 		t.Fatalf("duplicate normalized group error = %v", err)
 	}
 }
+
+func TestStrategyModelExclusionsColumnMigratesExistingSQLiteRows(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewStrategies(db)
+	if _, err := repo.EnsureDefaultPolicy(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE strategy_policies DROP COLUMN model_exclusions_json").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := db.Table("strategy_policies").Select("model_exclusions_json").Where("id = ?", 1).Scan(&raw).Error; err != nil {
+		t.Fatal(err)
+	}
+	if raw != "{}" {
+		t.Fatalf("migrated model exclusions = %q", raw)
+	}
+}
+
+func TestStrategyModelExclusionsPersistNormalizedValues(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewStrategies(db)
+	policy, err := repo.EnsureDefaultPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.ModelExclusions = map[string][]string{
+		"82":   {" codex-auto-review ", "gpt-5.5", "gpt-5.5"},
+		" 53 ": {"model-x"},
+	}
+	if err := repo.SavePolicy(policy); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"53": {"model-x"},
+		"82": {"codex-auto-review", "gpt-5.5"},
+	}
+	if !reflect.DeepEqual(got.ModelExclusions, want) {
+		t.Fatalf("model exclusions = %#v, want %#v", got.ModelExclusions, want)
+	}
+	if !reflect.DeepEqual(got.ModelExclusions, decodeModelExclusionsForTest(t, got.ModelExclusionsJSON)) {
+		t.Fatalf("model exclusions json = %q", got.ModelExclusionsJSON)
+	}
+
+	got.ModelExclusions = map[string][]string{"82": {"model-y"}}
+	if err := repo.SavePolicy(got); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := repo.Policy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(refreshed.ModelExclusions, map[string][]string{"82": {"model-y"}}) {
+		t.Fatalf("overwritten model exclusions = %#v", refreshed.ModelExclusions)
+	}
+}
+
+func decodeModelExclusionsForTest(t *testing.T, raw string) map[string][]string {
+	t.Helper()
+	values, err := decodeStrategyModelExclusions(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return values
+}
+
+func TestNormalizeStrategyModelExclusionsRejectsInvalidInput(t *testing.T) {
+	if _, err := NormalizeStrategyModelExclusions(map[string][]string{"abc": {"model-a"}}); err == nil || !strings.Contains(err.Error(), "渠道 ID 无效") {
+		t.Fatalf("invalid channel id error = %v", err)
+	}
+	if _, err := NormalizeStrategyModelExclusions(map[string][]string{"0": {"model-a"}}); err == nil {
+		t.Fatal("zero channel id must be rejected")
+	}
+	longName := strings.Repeat("m", 257)
+	if _, err := NormalizeStrategyModelExclusions(map[string][]string{"82": {longName}}); err == nil || !strings.Contains(err.Error(), "模型名无效") {
+		t.Fatalf("invalid model name error = %v", err)
+	}
+	if _, err := NormalizeStrategyModelExclusions(map[string][]string{"82": {"a", "b"}, "82 ": {"c"}}); err == nil || !strings.Contains(err.Error(), "重复") {
+		t.Fatalf("duplicate channel error = %v", err)
+	}
+	empty, err := NormalizeStrategyModelExclusions(map[string][]string{"82": {"", "  "}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("空模型列表应丢弃渠道条目，got %#v", empty)
+	}
+}

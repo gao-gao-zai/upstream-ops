@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -15,18 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
-
-const healthOverviewCacheTTL = 15 * time.Second
-
-type healthOverviewCacheEntry struct {
-	expiresAt time.Time
-	payload   any
-}
-
-type healthOverviewCache struct {
-	mu      sync.Mutex
-	entries map[string]healthOverviewCacheEntry
-}
 
 type healthTargetUpdateInput struct {
 	ID                   uint    `json:"id" binding:"required"`
@@ -677,27 +664,16 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		cacheKey := healthOverviewCacheKey(c, start, end)
-		overviewCache.mu.Lock()
-		defer overviewCache.mu.Unlock()
-		if entry, ok := overviewCache.entries[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
-			c.JSON(http.StatusOK, entry.payload)
-			return
-		}
-		result, err := d.HealthSvc.Overview(start, end)
+		payload, err := overviewCache.get(c.Request.Context(), cacheKey, func() (any, error) {
+			result, err := d.HealthSvc.OverviewContext(c.Request.Context(), start, end)
+			if err != nil {
+				return nil, err
+			}
+			return gin.H{"data": result}, nil
+		})
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
-		}
-		payload := gin.H{"data": result}
-		now := time.Now()
-		for key, entry := range overviewCache.entries {
-			if !now.Before(entry.expiresAt) {
-				delete(overviewCache.entries, key)
-			}
-		}
-		overviewCache.entries[cacheKey] = healthOverviewCacheEntry{
-			expiresAt: now.Add(healthOverviewCacheTTL),
-			payload:   payload,
 		}
 		c.JSON(http.StatusOK, payload)
 	})

@@ -663,7 +663,7 @@ type StrategyPolicy struct {
 func (StrategyPolicy) TableName() string { return "strategy_policies" }
 
 type RecommendationPlan struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
+	ID             uint       `gorm:"primaryKey;index:idx_plan_created_id,priority:2" json:"id"`
 	PolicyID       uint       `gorm:"not null;index" json:"policy_id"`
 	Status         string     `gorm:"size:32;not null;index" json:"status"`
 	Trigger        string     `gorm:"size:32;not null" json:"trigger"`
@@ -681,7 +681,7 @@ type RecommendationPlan struct {
 	ApprovedAt     *time.Time `json:"approved_at,omitempty"`
 	ApprovedBy     string     `gorm:"size:128" json:"approved_by,omitempty"`
 	ExecutedAt     *time.Time `json:"executed_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
+	CreatedAt      time.Time  `gorm:"index:idx_plan_created_id,priority:1" json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
@@ -732,11 +732,11 @@ type StrategyScenarioResult struct {
 func (StrategyScenarioResult) TableName() string { return "strategy_scenario_results" }
 
 type StrategyExecutionRun struct {
-	ID                uint       `gorm:"primaryKey" json:"id"`
+	ID                uint       `gorm:"primaryKey;index:idx_run_status_finished_id,priority:3" json:"id"`
 	PlanID            uint       `gorm:"not null;index" json:"plan_id"`
-	Status            string     `gorm:"size:32;not null;index" json:"status"`
+	Status            string     `gorm:"size:32;not null;index;index:idx_run_status_finished_id,priority:1" json:"status"`
 	StartedAt         time.Time  `gorm:"not null;index" json:"started_at"`
-	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	FinishedAt        *time.Time `gorm:"index:idx_run_status_finished_id,priority:2" json:"finished_at,omitempty"`
 	InitialStateHash  string     `gorm:"size:64;not null" json:"initial_state_hash"`
 	FinalStateHash    string     `gorm:"size:64" json:"final_state_hash,omitempty"`
 	ErrorMessage      string     `gorm:"type:text" json:"error_message,omitempty"`

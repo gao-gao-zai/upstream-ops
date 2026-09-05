@@ -2307,7 +2307,7 @@ export default function HealthPage() {
 
   useEffect(() => {
     if (selected) return
-    const timer = windowThis.setInterval(() => overview.refetch(), 15000)
+    const timer = windowThis.setInterval(() => overview.refetch(), 30000)
     return () => windowThis.clearInterval(timer)
   }, [overview.refetch, selected])
 

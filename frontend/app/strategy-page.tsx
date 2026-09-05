@@ -210,6 +210,8 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
   const [saving, setSaving] = useState(false)
   const [availableGroups, setAvailableGroups] = useState<string[]>([])
   const [groupUpstreamPrices, setGroupUpstreamPrices] = useState<Record<string, string>>({})
+  const [remoteChannels, setRemoteChannels] = useState<DownstreamRemoteChannel[]>([])
+  const [exclusionChannel, setExclusionChannel] = useState<string>("")
   const initializedForOpen = useRef(false)
   useEffect(() => {
     if (!open) {
@@ -231,6 +233,8 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       group_band_lows: { ...(policy.group_band_lows ?? {}) },
       group_band_highs: { ...(policy.group_band_highs ?? {}) },
       group_price_controls: { ...(policy.group_price_controls ?? {}) },
+      model_exclusions: { ...(policy.model_exclusions ?? {}) },
+      ignore_channel_models: policy.ignore_channel_models ?? false,
     })
     initializedForOpen.current = true
   }, [policy, open])
@@ -245,6 +249,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
     apiFetch<DownstreamRemoteChannel[]>("/downstream/channels")
       .then((channels) => {
         if (cancelled) return
+        setRemoteChannels(channels)
         for (const channel of channels) {
           for (const group of channel.groups ?? (channel.group ? [channel.group] : [])) {
             if (group.trim()) initial.add(group.trim())
@@ -269,6 +274,20 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       .catch(() => undefined)
     return () => { cancelled = true }
   }, [discoveredGroups, open, policy])
+  // 注意：以下 useMemo 必须位于“if (!form) return null”提前返回之前，
+  // 否则 form 从 null 变为非 null 时 hook 数量在两次渲染间不一致，
+  // React 会抛出 "Rendered more hooks than during the previous render" 导致整页白屏。
+  const modelChannels = useMemo(
+    () => remoteChannels
+      .filter((channel) => channel.models.split(",").map((value) => value.trim()).filter(Boolean).length > 0)
+      .sort((left, right) => left.name.localeCompare(right.name, "zh-CN")),
+    [remoteChannels],
+  )
+  const channelNameByID = useMemo(() => {
+    const names = new Map<number, string>()
+    for (const channel of remoteChannels) names.set(channel.id, channel.name)
+    return names
+  }, [remoteChannels])
   if (!form) return null
 
   async function save() {
@@ -349,6 +368,31 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       },
     } : current)
   }
+  const modelExclusions = form.model_exclusions ?? {}
+  const exclusionChannelEntry = modelChannels.find((channel) => String(channel.id) === exclusionChannel) ?? null
+  const exclusionChannelModelList = exclusionChannelEntry
+    ? Array.from(new Set(exclusionChannelEntry.models.split(",").map((value) => value.trim()).filter(Boolean))).sort((left, right) => left.localeCompare(right, "zh-CN"))
+    : []
+  const toggleModelExclusion = (channelID: string, model: string) => {
+    setForm((current) => {
+      if (!current) return current
+      const existing = current.model_exclusions ?? {}
+      const models = existing[channelID] ?? []
+      const next = models.includes(model) ? models.filter((item) => item !== model) : [...models, model]
+      const nextMap = { ...existing }
+      if (next.length > 0) nextMap[channelID] = next
+      else delete nextMap[channelID]
+      return { ...current, model_exclusions: nextMap }
+    })
+  }
+  const clearChannelModelExclusions = (channelID: string) => {
+    setForm((current) => {
+      if (!current) return current
+      const nextMap = { ...(current.model_exclusions ?? {}) }
+      delete nextMap[channelID]
+      return { ...current, model_exclusions: nextMap }
+    })
+  }
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -366,9 +410,92 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
           <div className="border-t border-border pt-4">
             <p className="mb-3 text-sm font-semibold">候选筛选</p>
             <div className="flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2.5">
-              <div><p className="text-sm font-medium">强制模型覆盖</p><p className="text-xs text-muted-foreground">要求候选渠道覆盖最近 24 小时出现的全部模型</p></div>
-              <Switch checked={form.enforce_model_coverage} onCheckedChange={(checked) => setForm({ ...form, enforce_model_coverage: checked })} />
+              <div>
+                <p className="text-sm font-medium">忽略渠道模型声明</p>
+                <p className="text-xs text-muted-foreground">忽略所有下游渠道的模型声明：模型路由全部按 NewAPI 处理，成本置信度门禁不再因模型数据缺失阻断切换</p>
+              </div>
+              <Switch checked={Boolean(form.ignore_channel_models)} onCheckedChange={(checked) => setForm({ ...form, ignore_channel_models: checked })} />
             </div>
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-md border border-border px-3 py-2.5 opacity-100">
+              <div><p className="text-sm font-medium">强制模型覆盖</p><p className="text-xs text-muted-foreground">要求候选渠道覆盖最近 24 小时出现的全部模型</p></div>
+              <Switch checked={form.enforce_model_coverage} disabled={Boolean(form.ignore_channel_models)} onCheckedChange={(checked) => setForm({ ...form, enforce_model_coverage: checked })} />
+            </div>
+            {form.ignore_channel_models ? (
+              <p className="mt-2 text-xs text-muted-foreground">已全局忽略渠道模型声明，强制模型覆盖与逐渠道模型排除不再生效。</p>
+            ) : (
+            <div className="mt-3 space-y-3 rounded-md border border-border p-3">
+              <div className="flex items-end justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium">渠道模型排除</p>
+                  <p className="text-xs text-muted-foreground">策略规划时视为此渠道不提供所选模型：不参与成本置信度门禁、模型覆盖和路由权重计算。</p>
+                </div>
+                <Badge variant="outline">{Object.keys(modelExclusions).length} 个渠道</Badge>
+              </div>
+              <Select value={exclusionChannel} onValueChange={setExclusionChannel}>
+                <SelectTrigger><SelectValue placeholder="选择要排除模型的渠道" /></SelectTrigger>
+                <SelectContent>
+                  {modelChannels.map((channel) => (
+                    <SelectItem key={channel.id} value={String(channel.id)}>
+                      {channel.name}（#{channel.id}）{modelExclusions[String(channel.id)]?.length ? ` · 已排除 ${modelExclusions[String(channel.id)].length} 个` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {exclusionChannelEntry ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] text-muted-foreground">点选要排除的模型（高亮表示已排除）：</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {exclusionChannelModelList.map((model) => {
+                      const excluded = (modelExclusions[exclusionChannel] ?? []).includes(model)
+                      return (
+                        <button
+                          key={model}
+                          type="button"
+                          onClick={() => toggleModelExclusion(exclusionChannel, model)}
+                          className={cn(
+                            "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                            excluded
+                              ? "border-destructive/60 bg-destructive/10 text-destructive"
+                              : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                          )}
+                        >
+                          {model}
+                        </button>
+                      )
+                    })}
+                    {exclusionChannelModelList.length === 0 ? <p className="text-xs text-muted-foreground">该渠道没有声明模型</p> : null}
+                  </div>
+                </div>
+              ) : null}
+              {Object.keys(modelExclusions).length > 0 ? (
+                <div className="space-y-2 border-t border-border/70 pt-2">
+                  {Object.entries(modelExclusions).sort(([left], [right]) => Number(left) - Number(right)).map(([channelID, models]) => (
+                    <div key={channelID} className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-medium" title={channelNameByID.get(Number(channelID)) ?? `#${channelID}`}>
+                          {channelNameByID.get(Number(channelID)) ?? `渠道 #${channelID}`}
+                        </p>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {models.map((model) => (
+                            <button
+                              key={model}
+                              type="button"
+                              onClick={() => toggleModelExclusion(channelID, model)}
+                              className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                              title="点击取消排除"
+                            >
+                              {model}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground" onClick={() => clearChannelModelExclusions(channelID)}>清除</Button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            )}
           </div>
 
           <div className="border-t border-border pt-4">

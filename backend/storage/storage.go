@@ -130,6 +130,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := prepareStrategyGroupPriceControlsColumn(db); err != nil {
 		return fmt.Errorf("prepare strategy group price controls column: %w", err)
 	}
+	if err := prepareStrategyModelExclusionsColumn(db); err != nil {
+		return fmt.Errorf("prepare strategy model exclusions column: %w", err)
+	}
 	if err := db.AutoMigrate(
 		&Channel{},
 		&AuthSession{},
@@ -206,6 +209,28 @@ func prepareStrategyGroupPriceControlsColumn(db *gorm.DB) error {
 		}
 	}
 	return db.Exec("UPDATE strategy_policies SET group_price_controls_json = ? WHERE group_price_controls_json IS NULL OR group_price_controls_json = ''", "{}").Error
+}
+
+func prepareStrategyModelExclusionsColumn(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&StrategyPolicy{}) {
+		return nil
+	}
+	const column = "model_exclusions_json"
+	if !db.Migrator().HasColumn(&StrategyPolicy{}, column) {
+		var statement string
+		switch db.Dialector.Name() {
+		case "mysql":
+			statement = "ALTER TABLE strategy_policies ADD COLUMN model_exclusions_json TEXT NULL"
+		case "sqlite":
+			statement = "ALTER TABLE strategy_policies ADD COLUMN model_exclusions_json TEXT NOT NULL DEFAULT '{}'"
+		default:
+			return fmt.Errorf("unsupported database dialect %q", db.Dialector.Name())
+		}
+		if err := db.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
+	return db.Exec("UPDATE strategy_policies SET model_exclusions_json = ? WHERE model_exclusions_json IS NULL OR model_exclusions_json = ''", "{}").Error
 }
 
 // ensureRateSnapshotIndexes removes the pre-MySQL unique model-name index.
