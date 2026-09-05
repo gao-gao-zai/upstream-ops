@@ -34,6 +34,56 @@ func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
 	}
 }
 
+func TestGetCaptchaChallengeDetectsGeeTestV4(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/settings/public" {
+			t.Fatalf("path = %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"geetest_enabled":true,"geetest_type":"v4","geetest_captcha_id":"captcha-id"}}`))
+	}))
+	defer srv.Close()
+
+	challenge, err := New().GetCaptchaChallenge(context.Background(), &connector.Channel{
+		SiteURL:     srv.URL,
+		CaptchaType: connector.CaptchaTypeGeeTestV4,
+	})
+	if err != nil {
+		t.Fatalf("GetCaptchaChallenge: %v", err)
+	}
+	if challenge == nil || challenge.Type != connector.CaptchaTypeGeeTestV4 || challenge.CaptchaID != "captcha-id" {
+		t.Fatalf("challenge = %#v", challenge)
+	}
+}
+
+func TestLoginAddsGeeTestParams(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if body["lot_number"] != "lot" || body["captcha_output"] != "output" || body["pass_token"] != "pass" || body["gen_time"] != "time" {
+			t.Fatalf("body = %#v", body)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"access_token":"token","refresh_token":"refresh","expires_in":3600}}`))
+	}))
+	defer server.Close()
+
+	_, err := New().Login(context.Background(), &connector.Channel{
+		SiteURL:  server.URL,
+		Username: "user",
+		Password: "pass",
+		CaptchaParams: map[string]string{
+			"lot_number":     "lot",
+			"captcha_output": "output",
+			"pass_token":     "pass",
+			"gen_time":       "time",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+}
+
 func TestLoginAddsExtraParams(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {

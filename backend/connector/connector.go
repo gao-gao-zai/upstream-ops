@@ -35,6 +35,7 @@ type Channel struct {
 	Username               string
 	Password               string
 	LoginExtraParams       map[string]any
+	CaptchaType            string
 	TurnstileEnabled       bool
 	ProxyURL               string
 	RechargeMultiplier     *float64
@@ -43,6 +44,28 @@ type Channel struct {
 	TurnstileToken     string
 	TurnstileUserAgent string
 	TurnstileCookie    string
+	CaptchaParams      map[string]string
+}
+
+const (
+	CaptchaTypeTurnstile = "turnstile"
+	CaptchaTypeGeeTestV3 = "geetest_v3"
+	CaptchaTypeGeeTestV4 = "geetest_v4"
+)
+
+// CaptchaChallenge is the public challenge metadata returned by an upstream.
+type CaptchaChallenge struct {
+	Type      string
+	SiteKey   string
+	CaptchaID string
+	Challenge string
+	APIServer string
+}
+
+// CaptchaChallengeProvider is optional for connectors that expose GeeTest
+// metadata in addition to the legacy Turnstile site key.
+type CaptchaChallengeProvider interface {
+	GetCaptchaChallenge(ctx context.Context, channel *Channel) (*CaptchaChallenge, error)
 }
 
 const (

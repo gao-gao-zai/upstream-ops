@@ -138,6 +138,17 @@ func (p *twoCaptcha) createTask(ctx context.Context, siteKey, pageURL string) (s
 	}
 }
 
+func (p *twoCaptcha) SolveCaptcha(ctx context.Context, req SolveRequest) (*Solution, error) {
+	if req.Type == "" || req.Type == CaptchaTurnstile {
+		token, err := p.SolveTurnstile(ctx, req.SiteKey, req.PageURL)
+		if err != nil {
+			return nil, err
+		}
+		return &Solution{Token: token}, nil
+	}
+	return solveRemoteGeeTest(ctx, p.http, p.cfg.APIKey, p.base, "2captcha", req, geeTestTaskType("2captcha", req.Type))
+}
+
 func (p *twoCaptcha) fetchResult(ctx context.Context, taskID string) (string, bool, error) {
 	resp, err := p.http.R().
 		SetContext(ctx).

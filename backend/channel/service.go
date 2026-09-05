@@ -173,6 +173,7 @@ type CreateInput struct {
 	CredentialMode         storage.CredentialMode
 	TokenCredential        string // JSON：password 模式时为空
 	LoginExtraParams       string
+	CaptchaType            string
 	TurnstileEnabled       bool
 	IgnoreAnnouncements    bool
 	SubscriptionEnabled    bool
@@ -214,7 +215,8 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		PasswordCipher:         enc,
 		CredentialMode:         mode,
 		LoginExtraParams:       loginExtraParams,
-		TurnstileEnabled:       in.TurnstileEnabled && mode == storage.CredentialModePassword, // token 模式不需要打码
+		CaptchaType:            normalizeCaptchaType(in.CaptchaType),
+		TurnstileEnabled:       in.TurnstileEnabled && mode == storage.CredentialModePassword,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    in.SubscriptionEnabled,
 		ProxyEnabled:           in.ProxyEnabled,
@@ -257,6 +259,7 @@ type UpdateInput struct {
 	CredentialMode         *storage.CredentialMode
 	TokenCredential        *string // JSON
 	LoginExtraParams       *string
+	CaptchaType            *string
 	TurnstileEnabled       *bool
 	IgnoreAnnouncements    *bool
 	SubscriptionEnabled    *bool
@@ -345,6 +348,9 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		}
 	}
 
+	if in.CaptchaType != nil {
+		c.CaptchaType = normalizeCaptchaType(*in.CaptchaType)
+	}
 	if in.TurnstileEnabled != nil {
 		c.TurnstileEnabled = *in.TurnstileEnabled && finalMode == storage.CredentialModePassword
 	}
@@ -440,6 +446,17 @@ func normalizeSortOrder(v int) int {
 		return 1
 	}
 	return v
+}
+
+func normalizeCaptchaType(value string) string {
+	switch strings.TrimSpace(strings.ToLower(value)) {
+	case captcha.CaptchaGeeTestV3:
+		return captcha.CaptchaGeeTestV3
+	case captcha.CaptchaGeeTestV4:
+		return captcha.CaptchaGeeTestV4
+	default:
+		return captcha.CaptchaTurnstile
+	}
 }
 
 func normalizeLoginExtraParams(raw string) (string, error) {
@@ -610,6 +627,7 @@ func (s *Service) Resolve(ctx context.Context, c *storage.Channel) (*connector.C
 		SiteURL:                c.SiteURL,
 		Username:               c.Username,
 		LoginExtraParams:       nil,
+		CaptchaType:            normalizeCaptchaType(c.CaptchaType),
 		TurnstileEnabled:       c.TurnstileEnabled,
 		RechargeMultiplier:     c.RechargeMultiplier,
 		RechargeMultiplierMode: connector.NormalizeRechargeMultiplierMode(c.RechargeMultiplierMode),
@@ -672,8 +690,8 @@ func (s *Service) buildSessionFromToken(c *storage.Channel) (*connector.AuthSess
 	}
 }
 
-// prepareTurnstile 在调用 conn.Login 之前求解 Turnstile token。
-// 没启用 turnstile 或者上游 site 公开接口说"未开启 Turnstile"时是空操作。
+// prepareTurnstile solves the configured login captcha. The legacy method name
+// remains for callers and progress labels that still say Turnstile.
 func (s *Service) prepareTurnstile(
 	ctx context.Context,
 	c *storage.Channel,
@@ -683,29 +701,53 @@ func (s *Service) prepareTurnstile(
 	if !c.TurnstileEnabled || c.CaptchaConfigID == nil {
 		return nil
 	}
-	progress.Start(ctx, progress.StageCaptcha, "求解 Turnstile…")
-	siteKey, err := conn.GetTurnstileSiteKey(ctx, resolved)
-	if err != nil {
-		progress.Fail(ctx, progress.StageCaptcha, err.Error())
-		return fmt.Errorf("fetch turnstile site key: %w", err)
+	progress.Start(ctx, progress.StageCaptcha, "求解验证码…")
+	challenge := (*connector.CaptchaChallenge)(nil)
+	if provider, ok := conn.(connector.CaptchaChallengeProvider); ok {
+		var err error
+		challenge, err = provider.GetCaptchaChallenge(ctx, resolved)
+		if err != nil {
+			progress.Fail(ctx, progress.StageCaptcha, err.Error())
+			return fmt.Errorf("fetch captcha challenge: %w", err)
+		}
+	} else {
+		siteKey, err := conn.GetTurnstileSiteKey(ctx, resolved)
+		if err != nil {
+			progress.Fail(ctx, progress.StageCaptcha, err.Error())
+			return fmt.Errorf("fetch turnstile site key: %w", err)
+		}
+		if siteKey != "" {
+			challenge = &connector.CaptchaChallenge{Type: connector.CaptchaTypeTurnstile, SiteKey: siteKey}
+		}
 	}
-	if siteKey == "" {
-		progress.OK(ctx, progress.StageCaptcha, "上游未开启 Turnstile，跳过")
+	if challenge == nil || challenge.Type == "" {
+		progress.OK(ctx, progress.StageCaptcha, "上游未开启验证码，跳过")
 		return nil
 	}
-	solution, err := s.solveCaptcha(ctx, *c.CaptchaConfigID, siteKey, turnstilePageURL(c), resolved.ProxyURL)
+	request := captcha.SolveRequest{
+		Type:            challenge.Type,
+		SiteKey:         challenge.SiteKey,
+		CaptchaID:       challenge.CaptchaID,
+		Challenge:       challenge.Challenge,
+		APIServer:       challenge.APIServer,
+		PageURL:         turnstilePageURL(c),
+		BrowserProxyURL: resolved.ProxyURL,
+	}
+	solution, err := s.solveCaptchaRequest(ctx, *c.CaptchaConfigID, request)
 	if err != nil {
 		progress.Fail(ctx, progress.StageCaptcha, err.Error())
 		return fmt.Errorf("solve captcha: %w", err)
 	}
-	if solution == nil || solution.Token == "" {
-		err := errors.New("captcha provider returned an empty token")
+	if solution == nil || (challenge.Type == connector.CaptchaTypeTurnstile && solution.Token == "") ||
+		(strings.HasPrefix(challenge.Type, "geetest") && len(solution.Params) == 0) {
+		err := errors.New("captcha provider returned an empty solution")
 		progress.Fail(ctx, progress.StageCaptcha, err.Error())
 		return fmt.Errorf("solve captcha: %w", err)
 	}
 	resolved.TurnstileToken = solution.Token
 	resolved.TurnstileUserAgent = solution.UserAgent
 	resolved.TurnstileCookie = solution.Cookie
+	resolved.CaptchaParams = solution.Params
 	progress.OK(ctx, progress.StageCaptcha, "打码完成")
 	return nil
 }
@@ -722,7 +764,7 @@ func turnstilePageURL(c *storage.Channel) string {
 	}
 }
 
-func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pageURL, browserProxyURL string) (*captcha.Solution, error) {
+func (s *Service) solveCaptchaRequest(ctx context.Context, captchaID uint, request captcha.SolveRequest) (*captcha.Solution, error) {
 	cfg, err := s.Captchas.FindByID(captchaID)
 	if err != nil {
 		return nil, err
@@ -736,28 +778,38 @@ func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pag
 	}
 	proxyURL := ""
 	if cfg.ProxyEnabled {
-		var proxyErr error
-		proxyURL, proxyErr = s.proxyURL()
-		if proxyErr != nil {
-			return nil, proxyErr
+		proxyURL, err = s.proxyURL()
+		if err != nil {
+			return nil, err
 		}
 	}
 	provider, err := captcha.BuildWithProxy(cfg, apiKey, proxyURL)
 	if err != nil {
 		return nil, err
 	}
-	if contextual, ok := provider.(captcha.ContextProvider); ok {
-		return contextual.SolveTurnstileWithContext(ctx, captcha.SolveRequest{
-			SiteKey:         siteKey,
-			PageURL:         pageURL,
-			BrowserProxyURL: browserProxyURL,
-		})
+	if challengeProvider, ok := provider.(captcha.ChallengeProvider); ok {
+		return challengeProvider.SolveCaptcha(ctx, request)
 	}
-	token, err := provider.SolveTurnstile(ctx, siteKey, pageURL)
+	if request.Type != captcha.CaptchaTurnstile {
+		return nil, fmt.Errorf("captcha provider %s does not support %s", cfg.Type, request.Type)
+	}
+	if contextual, ok := provider.(captcha.ContextProvider); ok {
+		return contextual.SolveTurnstileWithContext(ctx, request)
+	}
+	token, err := provider.SolveTurnstile(ctx, request.SiteKey, request.PageURL)
 	if err != nil {
 		return nil, err
 	}
 	return &captcha.Solution{Token: token}, nil
+}
+
+func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pageURL, browserProxyURL string) (*captcha.Solution, error) {
+	return s.solveCaptchaRequest(ctx, captchaID, captcha.SolveRequest{
+		Type:            captcha.CaptchaTurnstile,
+		SiteKey:         siteKey,
+		PageURL:         pageURL,
+		BrowserProxyURL: browserProxyURL,
+	})
 }
 
 // EnsureSession 优先复用未过期的 session，否则重新登录并加密回写。

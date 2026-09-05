@@ -58,6 +58,7 @@ type channelInput struct {
 	CredentialMode         storage.CredentialMode `json:"credential_mode"`
 	TokenCredential        string                 `json:"token_credential"` // JSON：token 模式时填写
 	LoginExtraParams       string                 `json:"login_extra_params"`
+	CaptchaType            string                 `json:"captcha_type"`
 	TurnstileEnabled       bool                   `json:"turnstile_enabled"`
 	IgnoreAnnouncements    bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    bool                   `json:"subscription_enabled"`
@@ -78,6 +79,7 @@ type channelUpdateInput struct {
 	CredentialMode         *storage.CredentialMode `json:"credential_mode"`
 	TokenCredential        *string                 `json:"token_credential"`
 	LoginExtraParams       *string                 `json:"login_extra_params"`
+	CaptchaType            *string                 `json:"captcha_type"`
 	TurnstileEnabled       *bool                   `json:"turnstile_enabled"`
 	IgnoreAnnouncements    *bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    *bool                   `json:"subscription_enabled"`
@@ -163,6 +165,7 @@ func createChannel(c *gin.Context, d *Deps) {
 		CredentialMode:         in.CredentialMode,
 		TokenCredential:        in.TokenCredential,
 		LoginExtraParams:       in.LoginExtraParams,
+		CaptchaType:            in.CaptchaType,
 		TurnstileEnabled:       in.TurnstileEnabled,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    in.Type == storage.ChannelTypeSub2API && in.SubscriptionEnabled,
@@ -262,6 +265,7 @@ func updateChannel(c *gin.Context, d *Deps) {
 		CredentialMode:         in.CredentialMode,
 		TokenCredential:        in.TokenCredential,
 		LoginExtraParams:       in.LoginExtraParams,
+		CaptchaType:            in.CaptchaType,
 		TurnstileEnabled:       in.TurnstileEnabled,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    subscriptionEnabled,

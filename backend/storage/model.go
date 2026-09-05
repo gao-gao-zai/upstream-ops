@@ -43,6 +43,7 @@ type Channel struct {
 	PasswordCipher         string         `gorm:"size:4096;not null" json:"-"`
 	CredentialMode         CredentialMode `gorm:"size:16;not null;default:'password'" json:"credential_mode"`
 	LoginExtraParams       string         `gorm:"type:text" json:"login_extra_params"`
+	CaptchaType            string         `gorm:"size:32;not null;default:'turnstile'" json:"captcha_type"`
 	TurnstileEnabled       bool           `gorm:"default:false" json:"turnstile_enabled"`
 	IgnoreAnnouncements    bool           `gorm:"default:false" json:"ignore_announcements"`
 	SubscriptionEnabled    bool           `gorm:"default:false" json:"subscription_enabled"`
@@ -307,9 +308,9 @@ func (MarginKeyUsageSnapshot) TableName() string { return "margin_key_usage_snap
 
 type MarginFact struct {
 	ID                    uint          `gorm:"primaryKey" json:"id"`
-	BucketStart           time.Time     `gorm:"not null;uniqueIndex:idx_margin_fact_dimension;index" json:"bucket_start"`
+	BucketStart           time.Time     `gorm:"not null;uniqueIndex:idx_margin_fact_dimension;index;index:idx_margin_facts_downstream_bucket,priority:2" json:"bucket_start"`
 	BucketEnd             time.Time     `gorm:"not null;index" json:"bucket_end"`
-	DownstreamID          uint          `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"downstream_id"`
+	DownstreamID          uint          `gorm:"not null;uniqueIndex:idx_margin_fact_dimension;index:idx_margin_facts_downstream_bucket,priority:1" json:"downstream_id"`
 	DownstreamChannelID   int64         `gorm:"not null;uniqueIndex:idx_margin_fact_dimension" json:"downstream_channel_id"`
 	DownstreamChannelName string        `gorm:"size:256" json:"downstream_channel_name"`
 	DownstreamGroup       string        `gorm:"size:256;uniqueIndex:idx_margin_fact_dimension" json:"downstream_group"`
@@ -650,6 +651,9 @@ type StrategyPolicy struct {
 	GroupBandHighs           map[string]float64                   `gorm:"-" json:"group_band_highs"`
 	GroupPriceControlsJSON   string                               `gorm:"type:text;not null" json:"-"`
 	GroupPriceControls       map[string]StrategyGroupPriceControl `gorm:"-" json:"group_price_controls"`
+	IgnoreChannelModels      bool                                 `gorm:"not null;default:false" json:"ignore_channel_models"`
+	ModelExclusionsJSON      string                               `gorm:"type:text" json:"-"`
+	ModelExclusions          map[string][]string                  `gorm:"-" json:"model_exclusions"`
 	EventDebounceSecs        int                                  `gorm:"not null;default:30" json:"event_debounce_seconds"`
 	Version                  int                                  `gorm:"not null;default:1" json:"version"`
 	CreatedAt                time.Time                            `json:"created_at"`

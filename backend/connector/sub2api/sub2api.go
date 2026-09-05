@@ -57,22 +57,44 @@ type sub2Resp struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel) (string, error) {
+func (c *Client) GetCaptchaChallenge(ctx context.Context, ch *connector.Channel) (*connector.CaptchaChallenge, error) {
 	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/settings/public", nil)
 	if err != nil {
-		return "", fmt.Errorf("sub2api public settings: %w", err)
+		return nil, fmt.Errorf("sub2api public settings: %w", err)
 	}
 	var settings struct {
 		TurnstileEnabled bool   `json:"turnstile_enabled"`
 		TurnstileSiteKey string `json:"turnstile_site_key"`
+		GeeTestEnabled   bool   `json:"geetest_enabled"`
+		GeeTestType      string `json:"geetest_type"`
+		GeeTestGT        string `json:"geetest_gt"`
+		GeeTestCaptchaID string `json:"geetest_captcha_id"`
+		GeeTestChallenge string `json:"geetest_challenge"`
+		GeeTestAPIServer string `json:"geetest_api_server"`
 	}
 	if err := json.Unmarshal(body, &settings); err != nil {
-		return "", fmt.Errorf("sub2api public settings decode: %w", err)
+		return nil, fmt.Errorf("sub2api public settings decode: %w", err)
 	}
-	if !settings.TurnstileEnabled {
-		return "", nil
+	if ch.CaptchaType != connector.CaptchaTypeGeeTestV3 && ch.CaptchaType != connector.CaptchaTypeGeeTestV4 &&
+		settings.TurnstileEnabled && settings.TurnstileSiteKey != "" {
+		return &connector.CaptchaChallenge{Type: connector.CaptchaTypeTurnstile, SiteKey: settings.TurnstileSiteKey}, nil
 	}
-	return settings.TurnstileSiteKey, nil
+	if settings.GeeTestEnabled || settings.GeeTestGT != "" || settings.GeeTestCaptchaID != "" {
+		typ := connector.CaptchaTypeGeeTestV3
+		if strings.Contains(strings.ToLower(settings.GeeTestType), "4") || settings.GeeTestCaptchaID != "" {
+			typ = connector.CaptchaTypeGeeTestV4
+		}
+		return &connector.CaptchaChallenge{Type: typ, SiteKey: settings.GeeTestGT, CaptchaID: settings.GeeTestCaptchaID, Challenge: settings.GeeTestChallenge, APIServer: settings.GeeTestAPIServer}, nil
+	}
+	return nil, nil
+}
+
+func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel) (string, error) {
+	challenge, err := c.GetCaptchaChallenge(ctx, ch)
+	if err != nil || challenge == nil || challenge.Type != connector.CaptchaTypeTurnstile {
+		return "", err
+	}
+	return challenge.SiteKey, nil
 }
 
 func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.AuthSession, error) {
@@ -82,6 +104,9 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 		"password": ch.Password,
 	}
 	for k, v := range ch.LoginExtraParams {
+		body[k] = v
+	}
+	for k, v := range ch.CaptchaParams {
 		body[k] = v
 	}
 	if ch.TurnstileToken != "" {

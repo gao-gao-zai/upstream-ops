@@ -34,6 +34,55 @@ func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
 	}
 }
 
+func TestGetCaptchaChallengeDetectsGeeTestV3(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/status" {
+			t.Fatalf("path = %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"geetest_enabled":true,"geetest_type":"v3","geetest_gt":"gt-value","geetest_challenge":"challenge-value","geetest_api_server":"api.geetest.com"}}`))
+	}))
+	defer srv.Close()
+
+	challenge, err := New().GetCaptchaChallenge(context.Background(), &connector.Channel{
+		SiteURL:     srv.URL,
+		CaptchaType: connector.CaptchaTypeGeeTestV3,
+	})
+	if err != nil {
+		t.Fatalf("GetCaptchaChallenge: %v", err)
+	}
+	if challenge == nil || challenge.Type != connector.CaptchaTypeGeeTestV3 || challenge.SiteKey != "gt-value" || challenge.Challenge != "challenge-value" || challenge.APIServer != "api.geetest.com" {
+		t.Fatalf("challenge = %#v", challenge)
+	}
+}
+
+func TestLoginAddsGeeTestParams(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if body["geetest_validate"] != "validate" || body["geetest_seccode"] != "seccode" {
+			t.Fatalf("body = %#v", body)
+		}
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "ok"})
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"id":1}}`))
+	}))
+	defer server.Close()
+
+	_, err := New().Login(context.Background(), &connector.Channel{
+		SiteURL:  server.URL,
+		Username: "user",
+		Password: "pass",
+		CaptchaParams: map[string]string{
+			"geetest_validate": "validate",
+			"geetest_seccode":  "seccode",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+}
+
 func TestLoginAddsExtraParams(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/user/login", func(w http.ResponseWriter, r *http.Request) {

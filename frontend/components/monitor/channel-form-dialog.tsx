@@ -27,7 +27,13 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover"
-import type { Channel, ChannelType, CredentialMode, RechargeMultiplierMode } from "@/lib/api-types"
+import type {
+  CaptchaChallengeType,
+  Channel,
+  ChannelType,
+  CredentialMode,
+  RechargeMultiplierMode,
+} from "@/lib/api-types"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { useCaptchaConfigs } from "@/lib/queries"
@@ -90,6 +96,7 @@ interface FormState {
   recharge_multiplier: string
   recharge_multiplier_mode: RechargeMultiplierMode
   monitor_enabled: boolean
+  captcha_type: CaptchaChallengeType
   turnstile_enabled: boolean
   ignore_announcements: boolean
   subscription_enabled: boolean
@@ -118,6 +125,7 @@ function initialState(c?: Channel | null): FormState {
     recharge_multiplier: c?.recharge_multiplier != null ? String(c.recharge_multiplier) : "",
     recharge_multiplier_mode: rechargeMultiplierMode,
     monitor_enabled: c?.monitor_enabled ?? true,
+    captcha_type: c?.captcha_type ?? "turnstile",
     turnstile_enabled: c?.turnstile_enabled ?? false,
     ignore_announcements: c?.ignore_announcements ?? false,
     subscription_enabled: c?.subscription_enabled ?? false,
@@ -252,12 +260,12 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         }
       }
 
-      // 打码 provider 只在 password 模式 + 启用 Turnstile 时生效
+      // 打码 provider 只在 password 模式 + 启用验证码时生效
       const useCaptcha = !isTokenMode && form.turnstile_enabled
       const captchaConfigID =
         useCaptcha && form.captcha_config_id ? Number(form.captcha_config_id) : null
       if (useCaptcha && captchaConfigID == null) {
-        throw new Error("启用 Turnstile 时必须选择一个打码 provider")
+        throw new Error("启用验证码时必须选择一个打码 provider")
       }
 
       // password 模式下的密码校验
@@ -278,6 +286,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           recharge_multiplier: rechargeMultiplier,
           recharge_multiplier_mode: form.recharge_multiplier_mode,
           monitor_enabled: form.monitor_enabled,
+          captcha_type: form.captcha_type,
           turnstile_enabled: !isTokenMode && form.turnstile_enabled,
           ignore_announcements: form.ignore_announcements,
           subscription_enabled: supportsSubscription && form.subscription_enabled,
@@ -739,13 +748,36 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             />
           </div>
 
-          {/* Turnstile / 打码：token 模式下整段不展示 */}
+          {/* 自动打码：token 模式下整段不展示 */}
           {!isTokenMode ? (
             <>
+              <div className="space-y-1.5">
+                <Label htmlFor="captcha-type">验证码类型</Label>
+                <Select
+                  value={form.captcha_type}
+                  onValueChange={(v) =>
+                    setForm({
+                      ...form,
+                      captcha_type: v as CaptchaChallengeType,
+                      turnstile_enabled: true,
+                    })
+                  }
+                  disabled={submitting}
+                >
+                  <SelectTrigger id="captcha-type" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="turnstile">Cloudflare Turnstile</SelectItem>
+                    <SelectItem value="geetest_v3">GeeTest v3</SelectItem>
+                    <SelectItem value="geetest_v4">GeeTest v4</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
               <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
                 <div>
-                  <p className="text-sm font-medium">Turnstile 人机校验</p>
-                  <p className="text-xs text-muted-foreground">站点开启 Cloudflare Turnstile 时打开</p>
+                  <p className="text-sm font-medium">自动打码</p>
+                  <p className="text-xs text-muted-foreground">站点开启所选人机校验时自动获取验证结果</p>
                 </div>
                 <Switch
                   checked={form.turnstile_enabled}
@@ -773,7 +805,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     </SelectTrigger>
                     <SelectContent>
                       {(captchas.data ?? [])
-                        .filter((c) => c.enabled)
+                        .filter(
+                          (c) =>
+                            c.enabled &&
+                            (form.captcha_type === "turnstile" || c.type !== "flaresolverr"),
+                        )
                         .map((c) => (
                           <SelectItem key={c.id} value={String(c.id)}>
                             {c.name}
@@ -782,7 +818,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     </SelectContent>
                   </Select>
                   <p className="text-[11px] text-muted-foreground">
-                    {"siteKey 会自动从上游公开接口拉取，无需在此填写。"}
+                    {form.captcha_type === "turnstile"
+                      ? "siteKey 会自动从上游公开接口拉取。"
+                      : "GeeTest 参数会自动从上游公开接口拉取，provider 需支持对应任务类型。"}
                   </p>
                 </div>
               ) : null}

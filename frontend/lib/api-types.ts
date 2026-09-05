@@ -18,6 +18,8 @@ export type NotificationChannelType =
   | "feishu"
   | "serverchan3"
 
+export type CaptchaChallengeType = "turnstile" | "geetest_v3" | "geetest_v4"
+
 export type CaptchaProviderType =
   | "capsolver"
   | "2captcha"
@@ -52,6 +54,7 @@ export interface Channel {
   user_id?: string
   credential_mode: CredentialMode
   login_extra_params: string
+  captcha_type: CaptchaChallengeType
   turnstile_enabled: boolean
   ignore_announcements: boolean
   subscription_enabled: boolean
@@ -996,6 +999,7 @@ export interface StrategyPolicy {
   auto_weight: boolean
   auto_priority: boolean
   enforce_model_coverage: boolean
+  ignore_channel_models?: boolean
   auto_health_failover: boolean
   auto_allow_half_open_source: boolean
   auto_allow_unknown_source: boolean
@@ -1011,6 +1015,7 @@ export interface StrategyPolicy {
   group_band_lows: Record<string, number>
   group_band_highs: Record<string, number>
   group_price_controls: Record<string, StrategyGroupPriceControl>
+  model_exclusions?: Record<string, string[]>
   event_debounce_seconds: number
   version: number
   created_at: string

@@ -127,6 +127,17 @@ func (p *capSolver) createTask(ctx context.Context, siteKey, pageURL string) (st
 	return r.TaskID, nil
 }
 
+func (p *capSolver) SolveCaptcha(ctx context.Context, req SolveRequest) (*Solution, error) {
+	if req.Type == "" || req.Type == CaptchaTurnstile {
+		token, err := p.SolveTurnstile(ctx, req.SiteKey, req.PageURL)
+		if err != nil {
+			return nil, err
+		}
+		return &Solution{Token: token}, nil
+	}
+	return solveRemoteGeeTest(ctx, p.http, p.cfg.APIKey, p.base, "capsolver", req, geeTestTaskType("capsolver", req.Type))
+}
+
 func (p *capSolver) fetchResult(ctx context.Context, taskID string) (string, bool, error) {
 	resp, err := p.http.R().
 		SetContext(ctx).

@@ -910,7 +910,7 @@ GET /api/channels/:id/subscription-usage
 
 ## 验证码服务
 
-验证码服务用于上游登录时自动求解 Cloudflare Turnstile。
+验证码服务用于上游登录时自动求解 Cloudflare Turnstile 和 GeeTest（v3/v4）。
 
 验证码服务支持单独开启 `proxy_enabled`。只有全局 `proxy.enabled=true` 且该验证码服务开启 `proxy_enabled` 时，余额查询和打码平台请求才会走代理。
 
@@ -925,8 +925,8 @@ GET /api/channels/:id/subscription-usage
 
 1. 在”系统设置 -> 验证码服务”新增 provider。
 2. 填写 API Key 和可选 endpoint。
-3. 在渠道配置中启用 Turnstile，并选择对应验证码服务。
-4. 后续登录上游时会自动拉取 site key 并调用 provider 求解。
+3. 在渠道配置中选择验证码类型（Turnstile、GeeTest v3 或 GeeTest v4），启用自动打码，并选择对应验证码服务。
+4. 后续登录上游时会自动从公开配置接口拉取所需验证码参数并调用 provider 求解；GeeTest 仅支持 CapSolver、2Captcha、AntiCaptcha 或 YesCaptcha，FlareSolverr 只支持 Turnstile。
 
 Token/Cookie 模式不需要验证码服务。
 

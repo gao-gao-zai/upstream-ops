@@ -21,22 +21,39 @@ type Provider interface {
 	SolveTurnstile(ctx context.Context, siteKey, pageURL string) (string, error)
 }
 
-// SolveRequest describes the page and browser context used to solve Turnstile.
+// SolveRequest describes the page and captcha context used to solve a challenge.
 // BrowserProxyURL is the proxy that the target login request should share with
 // the solver browser. Providers that call a remote paid solver may ignore it.
 type SolveRequest struct {
-	SiteKey         string
+	Type            string
+	SiteKey         string // Turnstile site key or GeeTest v3 gt value.
+	CaptchaID       string // GeeTest v4 captchaId.
+	Challenge       string // GeeTest v3 challenge.
+	APIServer       string // GeeTest v3 API server/subdomain, when required.
 	PageURL         string
 	BrowserProxyURL string
 }
 
+const (
+	CaptchaTurnstile = "turnstile"
+	CaptchaGeeTestV3 = "geetest_v3"
+	CaptchaGeeTestV4 = "geetest_v4"
+)
+
 // Solution is an optional richer result for providers that create a browser
-// context (for example FlareSolverr). Cookie is formatted for an HTTP Cookie
-// header and should be used together with UserAgent for the following request.
+// context (for example FlareSolverr). Token is used by Turnstile. Params holds
+// the fields that must be sent back to a GeeTest-protected login endpoint.
 type Solution struct {
 	Token     string
 	UserAgent string
 	Cookie    string
+	Params    map[string]string
+}
+
+// ChallengeProvider is implemented by remote providers that support more than
+// the legacy Turnstile-only method.
+type ChallengeProvider interface {
+	SolveCaptcha(ctx context.Context, req SolveRequest) (*Solution, error)
 }
 
 // ContextProvider can return the browser context associated with a token. The

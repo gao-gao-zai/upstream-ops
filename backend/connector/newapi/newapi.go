@@ -60,22 +60,44 @@ type newapiResp struct {
 	Data    json.RawMessage `json:"data"`
 }
 
-func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel) (string, error) {
+func (c *Client) GetCaptchaChallenge(ctx context.Context, ch *connector.Channel) (*connector.CaptchaChallenge, error) {
 	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/status", nil)
 	if err != nil {
-		return "", fmt.Errorf("newapi status: %w", err)
+		return nil, fmt.Errorf("newapi status: %w", err)
 	}
 	var status struct {
 		TurnstileCheck   bool   `json:"turnstile_check"`
 		TurnstileSiteKey string `json:"turnstile_site_key"`
+		GeeTestEnabled   bool   `json:"geetest_enabled"`
+		GeeTestType      string `json:"geetest_type"`
+		GeeTestGT        string `json:"geetest_gt"`
+		GeeTestCaptchaID string `json:"geetest_captcha_id"`
+		GeeTestChallenge string `json:"geetest_challenge"`
+		GeeTestAPIServer string `json:"geetest_api_server"`
 	}
 	if err := json.Unmarshal(body, &status); err != nil {
-		return "", fmt.Errorf("newapi status decode: %w", err)
+		return nil, fmt.Errorf("newapi status decode: %w", err)
 	}
-	if !status.TurnstileCheck {
-		return "", nil
+	if ch.CaptchaType != connector.CaptchaTypeGeeTestV3 && ch.CaptchaType != connector.CaptchaTypeGeeTestV4 &&
+		status.TurnstileCheck && status.TurnstileSiteKey != "" {
+		return &connector.CaptchaChallenge{Type: connector.CaptchaTypeTurnstile, SiteKey: status.TurnstileSiteKey}, nil
 	}
-	return status.TurnstileSiteKey, nil
+	if status.GeeTestEnabled || status.GeeTestGT != "" || status.GeeTestCaptchaID != "" {
+		typ := connector.CaptchaTypeGeeTestV3
+		if strings.Contains(strings.ToLower(status.GeeTestType), "4") || status.GeeTestCaptchaID != "" {
+			typ = connector.CaptchaTypeGeeTestV4
+		}
+		return &connector.CaptchaChallenge{Type: typ, SiteKey: status.GeeTestGT, CaptchaID: status.GeeTestCaptchaID, Challenge: status.GeeTestChallenge, APIServer: status.GeeTestAPIServer}, nil
+	}
+	return nil, nil
+}
+
+func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel) (string, error) {
+	challenge, err := c.GetCaptchaChallenge(ctx, ch)
+	if err != nil || challenge == nil || challenge.Type != connector.CaptchaTypeTurnstile {
+		return "", err
+	}
+	return challenge.SiteKey, nil
 }
 
 func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.AuthSession, error) {
@@ -86,6 +108,18 @@ func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.A
 	}
 	for k, v := range ch.LoginExtraParams {
 		body[k] = v
+	}
+	for k, v := range ch.CaptchaParams {
+		body[k] = v
+	}
+	if value := ch.CaptchaParams["challenge"]; value != "" {
+		body["geetest_challenge"] = value
+	}
+	if value := ch.CaptchaParams["validate"]; value != "" {
+		body["geetest_validate"] = value
+	}
+	if value := ch.CaptchaParams["seccode"]; value != "" {
+		body["geetest_seccode"] = value
 	}
 	req := c.http.R().
 		SetContext(ctx).
