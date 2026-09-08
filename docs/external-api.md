@@ -3,6 +3,8 @@
 > 文档导航：
 > [快速开始](./external-api-quickstart.md) ·
 > [HTTP API 参考](./external-api-reference.md) ·
+> [健康接口响应示例](./external-api-health-responses.md) ·
+> [常用资源响应示例](./external-api-resource-responses.md) ·
 > [事件 WebSocket 参考](./external-event-api.md)
 
 ## 1. 概述
@@ -160,7 +162,7 @@ WebUI 可以为每个客户端选择 scope。新建客户端默认只有事件�
 Authorization: Bearer uoe_<key_id>_<secret>
 ```
 
-成功响应使用 `{"data": ...}` 包装；服务端通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回请求链路 ID。错误响应包含顶层 `request_id`。写操作必须携带 `Idempotency-Key`，相同客户端、相同 Key、方法、路径、查询参数和请求体会重放第一次响应。
+成功响应使用 `{"data": ...}` 包装；服务端通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回请求链路 ID。外部中间件错误包含顶层 `request_id`，普通业务错误不一定包含，应优先读取响应头。写操作必须携带 `Idempotency-Key`，相同客户端、相同 Key、方法、路径、查询参数和请求体会重放第一次响应。
 外部 API 不接受 WebUI 登录 Token。
 
 ### 6.1 渠道
@@ -261,8 +263,10 @@ notifications、proxy 的非凭据字段和 upstream；认证配置、数据库�
 GET /v1/downstream
 ```
 
-需要 `downstream:read`。未配置下游实例时返回 `{"data": null}`。响应只包含展示
-状态所需字段，不返回站点地址、用户 ID、访问令牌或排除用户配置。
+需要 `downstream:read`。未配置下游实例时返回 `{"data": null}`。当前 HTTP 响应
+包含 `site_url`、`user_id`、`excluded_user_ids` 和 `exclude_*` 配置，以及
+`has_access_token` 标记，但不包含访问令牌明文或密文。完整示例见
+[常用资源响应示例](./external-api-resource-responses.md)。
 
 ### 6.7 下游渠道及绑定
 
@@ -323,10 +327,11 @@ GET /v1/health/overview?start=1785751200&end=1785837600
 - 按下游分组聚合的健康状态、指标和趋势。
 - 各渠道的健康状态、指标和上游渠道归属。
 - 健康指标趋势和基于实际请求的总可用率趋势。
-- 全部及各探测计划的请求数、成功数和 Token 消费。
+- 全部及各探测计划的请求数、成功数、用量记录数和费用。
 
-外部响应不会返回上游 Key ID 或名称、探测模型、API 格式、阈值配置和其他健康
-监控内部配置。
+完整 JSON、空数据示例和字段定义见[健康接口响应示例](./external-api-health-responses.md)。当前 HTTP 返回的渠道身份位于 `channels[].target`，不是平铺的渠道 DTO。通用字段过滤器会删除 Token 计数字段，因此当前 HTTP 响应不含 Token 消耗数量。
+
+外部响应会过滤上游 Key ID/名称、`backfill_model`、API 格式和有效阈值等字段，但不是删除所有健康运行配置；仍保留目标身份、部分运行标记，以及分组标识和分组轮询间隔。以响应示例中列出的具体字段为准。
 
 ## 7. 建立 WebSocket 连接
 
@@ -653,5 +658,6 @@ X-Trace-ID: automation-trace-001
 `409 idempotency_key_reused`，相同请求正在执行时返回 `409 idempotency_in_progress`；请求
 完成后的响应（包括 5xx）会被保存并重放，避免远程副作用结果未知时因重试造成重复操作。
 
-外部响应使用独立 DTO 和字段投影。密码、Cookie、Token、代理凭据、通知配置、
-登录附加参数和 API Key 默认不会出现在响应中；事件 `data` 也经过目录投影。
+当前业务 HTTP 响应复用业务 handler 的返回结构，再由外部中间件递归过滤字段；
+事件 `data` 则使用事件目录投影。两者并非同一套 DTO。HTTP 过滤包含字段名匹配，
+会同时移除部分非敏感统计字段（如 Token 计数），具体见[健康接口响应示例](./external-api-health-responses.md)。

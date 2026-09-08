@@ -270,7 +270,6 @@ func (s *Service) invalidateSummaryCache() {
 func (s *Service) Get() (*storage.Downstream, error) { return s.items.Get() }
 
 func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
-	s.invalidateSummaryCache()
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return nil, errors.New("下游名称不能为空")
@@ -310,6 +309,7 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 		if err := s.items.Create(item); err != nil {
 			return nil, err
 		}
+		s.invalidateSummaryCache()
 		s.publish(context.Background(), eventbus.Event{
 			Type: "downstream.config.updated", Source: "downstream", AggregateType: "downstream", AggregateID: fmt.Sprint(item.ID),
 			Summary: "下游配置已创建", Data: map[string]any{"downstream_id": item.ID, "name": item.Name, "site_url": item.SiteURL, "enabled": item.Enabled},
@@ -342,6 +342,7 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	if err := s.items.Update(item); err != nil {
 		return nil, err
 	}
+	s.invalidateSummaryCache()
 	s.publish(context.Background(), eventbus.Event{
 		Type: "downstream.config.updated", Source: "downstream", AggregateType: "downstream", AggregateID: fmt.Sprint(item.ID),
 		Summary: "下游配置已更新", Data: map[string]any{"downstream_id": item.ID, "name": item.Name, "site_url": item.SiteURL, "enabled": item.Enabled},

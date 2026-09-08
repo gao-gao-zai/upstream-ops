@@ -2,6 +2,13 @@
 
 本文是 `/v1` 外部业务 API 的路由索引。外部端口默认是 `8420`；以下路径均相对于 `http(s)://<host>:8420`。WebUI 的 `/api/*` 管理接口和登录接口不属于本文范围。
 
+## 返回体示例
+
+- [健康接口响应示例与字段说明](./external-api-health-responses.md)：健康概览、空数据、目标趋势、观测分页、状态迁移、常见写操作和错误响应。
+- [渠道、下游与倍率响应示例](./external-api-resource-responses.md)：常用业务读取接口的非空返回体。
+
+以上示例按当前业务路由及外部字段过滤逻辑核对，示例值为虚构值；不是从 WebUI 或旧只读 DTO 直接复制。示例覆盖常用对接接口，不代表下表每个管理接口都有完整 Schema。
+
 ## 通用约定
 
 ### 鉴权与请求头
@@ -25,7 +32,7 @@ Accept: application/json
 {"data": {}}
 ```
 
-请求链路 ID 通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回。列表通常在 `data.items` 中返回，并可能包含 `total`、`page`、`page_size`、`pages`。错误响应：
+请求链路 ID 通过 `X-Request-ID` 和 `X-Trace-ID` 响应头返回。列表可能直接是 `data` 数组（渠道、下游渠道、倍率分组、健康趋势），也可能是 `data.items` 分页对象（倍率历史、健康观测等），不能统一按 `data.items` 解析。外部中间件错误示例：
 
 ```json
 {
@@ -33,6 +40,12 @@ Accept: application/json
   "request_id": "uoe_req_..."
 }
 ```
+
+### 错误字段与缺省值
+
+`error.code` 和 `error.message` 用于识别错误。外部鉴权、路由与幂等中间件返回顶层 `request_id` 和 `error.details`（无详情时为 `null`）；普通业务 handler 的错误可能只有 `error.code/message`。关联日志请优先使用响应头，不要强制要求错误体包含 `request_id`。
+
+健康响应中的可选指标缺失表示没有样本；集合可能为数组或 `null`，以接口示例为准。当前 HTTP 通用过滤器会删除名称含 `token` 的字段，包括 Token 计数和原始观测的 `first_token_ms`；健康概览的聚合 `ttft_*_ms` 字段仍保留。
 
 ### Scope
 
@@ -199,7 +212,7 @@ Accept: application/json
 
 ## 查询参数
 
-分页接口使用 `page`（默认 `1`）和 `page_size`（默认 `20`，最大 `100`）。趋势和概览接口通常支持 `window=15m|1h|6h|24h|7d|30d`，也可使用 `start` / `end` Unix 秒；自定义时间范围最大 31 天。资源筛选参数以接口返回的 `details` 和字段定义为准，未知参数不会被当作权限提升。外部调用 `GET /v1/health/settings` 或 `GET /v1/health/targets` 时不能使用 `sync=true`；需要同步时应由服务端定时任务或具备相应管理权限的内部流程执行。
+分页参数以各接口 handler 为准，不能统一假设默认 20、最大 100。倍率历史使用 `page=1`、`page_size=20`；健康观测使用 `page=1`、`page_size=50`，存储层上限 200。请传入合法正整数，具体返回包装和边界见上方响应示例。健康概览、趋势和观测支持 `window=15m|1h|6h|24h|7d|30d`（默认 `1h`），也可成对传入 `start` / `end` Unix 秒；自定义时间范围最大 31 天。健康状态迁移仅使用 `limit`，不按 `window/start/end` 过滤。其他接口的时间和分页参数不得直接套用健康接口规则。外部调用 `GET /v1/health/settings` 或 `GET /v1/health/targets` 时不能使用 `sync=true`；需要同步时应由服务端定时任务或具备相应管理权限的内部流程执行。
 
 ## 设置和敏感数据边界
 

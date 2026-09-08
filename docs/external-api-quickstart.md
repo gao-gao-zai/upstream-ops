@@ -71,7 +71,7 @@ curl --fail-with-body \
 }
 ```
 
-响应头还会返回 `X-Request-ID` 和 `X-Trace-ID`。错误响应会包含顶层 `request_id`。可以自行传入同名请求头，便于在自动化系统中关联日志。
+响应头还会返回 `X-Request-ID` 和 `X-Trace-ID`。外部鉴权、路由和幂等中间件错误包含顶层 `request_id`，普通业务错误不一定包含，因此关联日志应优先读取响应头。可以自行传入同名请求头。上面的 `...` 仅表示包装格式，实际字段示例见[健康接口响应](./external-api-health-responses.md)和[渠道、下游与倍率响应](./external-api-resource-responses.md)。
 
 ## 4. 第一个写请求
 
