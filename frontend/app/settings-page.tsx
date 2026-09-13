@@ -1306,9 +1306,17 @@ export default function SettingsPage() {
                   }
                 />
               </Field>
-              <Field label="密码（可选）" description="代理认证密码。">
+              <Field
+                label="密码（可选）"
+                description={
+                  form.proxy.passwordConfigured
+                    ? "代理认证密码。已配置——留空表示沿用当前值。"
+                    : "代理认证密码。"
+                }
+              >
                 <Input
                   type="password"
+                  placeholder={form.proxy.passwordConfigured ? "（已配置，留空沿用）" : ""}
                   value={form.proxy.password}
                   onChange={(e) =>
                     setForm((prev) =>

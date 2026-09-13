@@ -30,7 +30,8 @@ COPY frontend/ ./
 RUN pnpm build
 
 # ---------- Stage 2: 后端 ----------
-FROM docker.m.daocloud.io/library/golang:1.23-alpine AS go-builder
+# 与 go.mod 的 go 1.25.0 保持一致（x/text v0.39.0 等安全升级要求 go >= 1.25）
+FROM docker.m.daocloud.io/library/golang:1.25-alpine AS go-builder
 WORKDIR /src
 
 # 先 go.mod / go.sum 走缓存
@@ -54,10 +55,16 @@ RUN --mount=type=cache,id=upstream-ops-go-build,target=/root/.cache/go-build \
         ./cmd/server
 
 # ---------- Stage 3: 运行时 ----------
+# 加固：非 root 运行（审计 MEDIUM）——容器内 RCE 不再直接获得 root，
+# 且写入 ./data 挂载卷的文件不再以 root 属主落到宿主机。
 FROM mirror.gcr.io/library/alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata wget && \
-    mkdir -p /app/data
+    addgroup -g 10001 -S app && \
+    adduser -u 10001 -S -G app app && \
+    mkdir -p /app/data && \
+    chown -R app:app /app
 WORKDIR /app
 COPY --from=go-builder /out/upstream-ops /usr/local/bin/upstream-ops
+USER app
 EXPOSE 8418 8420
 ENTRYPOINT ["upstream-ops"]

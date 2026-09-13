@@ -382,7 +382,9 @@ export interface SystemProxyConfig {
   host: string
   port: number
   username: string
+  /** 后端已脱敏：GET 返回空串；passwordConfigured 表示是否已配置。保存时留空表示沿用原值。 */
   password: string
+  passwordConfigured?: boolean
 }
 
 export interface SystemUpstreamConfig {

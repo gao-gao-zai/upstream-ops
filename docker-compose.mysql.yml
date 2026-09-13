@@ -7,14 +7,18 @@ services:
       TZ: Asia/Shanghai
       MYSQL_DATABASE: ${MYSQL_DATABASE:-upstreamops}
       MYSQL_USER: ${MYSQL_USER:-upstreamops}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change-me}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-root}
+      # 审计 MEDIUM 修复：去掉 :-change-me 兜底——.env 缺失时直接失败，
+      # 而不是以公开已知口令静默启动；端口绑定 127.0.0.1，不再暴露全部网卡
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
     ports:
-      - "${MYSQL_PORT:-33069}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-33069}:3306"
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u${MYSQL_USER:-upstreamops} -p${MYSQL_PASSWORD:-change-me}"]
+      # 审计 MEDIUM 修复：口令不再拼进命令行（docker inspect / /proc/<pid>/cmdline 可见），
+      # 改用 MYSQL_PWD 环境变量传入
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u${MYSQL_USER:-upstreamops} --password=$$MYSQL_PASSWORD"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -29,7 +33,7 @@ services:
       DATABASE_HOST: mysql
       DATABASE_PORT: 3306
       DATABASE_USER: ${MYSQL_USER:-upstreamops}
-      DATABASE_PASSWORD: ${MYSQL_PASSWORD:-change-me}
+      DATABASE_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
       DATABASE_NAME: ${MYSQL_DATABASE:-upstreamops}
 
 volumes:

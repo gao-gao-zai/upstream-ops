@@ -70,4 +70,22 @@ cmd/seed-demo/
 # Frontend build info
 frontend/tsconfig.tsbuildinfo
 
+# 数据库导出与迁移工件 —— 生产数据快照，一次 git add -A 即泄密（HIGH-003）
+transfer/
+*.sql
+*.sql.gz
+*.dump
+
+# 交接/备份工件 —— 含完整历史与工作树状态
+*.bundle
+*.patch
+MANIFEST.txt
+bundle-verify.txt
+untracked-files.txt
+
 docs/md
+
+# 安全审计产物
+security-audit-report.md
+security-remediation-plan.md
+.security-audit-baseline.json

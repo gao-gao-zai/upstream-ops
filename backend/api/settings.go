@@ -13,8 +13,35 @@ type settingsConfigView struct {
 	Auth          settingsAuthView           `json:"auth"`
 	Scheduler     config.SchedulerConfig     `json:"scheduler"`
 	Notifications config.NotificationsConfig `json:"notifications"`
-	Proxy         config.ProxyConfig         `json:"proxy"`
+	Proxy         settingsProxyView          `json:"proxy"`
 	Upstream      config.UpstreamConfig      `json:"upstream"`
+}
+
+// settingsProxyView 代理配置的脱敏视图。
+// 此前直接内嵌 config.ProxyConfig，把代理口令明文返回给前端（MEDIUM）。
+type settingsProxyView struct {
+	Enabled              bool   `json:"enabled"`
+	VersionCheckEnabled  bool   `json:"versionCheckEnabled"`
+	Protocol             string `json:"protocol"`
+	Host                 string `json:"host"`
+	Port                 int    `json:"port"`
+	Username             string `json:"username"`
+	// Password 不返回明文；PasswordConfigured 告知前端是否已配置。
+	Password            string `json:"password"`
+	PasswordConfigured  bool   `json:"passwordConfigured"`
+}
+
+func newSettingsProxyView(p config.ProxyConfig) settingsProxyView {
+	return settingsProxyView{
+		Enabled:             p.Enabled,
+		VersionCheckEnabled: p.VersionCheckEnabled,
+		Protocol:            p.Protocol,
+		Host:                p.Host,
+		Port:                p.Port,
+		Username:            p.Username,
+		Password:            "",
+		PasswordConfigured:  p.Password != "",
+	}
 }
 
 type settingsAuthView struct {
@@ -74,7 +101,7 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 				Auth:          authView,
 				Scheduler:     cfg.Scheduler,
 				Notifications: cfg.Notifications,
-				Proxy:         cfg.Proxy,
+				Proxy:         newSettingsProxyView(cfg.Proxy),
 				Upstream:      cfg.Upstream,
 			},
 		},
@@ -107,6 +134,11 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	cfg.Auth = in.Auth
 	cfg.Scheduler = in.Scheduler
 	cfg.Notifications = in.Notifications
+	// 代理口令与 auth 一致的"空则保留"语义：GET 返回脱敏视图后，
+	// 前端不回传口令时不应清掉已配置的值
+	if in.Proxy.Password == "" {
+		in.Proxy.Password = cfg.Proxy.Password
+	}
 	cfg.Proxy = in.Proxy
 	cfg.Upstream = in.Upstream.WithDefaults()
 
