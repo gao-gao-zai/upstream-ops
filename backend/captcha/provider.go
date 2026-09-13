@@ -106,6 +106,8 @@ func BuildWithProxy(cfg *storage.CaptchaConfig, apiKey string, proxyURL string) 
 	}
 	p := f(Config{APIKey: apiKey, Endpoint: cfg.Endpoint, Extra: cfg.Extra, ProxyURL: proxyURL})
 	if proxyURL != "" {
+		// 先豁免代理主机再 SetProxy：配置代理后 DialContext 只能看到代理地址
+		egressGuard.ExemptProxyHost(proxyURL)
 		if setter, ok := p.(ProxySetter); ok {
 			setter.SetProxy(proxyURL)
 		}

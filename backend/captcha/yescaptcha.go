@@ -36,7 +36,7 @@ func newYesCaptcha(c Config) *yesCaptcha {
 	}
 	return &yesCaptcha{
 		cfg:  c,
-		http: resty.New().SetTimeout(30 * time.Second),
+		http: egressGuard.ApplyToResty(nil),
 		base: base,
 	}
 }

@@ -330,6 +330,9 @@ func (d *Dispatcher) applyProxy(ch *storage.NotificationChannel, n Notifier) err
 	if !ok {
 		return nil
 	}
+	// 先把代理主机加入出站守卫豁免，再设置代理：
+	// 配置代理后 DialContext 只能看到代理地址，不豁免会拒绝合法的本地代理。
+	egressGuard.ExemptProxyHost(proxyURL)
 	setter.SetProxy(proxyURL)
 	return nil
 }

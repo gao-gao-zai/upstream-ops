@@ -12,7 +12,6 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
-	"github.com/go-resty/resty/v2"
 )
 
 type BalanceResult struct {
@@ -52,8 +51,10 @@ func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiK
 	if err != nil {
 		return nil, err
 	}
-	client := resty.New().SetTimeout(30 * time.Second)
+	client := egressGuard.ApplyToResty(nil)
 	if proxyURL != "" {
+		// 先豁免代理主机再 SetProxy（同 provider.go 的说明）
+		egressGuard.ExemptProxyHost(proxyURL)
 		client.SetProxy(proxyURL)
 	}
 	resp, err := client.R().

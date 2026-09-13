@@ -37,7 +37,7 @@ func newAntiCaptcha(c Config) *antiCaptcha {
 	}
 	return &antiCaptcha{
 		cfg:  c,
-		http: resty.New().SetTimeout(30 * time.Second),
+		http: egressGuard.ApplyToResty(nil),
 		base: base,
 	}
 }

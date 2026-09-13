@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,16 @@ import (
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+// TestMain 放行内网出站：本包测试全部依赖 httptest 服务器（绑定 127.0.0.1）。
+// 生产守卫的行为由 backend/egress 包自身的测试覆盖
+// （AllowPrivate=false 下断言拦截、放行、重定向、代理场景）。
+func TestMain(m *testing.M) {
+	restore := AllowPrivateEgressForTest()
+	code := m.Run()
+	restore()
+	os.Exit(code)
+}
 
 func TestRunHealthProbeSupportsConfiguredAPIFormats(t *testing.T) {
 	tests := []struct {

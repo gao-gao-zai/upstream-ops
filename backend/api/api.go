@@ -147,6 +147,11 @@ type Deps struct {
 
 // Register 把所有路由挂到给定 gin engine。
 func Register(r *gin.Engine, d *Deps) {
+	// 安全响应头（LOW）：此前全后端无任何安全头。
+	// CSP 对 SPA 放行 inline style（样式库普遍内联）与 self 资源；
+	// connect-src 允许同源 API 与 WebSocket（事件订阅）。
+	r.Use(securityHeadersMiddleware())
+
 	r.GET("/healthz", func(c *gin.Context) {
 		sqlDB, err := d.DB.DB()
 		if err != nil {
@@ -186,6 +191,26 @@ func Register(r *gin.Engine, d *Deps) {
 
 	if d.Frontend != nil {
 		registerFrontend(r, d.Frontend)
+	}
+}
+
+// securityHeadersMiddleware 给所有响应加安全头。
+// - X-Content-Type-Options: nosniff —— 阻止 MIME 嗅探
+// - X-Frame-Options: DENY —— 防点击劫持
+// - Referrer-Policy: no-referrer —— 避免内网地址经 Referer 外泄
+// - Content-Security-Policy —— 限制脚本/连接/帧来源
+// 注：`frame-ancestors 'none'` 与 X-Frame-Options 叠加，覆盖旧浏览器。
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		h := c.Writer.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "+
+				"img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; "+
+				"base-uri 'self'; form-action 'self'")
+		c.Next()
 	}
 }
 

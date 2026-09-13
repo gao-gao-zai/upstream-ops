@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -23,7 +22,13 @@ const (
 
 var (
 	githubLatestReleaseURL = defaultGitHubLatestRelease
-	githubReleaseClient    = &http.Client{Timeout: 2 * time.Second}
+	githubReleaseClient    = func() *http.Client {
+		c, err := versionEgressGuard.HTTPClient(2*time.Second, "")
+		if err != nil {
+			return &http.Client{Timeout: 2 * time.Second}
+		}
+		return c
+	}()
 )
 
 type versionResponse struct {
@@ -85,16 +90,14 @@ func versionCheckClient(proxyCfg config.ProxyConfig, force bool) *http.Client {
 	if err != nil || proxyURL == "" {
 		return githubReleaseClient
 	}
-	u, err := url.Parse(proxyURL)
+	// 走代理时豁免代理主机（DialContext 只能看到代理地址），
+	// 目标校验由守卫的 RoundTripper 层承担
+	versionEgressGuard.ExemptProxyHost(proxyURL)
+	c, err := versionEgressGuard.HTTPClient(githubReleaseClient.Timeout, proxyURL)
 	if err != nil {
 		return githubReleaseClient
 	}
-	return &http.Client{
-		Timeout: githubReleaseClient.Timeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(u),
-		},
-	}
+	return c
 }
 
 func fetchLatestGitHubRelease(ctx context.Context, client *http.Client) (string, string, error) {

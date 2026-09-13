@@ -185,10 +185,24 @@ type CreateInput struct {
 	MonitorEnabled         bool
 }
 
+// validateSiteURL 写入时校验渠道地址。
+//
+// 这是防 SSRF 的关键一环：site_url 会被用于登录、余额/费率同步、健康探测，
+// 以及作为 PageURL 交给 FlareSolverr 的浏览器访问（该路径 Go 侧网络守卫
+// 完全覆盖不到，写入校验是唯一防线）。要求 http/https、有主机、无凭据、
+// 无 query/fragment，且不指向字面量内网/环回/元数据地址。
+// 不做 DNS 解析（域名暂不可解析不代表非法，连接时守卫会做最终校验）。
+func validateSiteURL(raw string) error {
+	return healthProbeGuard().CheckURLShallow(raw)
+}
+
 func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 	mode := in.CredentialMode
 	if mode == "" {
 		mode = storage.CredentialModePassword
+	}
+	if err := validateSiteURL(in.SiteURL); err != nil {
+		return nil, fmt.Errorf("渠道地址无效: %w", err)
 	}
 	rawCred, err := selectRawCredential(mode, in.Password, in.TokenCredential)
 	if err != nil {
@@ -282,6 +296,9 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		c.Name = *in.Name
 	}
 	if in.SiteURL != nil {
+		if err := validateSiteURL(*in.SiteURL); err != nil {
+			return nil, fmt.Errorf("渠道地址无效: %w", err)
+		}
 		c.SiteURL = *in.SiteURL
 	}
 	if in.Username != nil {

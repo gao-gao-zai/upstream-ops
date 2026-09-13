@@ -1,7 +1,9 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/captcha"
 	"github.com/bejix/upstream-ops/backend/config"
@@ -46,10 +48,25 @@ type captchaInput struct {
 	ProxyEnabled bool                        `json:"proxy_enabled"`
 }
 
+// validateCaptchaEndpoint 写入时校验自定义端点。
+// 端点可指向打码平台公网 API 或 FlareSolverr（Docker 内网主机名，已在
+// 守卫预置豁免）。空值合法——各 provider 会用各自的默认公网端点。
+// 只做形态与字面量 IP 校验，DNS 由连接时守卫承担。
+func validateCaptchaEndpoint(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	return versionEgressGuard.CheckURLShallow(raw)
+}
+
 func createCaptcha(c *gin.Context, d *Deps) {
 	var in captchaInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := validateCaptchaEndpoint(in.Endpoint); err != nil {
+		fail(c, http.StatusBadRequest, fmt.Errorf("验证码端点无效: %w", err))
 		return
 	}
 	key, err := d.Cipher.Encrypt(in.APIKey)
@@ -110,6 +127,10 @@ func updateCaptcha(c *gin.Context, d *Deps) {
 	var in captchaInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if err := validateCaptchaEndpoint(in.Endpoint); err != nil {
+		fail(c, http.StatusBadRequest, fmt.Errorf("验证码端点无效: %w", err))
 		return
 	}
 	cfg.Name = in.Name

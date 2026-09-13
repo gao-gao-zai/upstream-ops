@@ -36,7 +36,7 @@ func newCapSolver(c Config) *capSolver {
 	}
 	return &capSolver{
 		cfg:  c,
-		http: resty.New().SetTimeout(30 * time.Second),
+		http: egressGuard.ApplyToResty(nil),
 		base: base,
 	}
 }

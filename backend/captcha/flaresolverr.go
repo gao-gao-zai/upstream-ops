@@ -100,7 +100,9 @@ func newFlareSolverr(c Config) *flareSolverr {
 		extra.MaxTimeoutMS = 300000
 	}
 	return &flareSolverr{
-		http:     resty.New().SetTimeout(time.Duration(extra.MaxTimeoutMS+15000) * time.Millisecond),
+		// 守卫接入（FlareSolverr 端点主机已在 NewGuard 预置豁免）；
+		// ApplyToResty 默认 30s 超时，这里按业务需要覆盖为 MaxTimeoutMS+15s
+		http: egressGuard.ApplyToResty(resty.New().SetTimeout(time.Duration(extra.MaxTimeoutMS+15000) * time.Millisecond)),
 		base:     base,
 		extra:    extra,
 		extraErr: extraErr,

@@ -251,10 +251,18 @@ func parseRemoteGroups(raw json.RawMessage, legacy string) []string {
 }
 
 func NewService(items *storage.Downstreams, cipher *crypto.Cipher) *Service {
+	// 出站守卫：下游地址已有 normalizeSiteURL 做形态校验，这里补连接层防护，
+	// 拦截重定向到内网与 DNS rebinding。
+	guarded, err := egressGuard.HTTPClient(30*time.Second, "")
+	if err != nil {
+		// 守卫构造失败（DefaultTransport 断言失败）时退回普通 client；
+		// 该分支在标准库不变的情况下不可达。
+		guarded = &http.Client{Timeout: 30 * time.Second}
+	}
 	return &Service{
 		items:        items,
 		cipher:       cipher,
-		http:         &http.Client{Timeout: 30 * time.Second},
+		http:         guarded,
 		summaryCache: make(map[int]summaryCacheEntry),
 	}
 }

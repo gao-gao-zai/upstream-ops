@@ -16,10 +16,26 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/egress"
 	xproxy "golang.org/x/net/proxy"
 )
 
 const healthProbeResponseLimit = 1 << 20
+
+// healthProbeGuardInstance 进程级出站守卫。
+// 测试需要放行 httptest 服务器（127.0.0.1）时，通过 AllowPrivateEgress() 开启。
+var (
+	healthProbeGuardInstance = egress.NewGuard()
+)
+
+// healthProbeGuard 返回探测出站使用的守卫实例。
+func healthProbeGuard() *egress.Guard { return healthProbeGuardInstance }
+
+// AllowPrivateEgressForTest 测试辅助：放行内网出站（httptest 绑定 127.0.0.1）。
+func AllowPrivateEgressForTest() func() {
+	healthProbeGuardInstance.AllowPrivate = true
+	return func() { healthProbeGuardInstance.AllowPrivate = false }
+}
 
 func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
 	channel, err := s.Channels.FindByID(channelID)
@@ -189,9 +205,19 @@ func joinHealthProbeURL(baseURL, path string) string {
 	return base + path
 }
 
+// healthProbeHTTPClient 构造受 egress 守卫保护的探测客户端。
+//
+// 双层防护：
+//   - Transport（RoundTripper 层）校验目标主机，覆盖重定向绕过与代理场景；
+//   - DialContext 层 resolve-then-pin，防 DNS rebinding。
+//
+// SOCKS5 代理会替换 DialContext 为代理拨号器：此时用守卫包裹该拨号器，
+// 目标校验仍由 Transport 层承担（socks5 场景下目标在代理侧解析，
+// DialContext 只能看到代理地址，由 WrapTransport 豁免代理主机）。
 func healthProbeHTTPClient(proxyURL string, upstream config.UpstreamConfig) (*http.Client, error) {
 	upstream = upstream.WithDefaults()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	proxyHost := ""
 	if raw := strings.TrimSpace(proxyURL); raw != "" {
 		parsed, err := url.Parse(raw)
 		if err != nil {
@@ -203,21 +229,63 @@ func healthProbeHTTPClient(proxyURL string, upstream config.UpstreamConfig) (*ht
 				return nil, fmt.Errorf("初始化健康探测代理: %w", err)
 			}
 			transport.Proxy = nil
+			var socksDial xproxy.Dialer = dialer
 			if contextDialer, ok := dialer.(xproxy.ContextDialer); ok {
-				transport.DialContext = contextDialer.DialContext
+				socksDial = &contextDialerShim{dialContext: contextDialer.DialContext, dial: dialer.Dial}
 			} else {
-				transport.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
-					return dialer.Dial(network, address)
-				}
+				socksDial = &contextDialerShim{dial: dialer.Dial}
 			}
+			// 守卫包裹 socks 拨号器：豁免代理主机，其余目标照常校验
+			transport.DialContext = wrapSocksDialer(healthProbeGuard(), socksDial)
+			proxyHost = ""
 		} else {
 			transport.Proxy = http.ProxyURL(parsed)
+			proxyHost = parsed.Hostname()
 		}
 	}
+	guarded := healthProbeGuard().WrapTransport(transport, proxyHost)
 	return &http.Client{
 		Timeout:   time.Duration(upstream.TimeoutSeconds) * time.Second,
-		Transport: transport,
+		Transport: guarded,
 	}, nil
+}
+
+// contextDialerShim 统一 x/net/proxy 拨号器的 Dial/DialContext 形态。
+type contextDialerShim struct {
+	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	dial        func(network, address string) (net.Conn, error)
+}
+
+func (c *contextDialerShim) Dial(network, address string) (net.Conn, error) {
+	if c.dial != nil {
+		return c.dial(network, address)
+	}
+	return c.dialContext(context.Background(), network, address)
+}
+
+func (c *contextDialerShim) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if c.dialContext != nil {
+		return c.dialContext(ctx, network, address)
+	}
+	return c.dial(network, address)
+}
+
+// wrapSocksDialer 返回经守卫包裹的 DialContext：socks 代理场景下
+// 目标由代理侧解析，本地仅放行豁免主机（代理自身）。
+func wrapSocksDialer(g *egress.Guard, dialer xproxy.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if g.Allowed(host) {
+			if cd, ok := dialer.(xproxy.ContextDialer); ok {
+				return cd.DialContext(ctx, network, address)
+			}
+			return dialer.Dial(network, address)
+		}
+		return nil, fmt.Errorf("egress blocked at socks dial: %s", host)
+	}
 }
 
 func consumeHealthProbeStream(reader io.Reader, format string, startedAt time.Time, result *connector.HealthProbeResult) error {
@@ -351,18 +419,33 @@ func nestedArrayString(value map[string]any, arrayKey, objectKey, valueKey strin
 	return ""
 }
 
+// healthProbeErrorMessage 只提取上游返回的结构化错误信息。
+//
+// 安全约束：绝不把原始响应体（strings.TrimSpace(string(data))）回显出去。
+// 探测目标来自渠道 site_url，属于可控出站地址；非 2xx 的响应体可能来自
+// 内网服务的原文。该消息会落库到 HealthObservation.ErrorMessage，并经
+// /v1/health/channels/:id/observations（只需默认 scope health:read）回显，
+// 回显原始 body 即构成 SSRF 数据外带闭环。无结构化字段时只返回状态码摘要。
 func healthProbeErrorMessage(data []byte, fallback string) string {
 	var payload map[string]any
 	if json.Unmarshal(data, &payload) == nil {
 		if message := nestedString(payload, "error", "message"); message != "" {
-			return message
+			return truncateHealthProbeError(message)
 		}
 		if message := stringValue(payload["message"]); message != "" {
-			return message
+			return truncateHealthProbeError(message)
 		}
 	}
-	if text := strings.TrimSpace(string(data)); text != "" {
-		return text
-	}
 	return fallback
+}
+
+// maxHealthProbeErrorRunes 限制落库错误消息长度，防止超长内容写库。
+const maxHealthProbeErrorRunes = 200
+
+func truncateHealthProbeError(s string) string {
+	runes := []rune(s)
+	if len(runes) <= maxHealthProbeErrorRunes {
+		return s
+	}
+	return string(runes[:maxHealthProbeErrorRunes]) + "..."
 }
