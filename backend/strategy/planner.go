@@ -19,6 +19,7 @@ type candidateInfo struct {
 	channel          downstream.RemoteChannel
 	costRate         float64
 	costBase         float64
+	costBasis        CostBasis
 	supportedModels  map[string]struct{}
 	modelCostBases   map[string]float64
 	modelConfidences map[string]string
@@ -136,6 +137,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		} else if confidence == "medium" && planConfidence == "high" {
 			planConfidence = "medium"
 		}
+		// 置信度必须是真正的闸门，而不是只写进计划 JSON 的装饰字段。
+		// 历史上 planConfidence 只被计算与存储、从未被任何决策读取：
+		// 一个自评 confidence=low 的计划照样执行了 35% 的自动降价。
+		// 这里按分组粒度阻断价格类动作的自动执行（人工仍可确认）。
+		confidenceBlocksAuto := confidence == "low"
 		currentRatio := state.GroupRatios[group]
 		if currentRatio <= 0 {
 			currentRatio = 1
@@ -160,7 +166,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		} else if lowerEvidence && len(lowerRows) > 0 {
 			pricingRows = lowerRows
 		}
-		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels)
+		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels, now)
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
 			reason, blocked := candidateBlockedReason(candidateResult)
@@ -250,7 +256,30 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		} else if lowerEvidence && currentRouteMargin != nil && *currentRouteMargin > controlHigh {
 			pricingMargin = *currentRouteMargin
 		}
-		allowLower := lowerEvidence && qualityConfidence(lowerAggregate) == "high" && currentRouteMargin != nil && *currentRouteMargin > controlHigh
+		// 降价有两个必须分开的问题：是否“提出”降价，以及是否“自动执行”。
+		//
+		// 提出降价的依据是利润率证据（利润高于调价上边界）；自动执行则
+		// 额外要求证据足够稳健。历史上这两者被一个 allowLower 合并，
+		// 而它的稳健性判定只到“覆盖率/质量枚举”这一层，于是 2 行、同一
+		// 小时、偏差系数与同日其余分桶相差 250 倍的样本也能自动执行 35%
+		// 的降价。拆开之后：薄证据仍然会产生待人工确认的建议，但绝不
+		// 自动改线上价格。
+		//
+		// 证据充分性必须用一个**固定的历史horizon**来衡量，而不是
+		// LowerStableWindowMinutes。
+		//
+		// 原因是实盘配置：线上每个分组的 lower_stable_window_minutes 都是
+		// 120 分钟（GrokHeavy / Grok画图2K / [自建]国模 / 国模2 全部如此），
+		// 120 分钟窗口最多只含 1–2 个小时分桶，永远凑不满 6 小时的跨度要求。
+		// 早先版本用稳定窗口衡量，等于把自动降价在线上静默关闭——那不是
+		// 更安全，而是一个更隐蔽的 bug。
+		//
+		// 改用 24 小时窗口（aggregate24）：它是本实例既有的标准分析口径
+		// （planConfidence 与 currentMargin 都用它），且不受分组级调价窗口
+		// 覆盖的影响。语义也更准确——“这次降价是否可信”问的是历史有多
+		// 厚，而不是“触发阈值有多久”。
+		lowerProposalAllowed := lowerEvidence && currentRouteMargin != nil && *currentRouteMargin > controlHigh
+		lowerAutoAllowed := lowerProposalAllowed && lowerEvidenceSufficient(aggregate24)
 		emergencyRaise := priceControl.EmergencyRaiseEnabled && raiseMargin != nil && *raiseMargin <= priceControl.EmergencyMargin &&
 			currentRouteMargin != nil && *currentRouteMargin < controlLow
 		maxRaisePct := policy.MaxRaisePct
@@ -262,19 +291,40 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			gain = 1
 		}
 		ratioPrecision := optimizer.NormalizeRatioPrecision(policy.RatioPrecision)
+		// 价格下界：最坏压力场景下利润率仍不低于硬底线的最低倍率。
+		// 这把“售价不得低于成本”从一句可选校验变成候选域自身的边界——
+		// 低于该值的候选解在搜索空间里根本不存在。历史上价格曾被压到
+		// 上游申报倍率之下（0.12 → 0.11），根因就是缺少这道不变量。
+		costFloor := simulator.RatioFloor(routes, policy.HardFloor, policy.MaxPrimaryShare)
+		costFloorGrid := ceilToPrecision(costFloor, ratioPrecision)
+		costFloorBreach := costFloorGrid > 0 && currentRatio+1e-9 < costFloorGrid
 		rawProposedRatio := optimizer.ProposeRatioRaw(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: pricingMargin, WeightedCost: weightedCostBase,
 			TargetMargin: targetMargin, BandLow: controlLow, BandHigh: controlHigh,
-			Gain: gain, MaxRaisePct: maxRaisePct, MaxLowerPct: policy.MaxLowerPct, AllowLower: allowLower,
+			Gain: gain, MaxRaisePct: maxRaisePct, MaxLowerPct: policy.MaxLowerPct, AllowLower: lowerProposalAllowed,
 		})
 		minimumRatio := currentRatio * (1 - policy.MaxLowerPct)
+		if costFloorGrid > minimumRatio {
+			minimumRatio = costFloorGrid
+		}
 		maximumRatio := currentRatio * (1 + maxRaisePct)
+		if costFloorGrid > maximumRatio {
+			// 当前价格已低于成本底线时，把价格拉回底线优先于涨幅限额：
+			// 否则不变量无法被恢复，缺口会一直存在。
+			maximumRatio = costFloorGrid
+		}
 		proposedRatio, results := selectModelSafeRatioCandidate(rawProposedRatio, currentRatio, minimumRatio, maximumRatio, ratioPrecision, routes, routesByModel, policy.HardFloor, policy.MaxPrimaryShare, targetMargin)
+		if costFloorBreach {
+			// 强制涨价到成本底线。这是算术结论，不依赖利润率证据——恰恰
+			// 因为成本基准偏低，利润率看起来仍然很高（这正是它此前挡住
+			// 必要涨价、把渠道切换锁死的原因）。
+			proposedRatio, results = costFloorRaise(routes, routesByModel, costFloorGrid, ratioPrecision, policy.HardFloor, policy.MaxPrimaryShare)
+		}
 		ratioMovePct := 0.0
 		if currentRatio > 0 {
 			ratioMovePct = math.Abs(proposedRatio-currentRatio) / currentRatio
 		}
-		if !emergencyRaise && ratioMovePct+1e-12 < priceControl.MinRatioChangePct {
+		if !emergencyRaise && !costFloorBreach && ratioMovePct+1e-12 < priceControl.MinRatioChangePct {
 			proposedRatio = currentRatio
 			results = simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
 			ratioMovePct = 0
@@ -351,6 +401,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"ratio_margin_delta":         pointerDelta(normalMargin, rawProposedMargin),
 			"ratio_quantization_blocked": math.Abs(rawProposedRatio-currentRatio) > 1e-9 && ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision),
 			"weight_error":               allocation.Error, "health_auto_eligible": healthAutoEligible,
+			// 成本基准与价格下界的证据链：让“这次定价依据是什么、有多可靠”
+			// 可被事后复盘。过去计划只记录摘要哈希，无法回答这个问题。
+			"cost_basis":        aggregateCostBasis(selectedCandidates, allocation.Weights),
+			"cost_floor_ratio":  costFloorGrid,
+			"cost_floor_breach": costFloorBreach,
+			"weighted_cost_base": weightedCostBase,
 		}
 		blockReason := healthBlockedReason
 		manualOverrideAllowed := healthBlockedReason != ""
@@ -381,13 +437,23 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				direction = "raise"
 				evidence = raiseAggregate
 			}
-			assessment := s.assessRatioAutomation(group, direction, currentRatio, proposedRatio, evidence, priceControl, emergencyRaise, now)
+			assessmentControl := priceControl
+			if costFloorBreach && direction == "raise" {
+				assessmentControl = costFloorRepairControl(priceControl)
+			}
+			assessment := s.assessRatioAutomation(group, direction, currentRatio, proposedRatio, evidence, assessmentControl, emergencyRaise, now)
 			if direction == "raise" && !priceControl.AutoRaisePrice {
 				assessment.reasons = append(assessment.reasons, "该分组未启用自动涨价")
 				assessment.eligible = false
 			}
 			if direction == "lower" && !priceControl.AutoLowerPrice {
 				assessment.reasons = append(assessment.reasons, "该分组未启用自动降价")
+				assessment.eligible = false
+			}
+			if confidenceBlocksAuto && !(costFloorBreach && direction == "raise") {
+				// 数据置信度不足时不自动改价。成本底线修复除外：那是算术
+				// 结论，且不修会让价格持续低于成本。
+				assessment.reasons = append(assessment.reasons, fmt.Sprintf("分组 %s 的数据置信度为 low，价格自动调整需要人工确认", group))
 				assessment.eligible = false
 			}
 			impact["automation_block_reasons"] = assessment.reasons
@@ -401,9 +467,18 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			if emergencyRaise && direction == "raise" {
 				reason = "emergency_raise"
 			}
+			if costFloorBreach && direction == "raise" {
+				// 价格低于成本底线时的涨价是算术结论，不是利润率证据的
+				// 推论。给它独立的 reason_code，让审计能区分“为了更赚钱
+				// 而涨价”和“为了不低于成本而涨价”。
+				reason = "cost_floor_breach"
+			}
 			risk := 2
 			if emergencyRaise {
 				risk = 4
+			}
+			if costFloorBreach && direction == "raise" && risk < 3 {
+				risk = 3
 			}
 			if healthRisk > risk {
 				risk = healthRisk
@@ -417,13 +492,31 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 			if proposedRatio > currentRatio {
 				action.autoEligible = priceControl.AutoRaisePrice && passed && healthAutoEligible && assessment.eligible
+				if costFloorBreach {
+					// 成本底线缺口属于必须修复的状态：即使场景或自动化
+					// 门禁因“利润率看起来很高”而拒绝涨价，也要标记为可
+					// 人工覆盖，否则缺口无法被恢复（这正是渠道故障时
+					// 换不上渠道的死锁成因之一）。
+					action.manualOverrideAllowed = true
+					if action.blockedReason == "" && !action.autoEligible {
+						action.blockedReason = fmt.Sprintf("当前价格 %.4f 低于成本底线 %.4f，需要涨价修复", currentRatio, costFloorGrid)
+					}
+				}
 				ratioRaises = append(ratioRaises, action)
 			} else {
 				action.risk = 3
-				action.autoEligible = priceControl.AutoLowerPrice && passed && allowLower && healthAutoEligible && assessment.eligible
-				if !allowLower {
+				action.autoEligible = priceControl.AutoLowerPrice && passed && lowerAutoAllowed && healthAutoEligible && assessment.eligible
+				switch {
+				case !lowerProposalAllowed:
+					// 连方向性证据都没有（利润并未高于调价上边界）：不提出
+					// 降价，也不允许人工绕过。
 					action.blockedReason = fmt.Sprintf("自动降价需要 %d 分钟利润高于调价上边界、%d 分钟利润高于中心目标，且当前路由利润高于调价上边界", priceControl.LowerWindowMinutes, priceControl.LowerStableWindowMinutes)
 					action.manualOverrideAllowed = false
+				case !lowerAutoAllowed:
+					// 方向成立但证据薄弱：保留建议，交人工确认，绝不自动
+					// 执行。这既避免薄证据自动压价，又不会把人工也封死。
+					action.blockedReason = fmt.Sprintf("降价证据不足（24 小时窗口样本 %d 条/跨度 %d 小时/稳定性 %.3f），需要人工确认", aggregate24.Samples, aggregate24.Buckets, finiteOrZero(aggregate24.Dispersion))
+					action.manualOverrideAllowed = true
 				}
 				ratioLowers = append(ratioLowers, action)
 			}
@@ -564,9 +657,49 @@ type ratioAutomationAssessment struct {
 	confirmationCount         int
 }
 
+// costFloorRepairControl 把“证据类门禁”从成本底线修复路径上摘掉。
+//
+// 成本底线缺口是用**合同成本基准**（binding.UpstreamRatio）算出来的算术
+// 结论，不依赖利润率样本；而 min_revenue / *_min_coverage 衡量的是“这批
+// 观测值够不够可信”，属于证据类门禁。把证据门禁套在算术结论上会产生一个
+// 自相矛盾的结果：
+//
+//	价格低于成本 → 必须涨价修复 → 但涨价窗口收入太少 → 证据门禁拒绝涨价
+//	→ 价格永远停在成本之下。
+//
+// 实盘正是这个形状：Pro 组 30 分钟涨价窗口收入 0.786，而按新默认
+// min_revenue=1.0 会被直接拒绝——修一个由合同成本推出的缺口，却被
+// “这半小时流水不够”挡住。这与置信度门禁必须给成本底线开豁免
+// （见下方 confidenceBlocksAuto 分支）是同一个道理。
+//
+// 注意只放开收入与覆盖率，不放开冷却、单日累计幅度、连续次数与反向
+// 锁定：那些衡量的是“现在动价安不安全”，对算术修复同样有效。
+func costFloorRepairControl(control storage.EffectiveStrategyPriceControl) storage.EffectiveStrategyPriceControl {
+	control.MinRevenue = 0
+	control.RaiseMinCoverage = 0
+	return control
+}
+
 func (s *Service) assessRatioAutomation(group, direction string, currentRatio, proposedRatio float64, evidence storage.MarginAggregate, control storage.EffectiveStrategyPriceControl, emergency bool, now time.Time) ratioAutomationAssessment {
 	result := ratioAutomationAssessment{eligible: true, confirmationCount: 1}
-	if evidence.Revenue+1e-9 < control.MinRevenue {
+	// min_revenue 只约束**降价**方向。
+	//
+	// 降价是永久且全体用户可见的，薄证据造成的降价不会自动收回，因此需要
+	// “这个窗口到底有多少真实流水”这道门槛。涨价方向则不同：它同时受冷却、
+	// 单日累计幅度、连续次数、最大涨幅与成本底线不变量的多重约束，判错还会
+	// 在下一轮被自动纠正——用收入去卡它，收益远小于代价。
+	//
+	// 代价是实测出来的：收入是一个**分组尺度**量，不是**证据强度**量，同一道
+	// 阈值无法同时服务两个方向。Pro 组正常小时流水约 0.36、GrokHeavy 约 0.84，
+	// 而 12169 那次事故的降价证据流水是 0.64——能挡住事故的阈值（≥1.0）必然
+	// 把这两个分组的正常涨价一起冻死，而它们恰恰是当前低于目标利润率、最需要
+	// 涨价的分组。这正是“证据门禁反向冻结安全方向”的同一个 bug 类，与
+	// costFloorRepairControl 针对成本底线修复开豁免是同一个道理。
+	//
+	// 降价侧的严格性由方向正确的、与尺度无关的门禁承担：
+	// lower_min_coverage、lower_confirmations、lowerEvidenceSufficient
+	// （样本数 / 小时跨度 / 成本加权离散度）。
+	if direction == "lower" && evidence.Revenue+1e-9 < control.MinRevenue {
 		result.reasons = append(result.reasons, fmt.Sprintf("窗口收入 %.4f 低于最低有效收入 %.4f", evidence.Revenue, control.MinRevenue))
 	}
 	minimumCoverage := control.RaiseMinCoverage
@@ -752,37 +885,59 @@ func selectRatioCandidateWithEvaluator(raw, current, minimum, maximum float64, p
 	}
 	candidates := optimizer.RatioGridCandidates(raw, current, minimum, maximum, precision)
 	if targeted {
-		// The grid candidates are already limited to the values around the
-		// gain-limited proposal. Pick the safe one whose simulated normal
-		// margin is closest to the configured target instead of the one that
-		// happens to be closest to the raw ratio.
-		bestDistance := math.Inf(1)
-		bestMoveDistance := math.Inf(1)
-		var bestRatio float64
-		var bestResults []simulator.Result
-		if ratioEqualAtPrecision(raw, current, precision) {
-			results, passed := evaluate(current)
-			if passed && len(results) > 0 && results[0].Margin != nil {
-				bestDistance = math.Abs(*results[0].Margin - targetMargins[0])
-				bestMoveDistance = math.Abs(current - raw)
-				bestRatio, bestResults = current, results
-			}
+		// 目标可达时选“利润率最接近 target”的候选；目标不可达时必须改用
+		// “离当前位置最近的一步”。
+		//
+		// 这一步是必需的：当所有候选都落在 target 的同一侧（例如成本被
+		// 低估、任何价格都远高于目标利润率），“最接近目标”等价于“取最低
+		// 价”，于是每一轮都会挑被允许的最深一刀，形成自动压价棘轮。
+		// 正确的保守行为是：目标不可达就不要朝边界猛冲。
+		type scored struct {
+			ratio    float64
+			results  []simulator.Result
+			distance float64
 		}
-		for _, candidate := range candidates {
+		achievable := false
+		pool := make([]scored, 0, len(candidates)+1)
+		collect := func(candidate float64) {
 			results, passed := evaluate(candidate)
 			if !passed || len(results) == 0 || results[0].Margin == nil {
-				continue
+				return
 			}
-			distance := math.Abs(*results[0].Margin - targetMargins[0])
-			moveDistance := math.Abs(candidate - raw)
-			if distance < bestDistance-1e-12 ||
-				(math.Abs(distance-bestDistance) <= 1e-12 && moveDistance < bestMoveDistance-1e-12) {
-				bestDistance, bestMoveDistance = distance, moveDistance
-				bestRatio, bestResults = candidate, results
+			margin := *results[0].Margin
+			distance := math.Abs(margin - targetMargins[0])
+			// 候选跨越 target 时（一侧低于、一侧高于）说明目标可达。
+			if margin <= targetMargins[0]+1e-12 {
+				achievable = true
 			}
+			pool = append(pool, scored{ratio: candidate, results: results, distance: distance})
 		}
-		if bestResults != nil {
-			return bestRatio, bestResults
+		if ratioEqualAtPrecision(raw, current, precision) {
+			collect(current)
+		}
+		for _, candidate := range candidates {
+			collect(candidate)
+		}
+		// 只有当至少一个候选达到或低于 target 时，目标才算可达；否则
+		// 说明成本被低估、利润率整体偏高，此时按最小步移动。
+		if len(pool) > 0 {
+			best := pool[0]
+			for _, item := range pool[1:] {
+				if achievable {
+					moveDistance := math.Abs(item.ratio - raw)
+					bestMove := math.Abs(best.ratio - raw)
+					if item.distance < best.distance-1e-12 ||
+						(math.Abs(item.distance-best.distance) <= 1e-12 && moveDistance < bestMove-1e-12) {
+						best = item
+					}
+					continue
+				}
+				// 目标不可达：取离 current 最近的一步，绝不允许贴边界。
+				if math.Abs(item.ratio-current) < math.Abs(best.ratio-current)-1e-12 {
+					best = item
+				}
+			}
+			return best.ratio, best.results
 		}
 	} else {
 		for _, candidate := range candidates {
@@ -847,6 +1002,51 @@ func ratioEqualAtPrecision(left, right float64, precision int) bool {
 	return math.Abs(left-right) < 0.5/math.Pow10(precision)
 }
 
+// ceilToPrecision 把下界向上取整到可表示的倍率精度。必须向上取整：
+// 向下取整会让价格落在成本底线之下，正是要避免的方向。
+func ceilToPrecision(value float64, precision int) float64 {
+	if value <= 0 {
+		return 0
+	}
+	precision = optimizer.NormalizeRatioPrecision(precision)
+	scale := math.Pow10(precision)
+	return math.Ceil(value*scale-1e-9) / scale
+}
+
+// costFloorRaise 在“当前价格低于成本底线”时，求把价格拉回底线的最小
+// 可表示值，并同时满足模型级场景门禁。
+//
+// 优先取差值最小（即涨价最保守）的候选；只有在底层场景允许时才会采用
+// 更高的价格。这样既恢复了不变量，又不会借机过度涨价。
+func costFloorRaise(routes []simulator.Route, routesByModel map[string][]simulator.Route, floorRatio float64, precision int, hardFloor, maxPrimaryShare float64) (float64, []simulator.Result) {
+	scale := math.Pow10(optimizer.NormalizeRatioPrecision(precision))
+	passes := func(ratio float64) ([]simulator.Result, bool) {
+		results := simulator.Evaluate(routes, ratio, hardFloor, maxPrimaryShare)
+		if !scenarioResultsPassed(results) {
+			return results, false
+		}
+		for _, modelRoutes := range routesByModel {
+			if !scenarioResultsPassed(simulator.Evaluate(modelRoutes, ratio, hardFloor, maxPrimaryShare)) {
+				return results, false
+			}
+		}
+		return results, true
+	}
+	// 从底线起向上逐格搜索，找到第一个通过全部场景的价格。网格有界，
+	// 因此不会无限扩张。
+	start := int64(math.Ceil(floorRatio*scale - 1e-9))
+	for step := int64(0); step <= 64; step++ {
+		candidate := float64(start+step) / scale
+		if results, ok := passes(candidate); ok {
+			return candidate, results
+		}
+	}
+	// 所有邻近网格都无法通过场景门禁时，仍然返回底线价格：此时保持
+	// 低于成本是更坏的选择，并交由上层门禁标记为需人工确认。
+	results := simulator.Evaluate(routes, float64(start)/scale, hardFloor, maxPrimaryShare)
+	return float64(start) / scale, results
+}
+
 func pointerDelta(left, right *float64) any {
 	if left == nil || right == nil {
 		return nil
@@ -886,12 +1086,12 @@ func hasCurrentChannelForGroup(channels []downstream.RemoteChannel, group string
 	return false
 }
 
-func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy) ([]candidateInfo, int) {
-	result := s.candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals, models)
+func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy, now time.Time) ([]candidateInfo, int) {
+	result := s.candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals, models, now)
 	return result.candidates, result.healthExcluded
 }
 
-func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy) groupCandidateResult {
+func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy, now time.Time) groupCandidateResult {
 	factsByChannel := map[int64][]storage.MarginFact{}
 	factsByChannelModel := map[int64]map[string][]storage.MarginFact{}
 	for _, fact := range facts {
@@ -932,26 +1132,28 @@ func (s *Service) candidateResultForGroup(group string, currentRatio float64, ma
 			}
 		}
 		capabilityCandidates = append(capabilityCandidates, candidateInfo{supportedModels: cloneModelSet(supportedModels)})
-		costRate, confidence, ok := s.channelCostRate(channel, currentRatio, factsByChannel[channel.ID])
-		if !ok || costRate <= 0 {
+		costBasis, basisOK := s.channelCostBasisAt(channel, currentRatio, factsByChannel[channel.ID], now)
+		if !basisOK || costBasis.Value <= 0 {
 			continue
 		}
+		costRate := costBasis.Value / currentRatio
+		confidence := costBasis.Confidence
 		result.costedChannels++
 		modelCostBases := map[string]float64{}
 		modelConfidences := map[string]string{}
 		for model := range supportedModels {
-			modelRate, modelConfidence, modelOK := s.channelCostRate(channel, currentRatio, factsByChannelModel[channel.ID][model])
-			if !modelOK || modelRate <= 0 {
-				modelCostBases[model] = costRate * currentRatio
+			modelBasis, modelOK := s.channelCostBasisAt(channel, currentRatio, factsByChannelModel[channel.ID][model], now)
+			if !modelOK || modelBasis.Value <= 0 {
+				modelCostBases[model] = costBasis.Value
 				modelConfidences[model] = confidence
 				continue
 			}
-			modelCostBases[model] = modelRate * currentRatio
-			modelConfidences[model] = modelConfidence
+			modelCostBases[model] = modelBasis.Value
+			modelConfidences[model] = modelBasis.Confidence
 		}
 		signal := channelHealthSignal(healthSignals, channel.ID)
 		candidate := candidateInfo{
-			channel: channel, costRate: costRate, costBase: costRate * currentRatio,
+			channel: channel, costRate: costRate, costBase: costBasis.Value, costBasis: costBasis,
 			supportedModels: supportedModels, modelCostBases: modelCostBases, modelConfidences: modelConfidences,
 			confidence: confidence, currentPrimary: channel.Priority == maxPriority,
 			healthState: signal.state, healthReason: signal.reason,
@@ -1370,30 +1572,53 @@ func channelIsPrimary(channel downstream.RemoteChannel, maxPriority int) bool {
 	return channel.Priority == maxPriority
 }
 
+// channelCostRate 返回渠道的成本率（下游倍率口径）及其置信度。
+//
+// 成本基准的来源优先级：
+//  1. 上游申报倍率（合同成本）—— 定价基准。
+//  2. 观测修正 —— 只有在样本量、时间跨度、收入、效应量与离散度全部
+//     达标时才被接受，且单次幅度受限、带有效期。
+//  3. 纯观测推断 —— 仅在完全没有合同成本时使用，共用同一套门禁。
+//
+// 返回值 costRate 是“成本 / 当前倍率”，因此 costBase = costRate × ratio。
 func (s *Service) channelCostRate(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact) (float64, string, bool) {
-	if currentRatio <= 0 {
+	return s.channelCostRateAt(channel, currentRatio, facts, time.Now())
+}
+
+func (s *Service) channelCostRateAt(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact, now time.Time) (float64, string, bool) {
+	basis, ok := s.channelCostBasisAt(channel, currentRatio, facts, now)
+	if !ok || basis.Value <= 0 || currentRatio <= 0 {
 		return 0, "low", false
 	}
-	currentCostBase, hasCurrentCost := s.currentChannelCostBase(channel)
-	if len(facts) > 0 {
-		aggregate := storage.AggregateMargins(facts)
-		if hasCurrentCost {
-			if variance, ok := observedCostVariance(facts); ok && aggregate.CoverageRate >= 0.5 {
-				return currentCostBase * variance / currentRatio, qualityConfidence(aggregate), true
-			}
-			return currentCostBase / currentRatio, "estimated", true
+	return basis.Value / currentRatio, basis.Confidence, true
+}
+
+// channelCostBasisAt 计算渠道的定价成本基准。这是定价链路的唯一入口，
+// 取代了过去 `currentCostBase * variance` 的裸乘法。
+func (s *Service) channelCostBasisAt(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact, now time.Time) (CostBasis, bool) {
+	contract, hasContract := s.currentChannelCostBase(channel)
+	if hasContract && contract > 0 {
+		// 有合同成本时，观测只能申请一次受门禁约束的修正。
+		//
+		// 只有修正路径额外要求分桶已结算且结束满 costBasisSettleLag：最近
+		// 的分桶可能只回传了一部分上游用量，把“尚未到账”误读成“成本很
+		// 低”。置信度评级仍基于全部分桶——它不改变成本数字，只影响门禁
+		// 松紧，且改动会让大量既有判定语义漂移。
+		//
+		// 合同基准本身不依赖观测，因此没有合格分桶时依然可定价。
+		contractBasis := contractCostBasis(contract)
+		contractBasis.Confidence = gradeContractBasis(facts)
+		aged := settledFactRows(facts, now)
+		if amended, ok := deriveCostBasisAmendment(contract, aged, now); ok {
+			return amended, true
 		}
-		if aggregate.Cost != nil && aggregate.Revenue > 0 && aggregate.CoverageRate >= 0.5 {
-			return *aggregate.Cost / aggregate.Revenue, qualityConfidence(aggregate), true
-		}
-		if aggregate.ExpectedRevenue > 0 && aggregate.ExpectedCost > 0 {
-			return aggregate.ExpectedCost / aggregate.ExpectedRevenue, "medium", true
-		}
+		return contractBasis, true
 	}
-	if hasCurrentCost {
-		return currentCostBase / currentRatio, "estimated", true
+	// 无合同成本：观测是唯一信号，沿用原有的覆盖率门禁。
+	if observed, ok := deriveObservedCostBase(facts, currentRatio, now); ok {
+		return observed, true
 	}
-	return 0, "low", false
+	return CostBasis{}, false
 }
 
 func (s *Service) currentChannelCostBase(channel downstream.RemoteChannel) (float64, bool) {
@@ -1431,28 +1656,10 @@ func (s *Service) currentChannelCostBase(channel downstream.RemoteChannel) (floa
 	return 0, false
 }
 
-func observedCostVariance(facts []storage.MarginFact) (float64, bool) {
-	actualCost := 0.0
-	expectedCost := 0.0
-	for _, fact := range facts {
-		switch fact.Quality {
-		case storage.MarginQualityExact, storage.MarginQualityEstimated, storage.MarginQualityBackfilledEstimate:
-			if fact.ExpectedCost <= 0 {
-				continue
-			}
-			actualCost += fact.Cost
-			expectedCost += fact.ExpectedCost
-		}
-	}
-	if actualCost <= 0 || expectedCost <= 0 {
-		return 0, false
-	}
-	variance := actualCost / expectedCost
-	if math.IsNaN(variance) || math.IsInf(variance, 0) || variance <= 0 {
-		return 0, false
-	}
-	return variance, true
-}
+// observedCostVariance 已由 cost_basis.go 的 deriveCostBasisAmendment 取代。
+// 旧实现只跳过 ExpectedCost <= 0 的行，对样本量、时间跨度、收入与稳定性
+// 没有任何要求，因此一个 2 行 / 1 小时、且偏差系数在同一天内摆动 250 倍
+// 的样本可以直接驱动一次自动降价。新的门禁见 cost_basis.go。
 
 func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int64]downstream.RemoteChannel, priorities, weights map[int64][]controlProposal, healthSignals map[int64]channelHealth, routingGroups map[string]routingGroupTransition) []pendingAction {
 	ids := make([]int64, 0, len(priorities)+len(weights))

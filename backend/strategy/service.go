@@ -846,6 +846,12 @@ func supportsModels(channel downstream.RemoteChannel, required map[string]struct
 	return true
 }
 
+// qualityConfidence 评估一段利润证据的可信度。
+//
+// 保持原有的“结算状态 + 覆盖率 + 质量枚举”语义不变：这个函数同时被成本
+// 置信度门禁、健康切换与计划置信度使用，收紧它会连带改变大量与定价无关
+// 的判定。真正需要“样本是否充分”的地方（自动降价）改用下面的
+// lowerEvidenceSufficient 单独把关。
 func qualityConfidence(aggregate storage.MarginAggregate) string {
 	if aggregate.SettlementStatus == "settled" && aggregate.CoverageRate >= 0.9 && (aggregate.Quality == storage.MarginQualityExact || aggregate.Quality == storage.MarginQualityEstimated) {
 		return "high"
@@ -854,6 +860,28 @@ func qualityConfidence(aggregate storage.MarginAggregate) string {
 		return "medium"
 	}
 	return "low"
+}
+
+// lowerEvidenceSufficient 判断“降价证据”是否真的足够强。
+//
+// 这是修复 0.17 → 0.11 那次事故的关键补充。原判定只要求
+// qualityConfidence(...) == "high"，而该条件衡量的是覆盖率与质量枚举——
+// 2 行 exact 记录的覆盖率就是 1.0，于是 2 行、同属 1 个小时、偏差系数
+// 与同日其余分桶相差 250 倍的样本，也能满足“high”并放行自动降价。
+//
+// 自动降价是永久且全体用户可见的，因此这里额外要求样本量、时间跨度与
+// 分桶稳定性，与成本基准修正门禁使用同一组阈值。
+func lowerEvidenceSufficient(aggregate storage.MarginAggregate) bool {
+	if qualityConfidence(aggregate) != "high" {
+		return false
+	}
+	if aggregate.Samples < amendLowerMinSamples || aggregate.Buckets < amendLowerMinHours {
+		return false
+	}
+	if math.IsInf(aggregate.Dispersion, 0) || aggregate.Dispersion > amendLowerMaxDispersion {
+		return false
+	}
+	return true
 }
 
 func uniqueInt(values []int) (int, bool) {

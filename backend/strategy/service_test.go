@@ -527,9 +527,20 @@ func TestEvaluateCreatesStaticProfitPlan(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	facts := []storage.MarginFact{
-		{BucketStart: now.Add(-30 * time.Minute), BucketEnd: now, DownstreamID: item.ID, DownstreamChannelID: 11, DownstreamChannelName: "cheap", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 1, UpstreamKeyID: 1, Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
-		{BucketStart: now.Add(-30 * time.Minute), BucketEnd: now, DownstreamID: item.ID, DownstreamChannelID: 12, DownstreamChannelName: "expensive", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 2, UpstreamKeyID: 2, Revenue: 100, Cost: 90, ExpectedRevenue: 100, ExpectedCost: 90, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: now},
+	// 构造 8 个连续小时分桶的稳定历史。本用例验证的是“同组路由+价格动作
+	// 必须原子执行”，而不是定价门槛，因此这里刻意让每个分桶的利润率与
+	// 过去一致（variance 恒为 1.0、分散度 0），从而把“证据是否充分”这个
+	// 变量从用例中排除掉：只有真实可信的历史才允许自动执行。
+	// 早期版本只有 2 行、同属 1 个小时分桶——那正是线上 0.17→0.11 事故的
+	// 数据形态，新门槛会（正确地）拒绝自动执行它。
+	facts := make([]storage.MarginFact, 0, 16)
+	for offset := 0; offset < 8; offset++ {
+		end := now.Add(-time.Duration(offset) * time.Hour)
+		start := end.Add(-time.Hour)
+		facts = append(facts,
+			storage.MarginFact{BucketStart: start, BucketEnd: end, DownstreamID: item.ID, DownstreamChannelID: 11, DownstreamChannelName: "cheap", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 1, UpstreamKeyID: 1, Revenue: 100, Cost: 70, ExpectedRevenue: 100, ExpectedCost: 70, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: end},
+			storage.MarginFact{BucketStart: start, BucketEnd: end, DownstreamID: item.ID, DownstreamChannelID: 12, DownstreamChannelName: "expensive", DownstreamGroup: "default", ModelName: "gpt-4o", UpstreamChannelID: 2, UpstreamKeyID: 2, Revenue: 100, Cost: 90, ExpectedRevenue: 100, ExpectedCost: 90, Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: end},
+		)
 	}
 	if err := margins.UpsertFacts(facts); err != nil {
 		t.Fatal(err)
@@ -729,7 +740,7 @@ func TestCandidatesRespectHealthStates(t *testing.T) {
 		13: {state: storage.HealthStateOpen, reason: "不可用"},
 		14: {state: storage.HealthStateManualOff, reason: "手动停用"},
 	}
-	candidates, excluded := service.candidatesForGroup("default", 1, 10, map[string]struct{}{"gpt-4o": {}}, channels, facts, signals, channelModelPolicy{})
+	candidates, excluded := service.candidatesForGroup("default", 1, 10, map[string]struct{}{"gpt-4o": {}}, channels, facts, signals, channelModelPolicy{}, now)
 	if excluded != 2 {
 		t.Fatalf("health excluded = %d, want 2", excluded)
 	}
@@ -1083,21 +1094,59 @@ func TestLowerRecommendationConfirmationHistory(t *testing.T) {
 	}
 }
 
+// TestRatioAutomationDataGates 锁定“收入门槛只管降价、覆盖率门槛两个方向都管”
+// 这一方向性契约。
+//
+// 原实现让 min_revenue 同时约束涨价，实盘代价很大：收入是分组尺度量而非证据
+// 强度量，Pro 组正常小时流水约 0.36、GrokHeavy 约 0.84，而 12169 事故的降价
+// 证据流水是 0.64——能挡住事故的阈值（≥1.0）必然把这两个最需要涨价的分组一起
+// 冻死。涨价方向有冷却、单日幅度、连续次数、最大涨幅与成本底线不变量多重约束，
+// 且判错会在下一轮被自动纠正，不需要再用收入卡一遍。
 func TestRatioAutomationDataGates(t *testing.T) {
 	control := storage.EffectiveStrategyPriceControlForGroup(storage.DefaultStrategyPolicy(), "Plus")
 	control.MinRevenue = 10
 	control.RaiseMinCoverage = 0.8
-	assessment := (&Service{}).assessRatioAutomation(
+	control.LowerMinCoverage = 0.8
+
+	// 降价：收入与覆盖率两道门槛都必须生效。
+	lower := (&Service{}).assessRatioAutomation(
+		"Plus", "lower", 1, 0.95,
+		storage.MarginAggregate{Revenue: 5, CoverageRate: 0.4},
+		control, false, time.Now(),
+	)
+	if lower.eligible {
+		t.Fatalf("薄收入的降价必须被拒绝：%#v", lower)
+	}
+	lowerReasons := strings.Join(lower.reasons, "；")
+	if !strings.Contains(lowerReasons, "收入") || !strings.Contains(lowerReasons, "覆盖率") {
+		t.Fatalf("降价方向的理由应同时包含收入与覆盖率，得到 %#v", lower.reasons)
+	}
+
+	// 涨价：收入门槛不适用，但覆盖率门槛仍然生效。
+	raise := (&Service{}).assessRatioAutomation(
 		"Plus", "raise", 1, 1.05,
 		storage.MarginAggregate{Revenue: 5, CoverageRate: 0.4},
 		control, false, time.Now(),
 	)
-	if assessment.eligible || len(assessment.reasons) != 2 {
-		t.Fatalf("automation assessment = %#v", assessment)
+	if raise.eligible {
+		t.Fatalf("薄覆盖率的涨价必须被拒绝：%#v", raise)
 	}
-	joined := strings.Join(assessment.reasons, "；")
-	if !strings.Contains(joined, "收入") || !strings.Contains(joined, "覆盖率") {
-		t.Fatalf("automation reasons = %#v", assessment.reasons)
+	raiseReasons := strings.Join(raise.reasons, "；")
+	if strings.Contains(raiseReasons, "收入") {
+		t.Fatalf("收入门槛不应约束涨价方向，得到 %#v", raise.reasons)
+	}
+	if !strings.Contains(raiseReasons, "覆盖率") {
+		t.Fatalf("覆盖率门槛必须约束涨价方向，得到 %#v", raise.reasons)
+	}
+
+	// 薄收入但覆盖率达标：涨价必须放行（这正是 Pro / GrokHeavy 的实盘形状）。
+	ok := (&Service{}).assessRatioAutomation(
+		"Plus", "raise", 1, 1.05,
+		storage.MarginAggregate{Revenue: 0.36, CoverageRate: 1},
+		control, false, time.Now(),
+	)
+	if !ok.eligible {
+		t.Fatalf("收入低但覆盖率达标时涨价不应被拒绝：%#v", ok)
 	}
 }
 
@@ -1239,7 +1288,10 @@ func TestChannelCostRateNormalizesHistoricalRatioChanges(t *testing.T) {
 		UpstreamRatio:       0.04,
 	}
 	channel := downstream.RemoteChannel{ID: 23, Binding: &binding}
-	facts := []storage.MarginFact{{
+	// 单条、单一小时的观测不足以修正合同成本：Δ=10.4% 的偏差在统计上
+	// 不可区分于噪声，而用它乘合同成本正是历史上把价格压到上游申报
+	// 倍率之下的机制。此时期望保留合同成本 0.04。
+	single := []storage.MarginFact{{
 		Revenue:          100,
 		Cost:             73.6,
 		ExpectedRevenue:  100,
@@ -1247,17 +1299,46 @@ func TestChannelCostRateNormalizesHistoricalRatioChanges(t *testing.T) {
 		Quality:          storage.MarginQualityExact,
 		SettlementStatus: "settled",
 	}}
-
-	rate, confidence, ok := (&Service{}).channelCostRate(channel, 0.14, facts)
+	rate, _, ok := (&Service{}).channelCostRate(channel, 0.14, single)
 	if !ok {
 		t.Fatal("expected normalized cost rate")
 	}
-	wantCostBase := 0.04 * (73.6 / 66.6666666667)
-	if math.Abs(rate*0.14-wantCostBase) > 1e-9 {
-		t.Fatalf("normalized cost base = %f, want %f", rate*0.14, wantCostBase)
+	if math.Abs(rate*0.14-0.04) > 1e-9 {
+		t.Fatalf("insufficient sample should keep contract cost basis 0.04, got %f", rate*0.14)
 	}
-	if confidence != "high" {
-		t.Fatalf("confidence = %s, want high", confidence)
+
+	// 样本量、跨度、收入与稳定性都达标、且偏差超过最小效应量时，观测才被
+	// 允许有限度地修正合同成本，且单次幅度不超过 amendMaxStepPct。
+	now := time.Now()
+	withStableHistory := []storage.MarginFact{}
+	for hour := 0; hour < 10; hour++ {
+		bucket := now.Add(-time.Duration(hour) * time.Hour).Truncate(time.Hour)
+		withStableHistory = append(withStableHistory, storage.MarginFact{
+			BucketStart: bucket, BucketEnd: bucket.Add(time.Hour),
+			Revenue: 10, Cost: 10, ExpectedRevenue: 10, ExpectedCost: 6.0,
+			Quality: storage.MarginQualityExact, SettlementStatus: "settled", UpdatedAt: bucket,
+		})
+	}
+	rate, confidence, ok := (&Service{}).channelCostRateAt(channel, 0.14, withStableHistory, now)
+	if !ok {
+		t.Fatal("expected normalized cost rate")
+	}
+	// variance = 1.667（观测成本明显高于合同），合同成本 0.04 → 受 +10%
+	// 单次幅度上限约束，实际取 0.044。
+	costBase := rate * 0.14
+	if costBase <= 0.04 {
+		t.Fatalf("stable observation should amend contract cost upward, got %f", costBase)
+	}
+	if costBase > 0.04*(1+amendMaxStepPct)+1e-9 {
+		t.Fatalf("amendment exceeded step limit: %f", costBase)
+	}
+	if confidence == "high" {
+		// 修正基准来自观测而非合同声明，永远不应达到 high；否则会顺带
+		// 放宽成本置信度门禁，让更多自动降价变得可用。
+		t.Fatalf("observation-derived amendment must never claim high confidence")
+	}
+	if confidence != "low" && confidence != "medium" {
+		t.Fatalf("confidence = %s, want low or medium", confidence)
 	}
 }
 
@@ -1549,13 +1630,13 @@ func TestModelExclusionRemovesDeclaredModelFromCandidates(t *testing.T) {
 	}
 	required := map[string]struct{}{"model-a": {}, "model-b": {}}
 
-	plain := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, channelModelPolicy{})
+	plain := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, channelModelPolicy{}, now)
 	if block := modelCostConfidenceBlock(plain.candidates, required, "high"); block == "" {
 		t.Fatal("渠道声明了模型但没有该模型成本数据时，应当触发成本置信度门禁")
 	}
 
 	exclusions := channelModelPolicy{exclusions: strategyModelExclusionSets(map[string][]string{"11": {"model-b"}})}
-	excluded := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, exclusions)
+	excluded := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, exclusions, now)
 	if block := modelCostConfidenceBlock(excluded.candidates, required, "high"); block != "" {
 		t.Fatalf("排除后的模型仍然触发了门禁：%q", block)
 	}
@@ -1600,7 +1681,7 @@ func TestIgnoreChannelModelsSkipsAllDeclarations(t *testing.T) {
 
 	// ignoreAll 开启：即使配置了渠道级排除表也不需要，声明全部被忽略。
 	policy := channelModelPolicy{ignoreAll: true, exclusions: strategyModelExclusionSets(map[string][]string{"99": {"unused"}})}
-	result := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, policy)
+	result := service.candidateResultForGroup("default", 1, 10, required, channels, facts, signals, policy, now)
 	for _, candidate := range result.candidates {
 		if len(candidate.supportedModels) != 0 {
 			t.Fatalf("ignoreAll 时候选不应保留任何声明模型：%#v", candidate.supportedModels)
@@ -1921,3 +2002,5 @@ func TestUnknownCandidateCanCoverModelMissingFromHealthyPool(t *testing.T) {
 	}
 	t.Fatalf("expected a manual routing action, got %#v", actions)
 }
+
+

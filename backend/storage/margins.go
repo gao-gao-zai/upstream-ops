@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -288,6 +289,16 @@ type MarginAggregate struct {
 	Quality            MarginQuality `json:"quality"`
 	SettlementStatus   string        `json:"settlement_status"`
 	UpdatedAt          time.Time     `json:"updated_at"`
+	// Samples 是纳入成本统计的明细行数（质量可定价且预期成本为正）。
+	// 覆盖率衡量的是“多少收入被覆盖”，而不是“有多少条观测”：2 行 exact
+	// 记录的覆盖率是 1.0。因此样本充分性必须单独暴露，供置信度判定使用。
+	Samples int `json:"samples"`
+	// Buckets 是这些观测跨越的不同小时分桶数。
+	Buckets int `json:"buckets"`
+	// Dispersion 是分桶间“实际成本/预期成本”的变异系数；观测越稳定越小。
+	// 该值随流量在模型间迁移而剧烈摆动，是区分“成本水平”与“流量结构
+	// 产物”的关键指标。
+	Dispersion float64 `json:"dispersion"`
 }
 
 func parseMarginAggregateTime(value string) time.Time {
@@ -392,6 +403,9 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 	coveredRevenue := 0.0
 	coveredCost := 0.0
 	qualities := make([]MarginQuality, 0, len(facts))
+	hours := map[int64]struct{}{}
+	bucketActual := map[int64]float64{}
+	bucketExpected := map[int64]float64{}
 	for _, fact := range facts {
 		result.Revenue += fact.Revenue
 		result.ExpectedRevenue += fact.ExpectedRevenue
@@ -399,6 +413,20 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 		if fact.Quality == MarginQualityExact || fact.Quality == MarginQualityEstimated || fact.Quality == MarginQualityBackfilledEstimate {
 			coveredRevenue += fact.Revenue
 			coveredCost += fact.Cost
+			// 与 strategy 包的成本基准门禁口径保持一致：只有质量可定价、
+			// 预期成本为正、且已实现成本已回传的行才计入样本充分性与稳定性。
+			//
+			// 排除“成本为 0 但有收入”的行至关重要：它们是**成本尚未回传**，
+			// 不是“成本极低”。实盘中这类行占比很高（Plus 组 24 小时内 exact
+			// 72 行中有 15 行、占该组收入 34%），其 variance 恒为 0，会把
+			// 分桶方差往下拽，让分组看起来异常便宜，伪造出可降价的证据。
+			if fact.ExpectedCost > 0 && !(fact.Cost <= 0 && fact.Revenue > 0) {
+				result.Samples++
+				bucket := fact.BucketStart.Unix() / 3600
+				hours[bucket] = struct{}{}
+				bucketActual[bucket] += fact.Cost
+				bucketExpected[bucket] += fact.ExpectedCost
+			}
 		}
 		qualities = append(qualities, fact.Quality)
 		if fact.SettlementStatus != "settled" {
@@ -408,6 +436,8 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 			result.UpdatedAt = fact.UpdatedAt
 		}
 	}
+	result.Buckets = len(hours)
+	result.Dispersion = marginBucketDispersion(bucketActual, bucketExpected)
 	if result.Revenue > 0 {
 		result.CoverageRate = coveredRevenue / result.Revenue
 	}
@@ -428,6 +458,49 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 	}
 	result.Quality = worstMarginQuality(qualities)
 	return result
+}
+
+// marginBucketDispersion 计算分桶间“实际成本/预期成本”的**成本加权**变异系数。
+//
+// 加权是必要的：未加权的算法会被经济上可忽略的极小分桶主导。实盘实测
+// （24 小时窗口）GrokHeavy 未加权 1.679、加权仅 0.339——差值几乎全部来自
+// 两个噪音桶（收入 0.0034 却方差 13.26）。加权后指标回答的是“钱主要花在
+// 什么成本水平上”，这才是有定价意义的稳定性。
+//
+// 分桶数不足 2 时返回 +Inf：单个分桶无法提供任何稳定性信息，因此必须
+// 被当作“不稳定”处理，而不是当作“稳定”。这一点直接决定了置信度判定，
+// 也防止 1 个分桶就撑起 high。
+func marginBucketDispersion(actual, expected map[int64]float64) float64 {
+	if len(expected) < 2 {
+		return math.Inf(1)
+	}
+	values := make([]float64, 0, len(expected))
+	weights := make([]float64, 0, len(expected))
+	totalWeight := 0.0
+	for bucket, exp := range expected {
+		if exp <= 0 {
+			continue
+		}
+		values = append(values, actual[bucket]/exp)
+		weights = append(weights, exp)
+		totalWeight += exp
+	}
+	if len(values) < 2 || totalWeight <= 0 {
+		return math.Inf(1)
+	}
+	mean := 0.0
+	for index, value := range values {
+		mean += weights[index] / totalWeight * value
+	}
+	if mean <= 0 {
+		return math.Inf(1)
+	}
+	variance := 0.0
+	for index, value := range values {
+		delta := value - mean
+		variance += weights[index] / totalWeight * delta * delta
+	}
+	return math.Sqrt(variance) / mean
 }
 
 func worstMarginQuality(values []MarginQuality) MarginQuality {

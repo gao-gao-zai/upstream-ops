@@ -17,17 +17,34 @@ type Strategies struct{ db *gorm.DB }
 
 func NewStrategies(db *gorm.DB) *Strategies { return &Strategies{db: db} }
 
+// DefaultStrategyPolicy 返回新建策略的默认值。
+//
+// 这里的门禁参数刻意**非零**。下层判定普遍写作 `if X > 0`（如
+// DailyMaxLowerPct、MaxConsecutiveLowers、MinRevenue），因此 0 的语义是
+// “该保护被关闭”，而不是“使用保守缺省”。历史上这些字段全为 0，等于新建
+// 策略默认关闭了全部降价护栏：线上实例的 daily_max_lower_pct=0、
+// min_revenue=0、lower_min_coverage=0 正是由此而来，并直接参与造成了
+// 一次 -35% 的自动降价。
+//
+// 保持 0 的字段（DailyMaxRaisePct、MaxConsecutiveRaises、
+// LowerToRaiseLockMinutes）是安全方向的限制：它们只影响涨价，而涨价本身
+// 需要利润率证据，且不会造成低于成本的定价。
+//
+// MaxRaisePct 也保持原值 0.05：它受校验约束（启用紧急涨幅时不得小于
+// EmergencyMaxRaisePct），且成本底线修复路径已经在 planner 中显式覆盖
+// 涨幅上限——需要一次性把价格拉回成本底线时，算术结论优先于涨幅限额，
+// 因此不必靠放大默认涨幅来实现。
 func DefaultStrategyPolicy() StrategyPolicy {
 	return StrategyPolicy{
 		Name: "默认利润策略", Enabled: true, Mode: "recommend",
 		TargetMargin: 0.15, BandLow: 0.13, BandHigh: 0.17, HardFloor: 0.10,
 		PriceControlMode: "band", TargetDeadband: 0.01,
-		RaiseWindowMinutes: 1440, LowerWindowMinutes: 60, LowerStableWindowMinutes: 1440, LowerConfirmations: 1,
+		RaiseWindowMinutes: 1440, LowerWindowMinutes: 60, LowerStableWindowMinutes: 1440, LowerConfirmations: 3,
 		MinRatioChangePct: 0, RaiseCooldownMinutes: 30, LowerCooldownMinutes: 30,
-		RaiseMinCoverage: 0, LowerMinCoverage: 0, MinRevenue: 0,
-		DailyMaxRaisePct: 0, DailyMaxLowerPct: 0,
-		MaxConsecutiveRaises: 0, MaxConsecutiveLowers: 0,
-		RaiseToLowerLockMinutes: 0, LowerToRaiseLockMinutes: 0,
+		RaiseMinCoverage: 0.50, LowerMinCoverage: 0.80, MinRevenue: 1.0,
+		DailyMaxRaisePct: 0, DailyMaxLowerPct: 0.10,
+		MaxConsecutiveRaises: 0, MaxConsecutiveLowers: 3,
+		RaiseToLowerLockMinutes: 180, LowerToRaiseLockMinutes: 0,
 		EmergencyRaiseEnabled: false, EmergencyMargin: 0.08, EmergencyMaxRaisePct: 0.05,
 		MaxPrimaryShare: 0.70, MinPrimaryChannels: 2,
 		MaxRaisePct: 0.05, MaxLowerPct: 0.02, PriceGain: 0.40,

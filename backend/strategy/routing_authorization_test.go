@@ -82,11 +82,16 @@ func TestAuthorizeRoutingTransition(t *testing.T) {
 			wantAuto: true, wantRisk: 2, wantReason: "route_cost_optimization", scenariosPass: true,
 		},
 		{
-			name:     "failed scenarios block transition",
+			// 场景未通过时自动执行必须停止，但人工必须能介入：渠道已经
+			// degraded、需要切换，而“暂时接受低毛利”与“留在坏渠道”之间
+			// 的取舍只能由人来做。此前该分支未设置 manualOverrideAllowed，
+			// 导致系统说不行、人也不能说行，把可恢复的运营事故变成不可
+			// 恢复的。
+			name:     "failed scenarios block transition but stay manually overridable",
 			policy:   storage.StrategyPolicy{AutoHealthFailover: true},
 			current:  []routingEndpoint{{ID: 1, Name: "degraded-source", HealthState: degraded}},
 			proposed: []routingEndpoint{{ID: 2, Name: "healthy-target", HealthState: healthy}},
-			wantRisk: 3, wantReason: "scenario_failed", wantBlocked: true,
+			wantRisk: 3, wantReason: "scenario_failed", wantBlocked: true, wantManual: true,
 		},
 		{
 			name:          "estimated model cost requires approval",

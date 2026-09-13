@@ -58,10 +58,16 @@ func authorizeRoutingTransition(policy storage.StrategyPolicy, transition routin
 
 	for _, group := range transition.Groups {
 		if !group.ScenariosPassed {
+			// 压力场景未通过时自动执行必须停止，但人工介入必须保留：
+			// 这正是渠道故障、需要在“短暂低毛利”与“留在坏渠道”之间
+			// 做取舍的场景，把人工也一并封死会让可恢复的运营事故变成
+			// 不可恢复的（例如主渠道已经 open 却无法切换）。
+			// 与下方 unsafe_health_transition 保持一致。
 			return routingAuthorization{
-				risk:          3,
-				reason:        "scenario_failed",
-				blockedReason: "关联分组的基础压力场景未通过",
+				risk:                  3,
+				reason:                "scenario_failed",
+				blockedReason:         "关联分组的基础压力场景未通过",
+				manualOverrideAllowed: true,
 			}
 		}
 		if group.DataBlockedReason != "" {

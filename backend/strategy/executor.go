@@ -308,8 +308,14 @@ func (s *Service) validateAutomaticRatioActions(actions []storage.Recommendation
 		revenue, _ := numberFloat(impact[prefix+"_revenue"])
 		coverage, _ := numberFloat(impact[prefix+"_coverage"])
 		emergency, _ := impact["emergency_raise"].(bool)
+		// 成本底线修复是算术结论，必须与规划阶段使用同一套豁免，否则
+		// 计划阶段放行、执行阶段又按证据门禁拒绝，缺口依然无法恢复。
+		costFloorBreach, _ := impact["cost_floor_breach"].(bool)
 		control := storage.EffectiveStrategyPriceControlForGroup(policy, action.ScopeID)
 		control.LowerConfirmations = 1
+		if costFloorBreach && direction == "raise" {
+			control = costFloorRepairControl(control)
+		}
 		assessment := s.assessRatioAutomation(action.ScopeID, direction, before, after, storage.MarginAggregate{
 			Revenue: revenue, CoverageRate: coverage,
 		}, control, emergency, now)
