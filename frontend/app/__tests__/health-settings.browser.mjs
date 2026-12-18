@@ -277,8 +277,14 @@ try {
             group_name: '标准组',
           },
         }
-      } else if (p.startsWith('/api/health/probe-plans/')) {
-        data = { ...plans[0], ...req.postDataJSON() }
+      } else if (req.method() === 'PUT' && p.startsWith('/api/health/probe-plans/')) {
+        // Saving reloads settings to refresh managed keys. The following GET
+        // must reflect the saved plan, just as it would on a real server.
+        const id = Number(p.split('/').at(-1))
+        const existing = stored.probe_plans.find((item) => item.id === id)
+        assert(existing, 'updated plan must exist')
+        Object.assign(existing, req.postDataJSON())
+        data = existing
       } else if (p === '/api/health/probe-keys') {
         data = {
           id: 99,
@@ -420,6 +426,7 @@ try {
         .every((r) => r.query === '?channel_id=1')
     )
     await plan.getByText(/HTTP 429/).waitFor()
+    await plan.getByLabel(t('Provider key budget'), { exact: true }).fill('1')
     await plan
       .getByRole('button', { name: '生成专用 Key', exact: true })
       .click()
@@ -465,6 +472,7 @@ try {
     await dedicated
       .getByRole('button', { name: '创建并选中', exact: true })
       .waitFor({ state: 'visible' })
+    await dedicated.getByLabel(t('Provider key budget'), { exact: true }).fill('1')
     await page.waitForFunction(() =>
       [...document.querySelectorAll('button')].some(
         (button) =>
