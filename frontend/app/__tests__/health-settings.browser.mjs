@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
-// Run after VITE_BASE=/upstreamops-app/ bun run build. All API calls use synthetic fixtures.
+// Run after VITE_BASE=/upstreamops-app/ npm run build. All API calls use synthetic fixtures.
 // Set PLAYWRIGHT_MODULE when using the build server's shared Playwright installation.
 import { fileURLToPath } from 'node:url'
 
@@ -193,7 +193,7 @@ const browser = await chromium.launch({
 const findings = []
 const translations = JSON.parse(
   await readFile(
-    path.resolve(frontend, '../../web/src/i18n/locales/zh.json'),
+    path.resolve(frontend, 'lib/locales/zh.json'),
     'utf8'
   )
 ).translation
