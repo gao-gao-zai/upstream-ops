@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
+import { isNativeAuth } from "@/lib/native-auth"
 import { channelTypeLabel, dateTime, decimal, formatRatio } from "@/lib/format"
 import type {
   Channel,
@@ -52,6 +53,14 @@ interface ChannelAPIKeysDialogProps {
 }
 
 type Mode = "list" | "create" | "edit"
+
+interface NativeKeyImpact {
+  native: boolean
+  identity_fresh: boolean
+  unknown_channels: number
+  channels: { channel_id: number; channel_name: string; status: number; key_slots: number; active_slots: number; legacy_binding: boolean }[]
+  confirmation: { expected_version: string; expires_at: string }
+}
 
 interface KeyForm {
   name: string
@@ -252,6 +261,7 @@ export function ChannelAPIKeysDialog({
   const [groupsLoading, setGroupsLoading] = useState(false)
   const [loading, setLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [revealingID, setRevealingID] = useState<number | null>(null)
   const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({})
@@ -421,11 +431,15 @@ export function ChannelAPIKeysDialog({
           void copyText(created.key, "密钥已创建并复制")
         }
       } else if (editing) {
+        const impact = await confirmKeyImpact(editing, "update")
+        if (impact === false) return
+        if (impact) payload.native_impact = impact
         await apiFetch<ChannelAPIKey>(`/channels/${channel.id}/api-keys/${editing.id}`, {
           method: "PUT",
           body: JSON.stringify(payload),
         })
         toast.success("密钥已更新")
+        setRevealedKeys((prev) => { const next = { ...prev }; delete next[editing.id]; return next })
       }
       setMode("list")
       setEditing(null)
@@ -476,22 +490,50 @@ export function ChannelAPIKeysDialog({
     }
   }
 
-  async function deleteKey(key: ChannelAPIKey) {
-    if (!channel) return
+  async function confirmKeyImpact(key: ChannelAPIKey, operation: "update" | "delete") {
+    if (!channel) return false as const
+    const impact = isNativeAuth()
+      ? await apiFetch<NativeKeyImpact>(`/channels/${channel.id}/api-keys/${key.id}/native-impact`)
+      : null
+    if (operation === "update" && !impact?.native) return null
+    const channels = impact?.native ? impact.channels.map((row) => {
+      const slots = row.key_slots > 0 ? `当前使用 ${row.key_slots} 个槽位（${row.active_slots} 个启用）` : "当前 Key 未匹配"
+      return `#${row.channel_id} ${row.channel_name}：${row.status === 1 ? "渠道启用" : "渠道停用或已删除"}，${slots}${row.legacy_binding ? "，保留旧绑定" : ""}`
+    }) : []
+    const notes = impact?.native ? [
+      "以下根据已授权的缓存 Key 与当前 NewAPI 渠道比较，未实时查询上游。",
+      channels.length ? `关联 NewAPI 渠道：${channels.join("；")}。` : "未发现当前 Key 匹配或旧绑定。",
+      ...(!impact.identity_fresh ? ["该 Key 缺少有效的当前身份记录，无法排除其他影响；缓存匹配仅供参考。"] : []),
+      ...(impact.unknown_channels > 0 ? [`还有 ${impact.unknown_channels} 个渠道的凭据无法完整比较，影响范围可能不完整。`] : []),
+      "编辑、停用、额度/限制或分组变更可能影响请求与成本；删除会使仍使用该 Key 的请求失败。NewAPI 渠道 Key 和旧绑定不会自动替换。",
+    ] : ["删除后该上游密钥将不可恢复。"]
     const ok = await confirm({
-      title: `删除密钥 ${key.name || key.id}？`,
-      description: "删除后该上游密钥将不可恢复。",
-      confirmLabel: "删除",
-      destructive: true,
+      title: `${operation === "delete" ? "删除" : "更新"}密钥 ${key.name || key.id}？`,
+      description: notes.join(" "),
+      confirmLabel: operation === "delete" ? "确认影响并删除" : "确认影响并更新",
+      destructive: operation === "delete",
     })
-    if (!ok) return
+    return ok ? (impact?.native ? impact.confirmation : null) : false
+  }
+
+  async function deleteKey(key: ChannelAPIKey) {
+    if (!channel || deleting) return
+    setDeleting(true)
     try {
-      await apiFetch(`/channels/${channel.id}/api-keys/${key.id}`, { method: "DELETE" })
+      const impact = await confirmKeyImpact(key, "delete")
+      if (impact === false) return
+      await apiFetch(`/channels/${channel.id}/api-keys/${key.id}`, {
+        method: "DELETE",
+        ...(impact ? { body: JSON.stringify({ native_impact: impact }) } : {}),
+      })
       toast.success("密钥已删除")
+      setRevealedKeys((prev) => { const next = { ...prev }; delete next[key.id]; return next })
       reload()
     } catch (e) {
       const err = e as Error
       toast.error(err.message || "删除密钥失败")
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -646,6 +688,7 @@ export function ChannelAPIKeysDialog({
                                 variant="ghost"
                                 size="icon-sm"
                                 title="编辑"
+                                disabled={deleting || submitting}
                                 onClick={() => openEdit(item)}
                               >
                                 <Pencil className="size-4" />
@@ -655,6 +698,7 @@ export function ChannelAPIKeysDialog({
                                 variant="ghost"
                                 size="icon-sm"
                                 title="删除"
+                                disabled={deleting || submitting}
                                 className="text-destructive hover:text-destructive"
                                 onClick={() => void deleteKey(item)}
                               >

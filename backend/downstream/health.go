@@ -22,11 +22,15 @@ type HealthLog struct {
 	Content          string
 	RequestID        string
 	StatusCode       int
+	ErrorClass       string
 	PromptTokens     int64
 	CompletionTokens int64
 	CacheTokens      int64
 	FirstTokenMS     *int64
 	TotalLatencyMS   *int64
+	HealthOutcome    string
+	GenerationMS     *int64
+	TextMetrics      bool
 }
 
 var statusCodePattern = regexp.MustCompile(`(?i)(?:status_code|status|http)[=: ]+(\d{3})`)
@@ -48,6 +52,9 @@ func (s *Service) HealthLogs(ctx context.Context, start, end time.Time) ([]Healt
 // whether both log types were completely paginated. Callers can persist the
 // returned prefix and retry the remaining pages on the next collection run.
 func (s *Service) HealthLogsPartial(ctx context.Context, start, end time.Time) ([]HealthLog, bool, error) {
+	if s.native != nil {
+		return s.nativeHealthLogs(ctx, start, end)
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, false, err

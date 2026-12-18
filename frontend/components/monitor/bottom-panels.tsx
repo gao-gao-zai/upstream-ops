@@ -33,6 +33,7 @@ import {
   useDashboardSummary,
   useNotificationChannels,
   useNotificationLogs,
+  useNotifyCoordination,
 } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
@@ -679,9 +680,16 @@ const notifyTypeIcon: Partial<Record<NotificationChannelType, LucideIcon>> = {
   serverchan3: Send,
 }
 
+const delegatedEventLabels: Partial<Record<NotificationEvent, string>> = {
+  balance_low: "余额不足",
+  login_failed: "登录失败",
+  monitor_failed: "采集失败",
+}
+
 export function NotificationStatus() {
   const { data, loading } = useNotificationChannels()
   const logs = useNotificationLogs(1, 10)
+  const coordination = useNotifyCoordination()
   const refresh = useTriggerRefresh()
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [editing, setEditing] = useState<NotificationChannel | null>(null)
@@ -752,6 +760,33 @@ export function NotificationStatus() {
         </Button>
       </CardHeader>
       <CardContent className="space-y-3">
+        {coordination.data &&
+        (coordination.data.bridge_enabled ||
+          coordination.data.configured_delegated_events.length > 0) ? (
+          <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+            {coordination.data.bridge_enabled ? (
+              coordination.data.effective_delegated_events.length > 0 ? (
+                <span>
+                  {"已委托给 NewAPI 通知桥接管："}
+                  <strong className="font-medium text-foreground">
+                    {coordination.data.effective_delegated_events
+                      .map((ev) => delegatedEventLabels[ev] ?? ev)
+                      .join("、")}
+                  </strong>
+                  {"（Ops 自带渠道将自动抑制这些事件，避免重复推送；测试发送不受影响）。"}
+                </span>
+              ) : (
+                <span>
+                  {"NewAPI 通知桥已启用，当前未委托任何事件；若两边同时订阅余额不足、登录失败或采集失败会重复推送，可在「系统设置 → 通知策略」按事件类型委托。"}
+                </span>
+              )
+            ) : (
+              <span>
+                {"已配置委托事件，但 NewAPI 通知桥当前未启用，Ops 自带通知仍正常发送以避免漏报。"}
+              </span>
+            )}
+          </div>
+        ) : null}
         {loading ? (
           <p className="text-xs text-muted-foreground">{"加载中…"}</p>
         ) : !data || data.length === 0 ? (
@@ -843,6 +878,7 @@ export function NotificationStatus() {
           if (!v) setEditing(null)
         }}
         channel={editing}
+        effectiveDelegatedEvents={coordination.data?.effective_delegated_events}
       />
 
       {confirmDialog}

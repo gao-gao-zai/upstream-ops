@@ -1,6 +1,7 @@
 // Package api 注册所有 HTTP 路由，组装各业务 handler。
 //
-// 单用户场景下走 HMAC token 鉴权：账号密码写在 config 里，登录后下发 token。
+// 鉴权链：NativeAuth 或 runtimeconfig.AuthMiddleware（认证 → Principal）→ authz.Guard（授权，
+// fail-closed）→ 业务 handler。用户/角色管理走 users 表（identity 包）。
 package api
 
 import (
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
@@ -19,6 +21,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/externalapi"
 	healthservice "github.com/bejix/upstream-ops/backend/health"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
+	"github.com/bejix/upstream-ops/backend/nativeauth"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -107,6 +110,7 @@ type healthService interface {
 	UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error
 	CreateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error)
 	UpdateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error)
+	UpdateProbePlanModel(id uint, model string) (*storage.HealthProbePlan, error)
 	DeleteProbePlan(id uint) error
 	PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*healthservice.ThresholdPreview, error)
 	CollectNow(ctx context.Context) error
@@ -122,6 +126,8 @@ type Deps struct {
 	DB              *gorm.DB
 	Cipher          *crypto.Cipher
 	Runtime         *runtimeconfig.Manager
+	NativeAuth      gin.HandlerFunc
+	AgentVerifier   *nativeauth.Verifier
 	Channels        *storage.Channels
 	Sessions        *storage.AuthSessions
 	Captchas        *storage.Captchas
@@ -146,8 +152,7 @@ type Deps struct {
 }
 
 // Register 把所有路由挂到给定 gin engine。
-func Register(r *gin.Engine, d *Deps) {
-	// 安全响应头（LOW）：此前全后端无任何安全头。
+func Register(r *gin.Engine, d *Deps) { // 安全响应头（LOW）：此前全后端无任何安全头。
 	// CSP 对 SPA 放行 inline style（样式库普遍内联）与 self 资源；
 	// connect-src 允许同源 API 与 WebSocket（事件订阅）。
 	r.Use(securityHeadersMiddleware())
@@ -166,9 +171,16 @@ func Register(r *gin.Engine, d *Deps) {
 	})
 
 	api := r.Group("/api")
-	if d.Runtime != nil {
+	if d.NativeAuth != nil {
+		api.Use(d.NativeAuth)
+	} else if d.Runtime != nil {
 		api.Use(d.Runtime.AuthMiddleware())
 	}
+	// 授权守卫（fail-closed）：所有 /api 路由必须在 authz.Rules() 里声明；
+	// 未声明的路由在测试 TestEveryAPIRouteDeclaresPermission 里强制对齐，
+	// 运行时直接 403 route_not_declared，不会默默放行。
+	api.Use(nativeRequestAudit(d), nativeScopeGuard(), authz.Guard(denyGuard))
+	api.Use(nativeScopedReads(d))
 	api.Use(eventContextMiddleware())
 	{
 		registerVersion(api, d)
@@ -187,11 +199,35 @@ func Register(r *gin.Engine, d *Deps) {
 		registerSettings(api, d)
 		registerEvents(api, d)
 		registerExternalClients(api, d)
+		registerUsers(api, d)
+		registerRoles(api, d)
+		registerAudit(api, d)
 	}
 
 	if d.Frontend != nil {
 		registerFrontend(r, d.Frontend)
 	}
+}
+
+// denyGuard 是 authz.Guard 的拒绝回调：统一错误码 + 前端可读 payload。
+//
+//   - 401 authentication required：无 Principal（未登录/会话失效）
+//   - 403 route_not_declared：路由未在 authz.Rules() 声明（fail-closed）
+//   - 403 permission_denied：已登录但权限不足（附 required，前端可提示申请）
+//   - 403 step_up_required：高危操作需重新输口令（前端弹密码框后重放）
+func denyGuard(c *gin.Context, status int, code, message string, extra map[string]any) {
+	payload := gin.H{"error": message}
+	if code == "permission_denied" {
+		payload["code"] = code
+		payload["required"] = extra["required"]
+	} else if code == "step_up_required" {
+		payload["code"] = code
+		payload["required"] = extra["required"]
+	} else {
+		payload["code"] = code
+	}
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatusJSON(status, payload)
 }
 
 // securityHeadersMiddleware 给所有响应加安全头。

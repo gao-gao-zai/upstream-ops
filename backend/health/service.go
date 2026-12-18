@@ -21,13 +21,23 @@ import (
 )
 
 const (
-	initialLookback    = time.Hour
+	initialLookback = time.Hour
 	// maxCollectLookback 限制单轮最多回看多久的下游日志。健康判定只依赖近期
 	// 样本，24h 的回看会拉出 300+ 页日志、超过 collect_timeout，导致“永远拉
 	// 不完 → last_collected_at 冻结”的死循环；2h 保证单轮一定能在超时内完成。
 	maxCollectLookback = 2 * time.Hour
 	matchWindow        = 2 * time.Minute
 	probeMaxAttempts   = 3
+	// Versioned internal marker persisted in existing pending metadata.
+	staleRecoveryReason  = "stale_fault_recovery_v1"
+	ttftDegradation      = "首字延迟 P95 达到降级阈值"
+	minTTFTSamples       = 5
+	minSlowSamples       = 2
+	minTTFTHold          = 120
+	slowProbeStreak      = 3
+	probeTTFTDegradation = "主动探测连续首字延迟过高"
+	probeMissingDelay    = 10 * time.Minute
+	passiveGraceSeconds  = 600
 )
 
 var probeRequestSequence atomic.Uint64
@@ -54,13 +64,27 @@ type Service struct {
 	events           eventbus.Publisher
 	log              *slog.Logger
 	mu               sync.Mutex
+	collectMu        sync.Mutex
+	snapshotMu       sync.Mutex
+	syncMu           sync.Mutex
+	clock            func() time.Time
 	probeConcurrency int
 	probeTimeout     time.Duration
 	collectTimeout   time.Duration
+	nativeLastSync   time.Time
+	// Protected by snapshotMu, including plan changes.
+	missingProbes map[uint]missingProbe
 }
 
 func NewService(repo *storage.Health, downstreamSvc downstreamSource, upstream upstreamUsageSource, log *slog.Logger) *Service {
 	return &Service{repo: repo, downstream: downstreamSvc, upstream: upstream, log: log}
+}
+
+func (s *Service) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 func (s *Service) SetEventPublisher(p eventbus.Publisher) {
@@ -78,6 +102,8 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 }
 
 func (s *Service) SyncTargets(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	item, err := s.downstream.Get()
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
@@ -89,7 +115,11 @@ func (s *Service) SyncTargets(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
+	now := s.now()
+	native := false
+	if source, ok := s.downstream.(interface{ NativeDataEnabled() bool }); ok {
+		native = source.NativeDataEnabled()
+	}
 	targets := make([]storage.HealthTarget, 0, len(channels))
 	for _, channel := range channels {
 		groups := channel.Groups
@@ -98,7 +128,7 @@ func (s *Service) SyncTargets(ctx context.Context) error {
 		}
 		target := storage.HealthTarget{
 			DownstreamID: item.ID, DownstreamChannelID: channel.ID, Name: channel.Name,
-			RemoteStatus: channel.Status, Enabled: channel.Binding != nil && channel.Status == 1,
+			RemoteStatus: channel.Status, Enabled: (channel.Binding != nil || native) && channel.Status == 1,
 			DownstreamGroups: storage.EncodeHealthTargetGroups(groups),
 			LastSeenAt:       now,
 		}
@@ -122,9 +152,52 @@ func (s *Service) CollectNow(ctx context.Context) error {
 	return s.collect(ctx, true)
 }
 
+// BackfillPassiveRange replays a bounded log window without supplier requests
+// or moving the live collection cursor. Interrupted batches can be replayed.
+func (s *Service) BackfillPassiveRange(ctx context.Context, start, end time.Time) (int64, bool, error) {
+	if start.IsZero() || !start.Before(end) || end.Sub(start) > 15*time.Minute || end.After(s.now()) {
+		return 0, false, errors.New("被动回补需指定不超过 15 分钟的历史日志窗口")
+	}
+	s.collectMu.Lock()
+	defer s.collectMu.Unlock()
+	settings, err := s.repo.Settings()
+	if err != nil {
+		return 0, false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.activeCollectTimeout(*settings))
+	defer cancel()
+	if err := s.SyncTargets(ctx); err != nil {
+		return 0, false, err
+	}
+	targets, err := s.repo.ListTargets(true)
+	if err != nil {
+		return 0, false, err
+	}
+	byChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		byChannel[target.DownstreamChannelID] = target
+	}
+	logs, complete, readErr := s.healthLogs(ctx, start, end)
+	rows := make([]storage.HealthObservation, 0, len(logs))
+	for _, entry := range logs {
+		if target, ok := byChannel[entry.ChannelID]; ok && !entry.CreatedAt.Before(start) && entry.CreatedAt.Before(end) {
+			rows = append(rows, observationFromDownstream(target, entry, s.now()))
+		}
+	}
+	inserted, err := s.repo.UpsertObservations(rows)
+	if err != nil {
+		return inserted, false, err
+	}
+	if err := s.refreshSnapshots(ctx, s.now()); err != nil {
+		return inserted, false, err
+	}
+	return inserted, complete, readErr
+}
+
 func (s *Service) collect(ctx context.Context, force bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Supplier probes must not hold the passive-ingestion mutex.
+	s.collectMu.Lock()
+	defer s.collectMu.Unlock()
 
 	settings, err := s.repo.Settings()
 	if err != nil {
@@ -146,23 +219,30 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 	if !item.Enabled {
 		return nil
 	}
-	targets, err := s.repo.EnabledTargets()
+	// Passive statistics do not depend on supplier binding or health participation.
+	targets, err := s.repo.ListTargets(false)
 	if err != nil || len(targets) == 0 {
 		return err
 	}
-	now := time.Now()
+	now := s.now()
 	collectTargets := targets
+	activeTargets := make([]storage.HealthTarget, 0, len(targets))
+	for _, target := range targets {
+		if target.Enabled && target.RemoteStatus == 1 {
+			activeTargets = append(activeTargets, target)
+		}
+	}
 	if !force {
 		collectTargets = selectDueTargets(targets, *settings, now)
 	}
 	if len(collectTargets) == 0 {
-		if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
+		if err := s.reconcilePending(ctx, activeTargets, now); err != nil && s.log != nil {
 			s.log.Warn("health upstream reconciliation failed", "err", err)
 		}
-		if err := s.backfillStaleTargets(ctx, targets, now, *settings); err != nil && s.log != nil {
+		if err := s.backfillStaleTargets(ctx, activeTargets, s.now(), *settings); err != nil && s.log != nil {
 			s.log.Warn("health stale target backfill failed", "err", err)
 		}
-		return s.refreshSnapshots(ctx, now)
+		return s.refreshSnapshots(ctx, s.now())
 	}
 	targetByChannel := make(map[int64]storage.HealthTarget, len(collectTargets))
 	for _, target := range collectTargets {
@@ -199,13 +279,13 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 			return err
 		}
 	}
-	if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
+	if err := s.reconcilePending(ctx, activeTargets, now); err != nil && s.log != nil {
 		s.log.Warn("health upstream reconciliation failed", "err", err)
 	}
-	if err := s.backfillStaleTargets(ctx, targets, now, *settings); err != nil && s.log != nil {
+	if err := s.backfillStaleTargets(ctx, activeTargets, s.now(), *settings); err != nil && s.log != nil {
 		s.log.Warn("health stale target backfill failed", "err", err)
 	}
-	if err := s.refreshSnapshots(ctx, now); err != nil {
+	if err := s.refreshSnapshots(ctx, s.now()); err != nil {
 		return err
 	}
 	s.publish(ctx, eventbus.Event{
@@ -266,10 +346,16 @@ func selectDueTargets(targets []storage.HealthTarget, settings storage.HealthSet
 
 func observationFromDownstream(target storage.HealthTarget, entry downstream.HealthLog, collectedAt time.Time) storage.HealthObservation {
 	success := entry.Type == 2
+	if entry.HealthOutcome != "" {
+		success = entry.HealthOutcome == "success"
+	}
 	reconcileStatus := "complete"
 	if success && (entry.PromptTokens == 0 || entry.CompletionTokens == 0) {
 		reconcileStatus = "pending"
 	} else if !success {
+		reconcileStatus = "not_applicable"
+	}
+	if entry.HealthOutcome != "" && !entry.TextMetrics {
 		reconcileStatus = "not_applicable"
 	}
 	observation := storage.HealthObservation{
@@ -296,10 +382,80 @@ func observationFromDownstream(target storage.HealthTarget, entry downstream.Hea
 	}
 	if !success {
 		observation.ErrorClass = classifyError(entry.StatusCode, entry.Content)
+		if entry.ErrorClass != "" {
+			observation.ErrorClass = entry.ErrorClass
+		}
 		observation.FailureOrigin = classifyFailureOrigin(entry.StatusCode, observation.ErrorClass)
 	}
 	calculateOutputSpeed(&observation)
+	if entry.HealthOutcome != "" {
+		// Persist health exclusions using the existing origin discriminator.
+		// Unknown/ambiguous outcomes do not enter success/failure rates.
+		if entry.HealthOutcome == "unknown" || entry.HealthOutcome == "ignored" {
+			observation.FailureOrigin = entry.HealthOutcome + "_outcome"
+			if entry.HealthOutcome == "ignored" && (entry.Type == 5 || entry.StatusCode >= 400) {
+				// A health-filtered client/business error is still a known failed
+				// business request. Keep it in actual availability, not health.
+				observation.FailureOrigin = "health_ignored_failure"
+			}
+			observation.ReconcileStatus = "not_applicable"
+		}
+		if !entry.TextMetrics || !success {
+			observation.OutputTPS = nil
+			observation.OutputDurationMS = nil
+			observation.OutputTPSEstimated = false
+		} else if entry.GenerationMS != nil && *entry.GenerationMS > 0 && entry.CompletionTokens > 0 {
+			observation.OutputDurationMS = entry.GenerationMS
+			value := float64(entry.CompletionTokens) * 1000 / float64(*entry.GenerationMS)
+			observation.OutputTPS = &value
+			observation.OutputTPSEstimated = false
+		}
+	}
 	return observation
+}
+
+// IngestNativeLogs is passive: no probes, supplier usage reads or cost refresh.
+// Existing upserts make a replay after a crash safe, including snapshot refresh.
+func (s *Service) IngestNativeLogs(ctx context.Context, logs []downstream.HealthLog) error {
+	if len(logs) > 128 {
+		return errors.New("native health batch exceeds limit")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, err := s.downstream.Get()
+	if err != nil {
+		return err
+	}
+	if !item.Enabled {
+		return nil
+	}
+	if s.now().Sub(s.nativeLastSync) > 30*time.Second {
+		if err := s.SyncTargets(ctx); err != nil {
+			return err
+		}
+		s.nativeLastSync = s.now()
+	}
+	targets, err := s.repo.ListTargets(false)
+	if err != nil {
+		return err
+	}
+	byChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		if target.DownstreamID == item.ID {
+			byChannel[target.DownstreamChannelID] = target
+		}
+	}
+	now := s.now()
+	rows := make([]storage.HealthObservation, 0, len(logs))
+	for _, entry := range logs {
+		if target, ok := byChannel[entry.ChannelID]; ok {
+			rows = append(rows, observationFromDownstream(target, entry, now))
+		}
+	}
+	if _, err := s.repo.UpsertObservations(rows); err != nil {
+		return err
+	}
+	return s.refreshSnapshots(ctx, now)
 }
 
 func classifyFailureOrigin(status int, errorClass string) string {
@@ -318,6 +474,9 @@ func classifyFailureOrigin(status int, errorClass string) string {
 }
 
 func healthRelevantObservation(observation storage.HealthObservation, policy storage.HealthThresholdPolicy) bool {
+	if observation.FailureOrigin == "unknown_outcome" || observation.FailureOrigin == "ignored_outcome" || observation.FailureOrigin == "health_ignored_failure" || observation.FailureOrigin == "probe_unavailable" || observation.FailureOrigin == "probe_key_invalid" {
+		return false
+	}
 	if observation.Success || observation.Source != "downstream" {
 		return true
 	}
@@ -577,6 +736,9 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 				}
 			}
 		}
+		if err := s.refreshSnapshots(ctx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil {
+			return err
+		}
 	}
 	return firstErr
 }
@@ -607,6 +769,8 @@ func (s *Service) applyProbePlans(targets []storage.HealthTarget) ([]storage.Hea
 		target.UpstreamKeyName = plan.UpstreamKeyName
 		target.BackfillModel = plan.Model
 		target.BackfillAPIFormat = plan.APIFormat
+		target.ProbeMaxOutputTokens = plan.MaxOutputTokens
+		target.ProbeReasoningEffort = plan.ReasoningEffort
 		target.BackfillProbeGroup = ""
 		out = append(out, target)
 	}
@@ -637,24 +801,63 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 		return nil, err
 	}
 	due := make([]storage.HealthTarget, 0)
+	deadlines := make(map[uint]time.Time, len(eligible))
+	// Budget physical probe groups, preserving shared-plan deduplication. The
+	// per-group timeout already includes retries; do not multiply it by attempts.
+	waves := (len(groupBackfillProbeTargets(eligible)) + s.activeProbeConcurrency(settings) - 1) / s.activeProbeConcurrency(settings)
 	for _, target := range eligible {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		latestTimes := latest[target.ID]
-		if latestTimes.Downstream != nil && latestTimes.Downstream.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
-			continue
+		nextDue := time.Time{}
+		if latestTimes.Downstream != nil {
+			nextDue = latestTimes.Downstream.Add(time.Duration(target.BackfillDelaySeconds) * time.Second)
 		}
 		state := stateByTarget[target.ID]
 		if state == "" {
 			state = storage.HealthStateUnknown
 		}
 		interval := storage.HealthBackfillIntervalSeconds(settings, state)
-		if latestTimes.Upstream != nil && latestTimes.Upstream.After(now.Add(-time.Duration(interval)*time.Second)) {
+		if latestTimes.Upstream != nil {
+			probeDue := latestTimes.Upstream.Add(time.Duration(interval) * time.Second)
+			if probeDue.After(nextDue) {
+				nextDue = probeDue
+			}
+		}
+		lastEvidence := latestTimes.Upstream
+		if latestTimes.Downstream != nil && (lastEvidence == nil || latestTimes.Downstream.After(*lastEvidence)) {
+			lastEvidence = latestTimes.Downstream
+		}
+		if lastEvidence != nil {
+			deadline := lastEvidence.Add(time.Duration(target.EffectiveThresholds.Unknown.StaleAfterSeconds) * time.Second)
+			deadlines[target.ID] = deadline
+			lead := time.Duration(target.PollIntervalSeconds)*time.Second + time.Duration(waves)*s.activeProbeTimeout(settings)
+			refreshDue := deadline.Add(-lead)
+			if refreshDue.Before(nextDue) {
+				nextDue = refreshDue
+			}
+		}
+		// Insufficient capacity must not cause an unlimited immediate re-probe
+		// loop. Old evidence still expires when the deadline cannot be met.
+		if latestTimes.Upstream != nil {
+			minimumDue := latestTimes.Upstream.Add(time.Duration(storage.HealthBackfillIntervalMin) * time.Second)
+			if nextDue.Before(minimumDue) {
+				nextDue = minimumDue
+			}
+		}
+		if now.Before(nextDue) {
 			continue
 		}
 		due = append(due, target)
 	}
+	sort.SliceStable(due, func(i, j int) bool {
+		left, right := deadlines[due[i].ID], deadlines[due[j].ID]
+		if left.Equal(right) {
+			return due[i].ID < due[j].ID
+		}
+		return left.Before(right)
+	})
 	return due, nil
 }
 
@@ -737,6 +940,7 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 				probeCtx, cancel := context.WithTimeout(ctx, s.activeProbeTimeout(settings))
 				probes, err := s.probeWithRetry(probeCtx, target, connector.HealthProbeRequest{
 					Model: group.key.model, APIFormat: group.key.apiFormat,
+					MaxOutputTokens: target.ProbeMaxOutputTokens, ReasoningEffort: target.ProbeReasoningEffort,
 				})
 				cancel()
 				select {
@@ -800,7 +1004,7 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt b
 	if probe == nil {
 		return nil
 	}
-	collectedAt := time.Now()
+	collectedAt := s.now()
 	startedAt := probe.StartedAt
 	if startedAt.IsZero() {
 		startedAt = collectedAt
@@ -812,7 +1016,7 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt b
 		ProbePlanID:         target.ProbePlanID,
 		DownstreamChannelID: target.DownstreamChannelID, UpstreamChannelID: target.UpstreamChannelID,
 		UpstreamKeyID: target.UpstreamKeyID, ChannelName: target.Name, ModelName: target.BackfillModel,
-		Success: probe.Success, StatusCode: probe.StatusCode, ErrorMessage: strings.TrimSpace(probe.ErrorMessage),
+		Success: probe.Success, StatusCode: probe.StatusCode, ErrorMessage: connector.SanitizeHealthProbeError(probe.ErrorMessage),
 		StartedAt: startedAt, FirstTokenMS: probe.FirstTokenMS, TotalLatencyMS: probe.TotalLatencyMS,
 		OutputDurationMS: probe.OutputDurationMS, PromptTokens: probe.PromptTokens,
 		CompletionTokens: probe.CompletionTokens, ReconcileStatus: "complete",
@@ -821,6 +1025,9 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt b
 	if !observation.Success {
 		observation.ErrorClass = classifyError(observation.StatusCode, observation.ErrorMessage)
 		observation.FailureOrigin = "upstream_probe"
+		if probe.FailureOrigin == "probe_unavailable" || probe.FailureOrigin == "probe_key_invalid" {
+			observation.FailureOrigin = probe.FailureOrigin
+		}
 	}
 	calculateOutputSpeed(&observation)
 	_, err := s.repo.UpsertObservations([]storage.HealthObservation{observation})
@@ -831,7 +1038,7 @@ func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarge
 	attempts := make([]backfillProbeAttempt, 0, probeMaxAttempts)
 	var err error
 	for attempt := 0; attempt < probeMaxAttempts; attempt++ {
-		startedAt := time.Now()
+		startedAt := s.now()
 		result, probeErr := s.upstream.ProbeAPIKey(ctx, target.UpstreamChannelID, target.UpstreamKeyID, request)
 		err = probeErr
 		requestID := fmt.Sprintf(
@@ -848,6 +1055,10 @@ func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarge
 			} else {
 				result.ErrorMessage = "探测未返回结果"
 			}
+		}
+		if errors.Is(err, connector.ErrHealthProbeUnavailable) {
+			result.FailureOrigin = "probe_unavailable"
+			result.ErrorMessage = connector.SanitizeHealthProbeError(err.Error())
 		}
 		attempts = append(attempts, backfillProbeAttempt{requestID: requestID, result: result})
 		if err != nil || result == nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
@@ -872,6 +1083,9 @@ func retryableProbeFailure(result *connector.HealthProbeResult) bool {
 	if result == nil {
 		return false
 	}
+	if result.FailureOrigin == "probe_unavailable" || result.FailureOrigin == "probe_key_invalid" {
+		return false
+	}
 	switch result.StatusCode {
 	case 0, 408, 429, 500, 502, 503, 504:
 		return true
@@ -893,10 +1107,25 @@ func (s *Service) sharedKeyCounts(targets []storage.HealthTarget) (map[[2]int64]
 	return counts, nil
 }
 
-func (s *Service) refreshSnapshots(ctx context.Context, now time.Time) error {
+func (s *Service) refreshSnapshots(ctx context.Context, now time.Time, targetIDs ...uint) error {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
 	targets, err := s.repo.ListTargets(true)
 	if err != nil {
 		return err
+	}
+	if len(targetIDs) > 0 {
+		selected := make(map[uint]bool, len(targetIDs))
+		for _, id := range targetIDs {
+			selected[id] = true
+		}
+		filtered := make([]storage.HealthTarget, 0, len(targetIDs))
+		for _, target := range targets {
+			if selected[target.ID] {
+				filtered = append(filtered, target)
+			}
+		}
+		targets = filtered
 	}
 	settings, err := s.repo.Settings()
 	if err != nil {
@@ -912,12 +1141,21 @@ func (s *Service) refreshSnapshots(ctx context.Context, now time.Time) error {
 	}
 	maxWindow := healthEvidenceWindow(settings.Thresholds)
 	for _, target := range targets {
+		// A passive arrival may have waited behind another refresh. Never
+		// overwrite a newer snapshot using its older captured evaluation time.
+		if previous := previousByTarget[target.ID]; previous != nil && previous.EvaluatedAt.After(now) {
+			now = previous.EvaluatedAt
+		}
 		window := healthEvidenceWindow(target.EffectiveThresholds)
+		if target.ProbePlanID == nil && !target.AutoBackfillEnabled && target.EffectiveThresholds.Unknown.StaleAfterSeconds == 300 {
+			window = max(window, passiveGraceSeconds*time.Second)
+		}
 		if window > maxWindow {
 			maxWindow = window
 		}
 	}
-	queryStart := now.Add(-maxWindow)
+	// Include probes started before the window but completed inside it.
+	queryStart := now.Add(-maxWindow - s.activeProbeTimeout(*settings))
 	observations, err := s.repo.MetricObservations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
 	if err != nil {
 		return err
@@ -929,37 +1167,179 @@ func (s *Service) refreshSnapshots(ctx context.Context, now time.Time) error {
 	if err := s.supplementRecoveryHistory(targets, previousByTarget, byTarget, queryStart); err != nil {
 		return err
 	}
+	var enabledPlans probePlans
+	var planErr, gapErr error
 	for _, target := range targets {
+		if target.ProbePlanID != nil && enabledPlans == nil && planErr == nil {
+			// Recheck the current plan even when the health state is unchanged.
+			enabledPlans, planErr = s.enabledProbePlans()
+		}
 		previous := previousByTarget[target.ID]
-		if previous != nil && previous.PolicyVersion != settings.PolicyVersion {
+		if previous != nil && previous.PolicyVersion != settings.PolicyVersion && previous.PendingReason != staleRecoveryReason {
 			previous.PendingState = ""
 			previous.PendingSince = nil
 			previous.PendingReason = ""
 		}
 		window := time.Duration(target.EffectiveThresholds.EvaluationWindowSeconds) * time.Second
 		start := now.Add(-window)
-		snapshot := evaluateTargetWithPolicy(target, byTarget[target.ID], previous, start, now, target.EffectiveThresholds)
+		snapshot, decisionRows := evaluateTargetWithEvidence(target, byTarget[target.ID], previous, start, now, target.EffectiveThresholds, enabledPlans.active(target))
 		snapshot.PolicyVersion = settings.PolicyVersion
 		transition, err := s.repo.SaveSnapshot(&snapshot)
 		if err != nil {
 			return err
 		}
-		if transition != nil {
-			severity := eventbus.SeverityInfo
-			if transition.ToState == storage.HealthStateOpen {
-				severity = eventbus.SeverityError
-			} else if transition.ToState == storage.HealthStateDegraded || transition.ToState == storage.HealthStateUnknown {
-				severity = eventbus.SeverityWarning
+		if snapshot.State != storage.HealthStateUnknown || planErr == nil {
+			if err := s.checkProbeGap(ctx, target, snapshot, enabledPlans, now); err != nil {
+				gapErr = err
 			}
-			s.publish(ctx, eventbus.Event{
-				Type: "health.channel.state_changed", Source: "health", AggregateType: "downstream_channel",
-				AggregateID: fmt.Sprint(target.DownstreamChannelID), Severity: severity,
-				Summary: fmt.Sprintf("%s 健康状态变为 %s", target.Name, transition.ToState),
-				Data:    map[string]any{"target_id": target.ID, "from": transition.FromState, "to": transition.ToState, "reason": transition.Reason},
-			})
+		}
+		eventType := "health.channel.state_changed"
+		summary := fmt.Sprintf("%s 健康状态变为 %s", target.Name, snapshot.State)
+		if transition == nil {
+			// A retained circuit can switch from waiting for recovery to
+			// confirmed failure without a state change. Do not synthesize a
+			// state transition for strategy consumers or the history table.
+			if previous == nil || previous.State != storage.HealthStateOpen || snapshot.State != storage.HealthStateOpen ||
+				!waitingForRecovery(previous.Reason) || waitingForRecovery(snapshot.Reason) {
+				continue
+			}
+			eventType = "health.channel.fault_confirmed"
+			summary = target.Name + " 熔断期间再次确认故障"
+		}
+		data := map[string]any{"target_id": target.ID, "downstream_id": target.DownstreamID, "upstream_channel_id": target.UpstreamChannelID, "to": snapshot.State, "reason": snapshot.Reason}
+		if transition != nil {
+			data["from"] = transition.FromState
+		}
+		severity := eventbus.SeverityInfo
+		switch snapshot.State {
+		case storage.HealthStateOpen:
+			severity = eventbus.SeverityError
+		case storage.HealthStateDegraded, storage.HealthStateUnknown:
+			severity = eventbus.SeverityWarning
+		}
+		if snapshot.State == storage.HealthStateDegraded || snapshot.State == storage.HealthStateOpen {
+			data["window_sec"] = int(window / time.Second)
+			data["request_count"] = snapshot.RequestCount
+			data["failure_count"] = snapshot.FailureCount
+			if snapshot.Reason == ttftDegradation || snapshot.Reason == probeTTFTDegradation {
+				// The sparse-traffic fallback uses only its three probes.
+				stats := summarizeRelevant(decisionRows)
+				data["request_count"], data["failure_count"] = stats.RequestCount, stats.FailureCount
+				if stats.TTFTP95MS != nil {
+					data["ttft_p95_ms"] = *stats.TTFTP95MS
+				}
+				data["ttft_limit_ms"] = target.EffectiveThresholds.Degraded.TTFTEnterMS
+				data["hold_sec"] = max(minTTFTHold, target.EffectiveThresholds.Degraded.EnterForSeconds)
+				data["ttft_samples"], data["slow_samples"] = ttftCounts(decisionRows, target.EffectiveThresholds.Degraded.TTFTEnterMS)
+			}
+		}
+		s.publish(ctx, eventbus.Event{Type: eventType, Source: "health", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(target.DownstreamChannelID), Severity: severity, Summary: summary, Data: data})
+	}
+	return errors.Join(planErr, gapErr)
+}
+
+func waitingForRecovery(reason string) bool {
+	return reason == "故障冷却中" || reason == "等待连续成功探测"
+}
+
+type probePlans map[uint]bool
+
+func (s *Service) enabledProbePlans() (probePlans, error) {
+	plans, err := s.repo.ListProbePlans()
+	if err != nil {
+		return nil, err
+	}
+	enabled := make(probePlans, len(plans))
+	for _, plan := range plans {
+		enabled[plan.ID] = plan.Enabled
+	}
+	return enabled, nil
+}
+
+func (plans probePlans) active(target storage.HealthTarget) bool {
+	return target.ProbePlanID != nil && plans[*target.ProbePlanID]
+}
+
+type missingProbe struct {
+	planID       uint
+	since        time.Time
+	reported     bool
+	downstreamID uint
+	channelID    int64
+	upstreamID   uint
+}
+
+func (s *Service) cancelPlanGaps(planID uint) {
+	for id, gap := range s.missingProbes {
+		if gap.planID == planID {
+			s.cancelProbeGap(id, gap)
 		}
 	}
+}
+
+func (s *Service) cancelProbeGap(id uint, gap missingProbe) {
+	if gap.reported {
+		target := storage.HealthTarget{ID: id, DownstreamID: gap.downstreamID, DownstreamChannelID: gap.channelID, UpstreamChannelID: gap.upstreamID}
+		if err := s.publishProbeGap(context.Background(), target, false); err != nil {
+			if s.log != nil {
+				s.log.Warn("probe gap cancellation failed", "target_id", id, "err", err)
+			}
+			return // retry on the next snapshot
+		}
+	}
+	delete(s.missingProbes, id)
+}
+
+// Called under snapshotMu. Keep missing data separate from circuit state and
+// revalidate the target, evidence and plan before publishing a single alert.
+func (s *Service) checkProbeGap(ctx context.Context, target storage.HealthTarget, snapshot storage.HealthSnapshot, plans probePlans, now time.Time) error {
+	if s.events == nil {
+		return nil
+	}
+	if s.missingProbes == nil {
+		s.missingProbes = make(map[uint]missingProbe)
+	}
+	gap, tracked := s.missingProbes[target.ID]
+	missing := snapshot.State == storage.HealthStateUnknown && plans.active(target) &&
+		(snapshot.ObservedAt == nil || snapshot.ObservedAt.Before(now.Add(-time.Duration(target.EffectiveThresholds.Unknown.StaleAfterSeconds)*time.Second)))
+	samePlan := target.ProbePlanID != nil && gap.planID == *target.ProbePlanID
+	if tracked && (!missing || !samePlan) {
+		if gap.reported && snapshot.State == storage.HealthStateUnknown {
+			if err := s.publishProbeGap(ctx, target, false); err != nil {
+				return err
+			}
+		}
+		delete(s.missingProbes, target.ID)
+		tracked = false
+	}
+	if !missing {
+		return nil
+	}
+	if !tracked {
+		gap = missingProbe{planID: *target.ProbePlanID, since: now, downstreamID: target.DownstreamID, channelID: target.DownstreamChannelID, upstreamID: target.UpstreamChannelID}
+		s.missingProbes[target.ID] = gap
+	}
+	if gap.reported || now.Sub(gap.since) < probeMissingDelay {
+		return nil
+	}
+	if err := s.publishProbeGap(ctx, target, true); err != nil {
+		return err
+	}
+	gap.reported = true
+	s.missingProbes[target.ID] = gap
 	return nil
+}
+
+func (s *Service) publishProbeGap(ctx context.Context, target storage.HealthTarget, missing bool) error {
+	eventType, summary, severity := "health.channel.probe_resumed", "探测缺失提醒已解除", eventbus.SeverityInfo
+	if missing {
+		eventType, summary, severity = "health.channel.probe_missing", "持续缺少探测数据", eventbus.SeverityWarning
+	}
+	return s.events.Publish(ctx, eventbus.Event{
+		Type: eventType, Source: "health", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(target.DownstreamChannelID),
+		Severity: severity, Summary: target.Name + " " + summary,
+		Data: map[string]any{"target_id": target.ID, "downstream_id": target.DownstreamID, "upstream_channel_id": target.UpstreamChannelID, "to": storage.HealthStateUnknown},
+	})
 }
 
 func (s *Service) supplementRecoveryHistory(
@@ -969,7 +1349,7 @@ func (s *Service) supplementRecoveryHistory(
 	queryStart time.Time,
 ) error {
 	for _, target := range targets {
-		previous := previousByTarget[target.ID]
+		previous := RecoveryBaseline(previousByTarget[target.ID])
 		if previous == nil ||
 			(previous.State != storage.HealthStateOpen && previous.State != storage.HealthStateHalfOpen) ||
 			previous.StateSince.IsZero() || !previous.StateSince.Before(queryStart) {
@@ -1006,6 +1386,11 @@ type healthDecision struct {
 }
 
 func evaluateTargetWithPolicy(target storage.HealthTarget, observations []storage.HealthObservation, previous *storage.HealthSnapshot, start, now time.Time, policy storage.HealthThresholdPolicy) storage.HealthSnapshot {
+	snapshot, _ := evaluateTargetWithEvidence(target, observations, previous, start, now, policy, target.ProbePlanID != nil)
+	return snapshot
+}
+
+func evaluateTargetWithEvidence(target storage.HealthTarget, observations []storage.HealthObservation, previous *storage.HealthSnapshot, start, now time.Time, policy storage.HealthThresholdPolicy, planActive bool) (storage.HealthSnapshot, []storage.HealthObservation) {
 	storage.NormalizeHealthThresholdPolicy(&policy)
 	snapshot := storage.HealthSnapshot{
 		TargetID: target.ID, State: storage.HealthStateUnknown, Reason: "暂无下游请求数据",
@@ -1014,8 +1399,9 @@ func evaluateTargetWithPolicy(target storage.HealthTarget, observations []storag
 	if !target.Enabled || target.RetiredAt != nil || target.RemoteStatus != 1 {
 		snapshot.State = storage.HealthStateManualOff
 		snapshot.Reason = "渠道未启用或已退出当前配置"
-		return snapshot
+		return snapshot, nil
 	}
+	previous = RecoveryBaseline(previous)
 	allDownstream := filterSource(observations, "downstream")
 	allUpstream := filterSource(observations, "upstream")
 	evaluationDownstream := observationsSince(allDownstream, start)
@@ -1041,10 +1427,10 @@ func evaluateTargetWithPolicy(target storage.HealthTarget, observations []storag
 	if len(healthObservations) > 0 {
 		metrics = summarizeRelevant(healthObservations)
 		applyMetrics(&snapshot, metrics)
-		latest := healthObservations[len(healthObservations)-1].StartedAt
+		latest := healthEvidenceTime(healthObservations[len(healthObservations)-1])
 		snapshot.ObservedAt = &latest
 	} else if len(freshHealthObservations) > 0 {
-		latest := freshHealthObservations[len(freshHealthObservations)-1].StartedAt
+		latest := healthEvidenceTime(freshHealthObservations[len(freshHealthObservations)-1])
 		snapshot.ObservedAt = &latest
 	} else if len(allUpstream) > 0 {
 		latest := allUpstream[len(allUpstream)-1].StartedAt
@@ -1060,19 +1446,114 @@ func evaluateTargetWithPolicy(target storage.HealthTarget, observations []storag
 		if strings.TrimSpace(snapshot.Reason) == "" {
 			snapshot.Reason = "暂无新样本，沿用最近状态"
 		}
-		return clearPending(snapshot)
+		return clearPending(snapshot), healthObservations
 	}
 
 	decision := rawHealthDecision(healthObservations, metrics, snapshot.ObservedAt, now, policy)
+	decisionRows := healthObservations
+	// A sparse downstream sample must not hide a persistent slow probe stream.
+	// Never mix the two distributions or supersede an availability failure.
+	if planActive && decision.state == storage.HealthStateHealthy && len(activeProbes) >= slowProbeStreak {
+		samples, _ := ttftCounts(healthObservations, policy.Degraded.TTFTEnterMS)
+		if samples < minTTFTSamples && slowProbeSeries(activeProbes, target.ProbePlanID, freshAfter, policy.Degraded.TTFTEnterMS) {
+			decision = healthDecision{state: storage.HealthStateDegraded, reason: probeTTFTDegradation}
+			decisionRows = activeProbes[len(activeProbes)-slowProbeStreak:]
+		}
+	}
+	if decision.state == storage.HealthStateUnknown && len(freshHealthObservations) == 0 {
+		// A passive target with the inherited five-minute expiry can receive
+		// its next successful five-minute request just after the cutoff. Hold
+		// only an established healthy state, never extend a fault or synthesize
+		// a new sample. Explicit target overrides and probe schedules win.
+		if previous != nil && previous.State == storage.HealthStateHealthy && target.ProbePlanID == nil &&
+			!target.AutoBackfillEnabled && target.ThresholdOverrides == nil && target.StaleAfterSecondsOverride == nil &&
+			policy.Unknown.StaleAfterSeconds == 300 && len(allHealthDownstream) > 0 {
+			last := allHealthDownstream[len(allHealthDownstream)-1]
+			if last.Success && !last.StartedAt.Before(now.Add(-passiveGraceSeconds*time.Second)) &&
+				(len(allActiveProbes) == 0 || !healthEvidenceTime(allActiveProbes[len(allActiveProbes)-1]).After(last.StartedAt)) {
+				snapshot.State, snapshot.StateSince = previous.State, previous.StateSince
+				snapshot.ObservedAt = &last.StartedAt
+				snapshot.Reason = "等待下一次下游请求，暂时沿用健康状态"
+				return clearPending(snapshot), healthObservations
+			}
+		}
+		// Evidence expires even while an old circuit is open or half-open.
+		snapshot.State, snapshot.Reason = decision.state, decision.reason
+		if previous != nil && (previous.State == storage.HealthStateOpen || previous.State == storage.HealthStateHalfOpen) {
+			// Retain the recovery baseline in existing pending fields. Expiry
+			// changes evidence visibility, not the consecutive-success protection.
+			baseline := previous.StateSince
+			snapshot.PendingState, snapshot.PendingSince = storage.HealthStateOpen, &baseline
+			snapshot.PendingReason = staleRecoveryReason
+			return snapshot, healthObservations
+		}
+		return clearPending(snapshot), healthObservations
+	}
+	if previous != nil && (previous.State == storage.HealthStateHealthy || previous.State == storage.HealthStateDegraded) &&
+		decision.state == storage.HealthStateUnknown && metrics.FailureCount > 0 && metrics.SuccessCount == 0 {
+		decision = healthDecision{state: storage.HealthStateDegraded, reason: "出现失败样本，等待故障阈值确认"}
+	}
 	if probeOnly && decision.state == storage.HealthStateHealthy {
 		decision.reason = "主动探测表现正常"
+	}
+	if previous == nil && latencyDecision(decision) {
+		return applyHeldDecision(snapshot, snapshot, decision, max(minTTFTHold, policy.Degraded.EnterForSeconds), now), decisionRows
 	}
 	if previous == nil {
 		snapshot.State = decision.state
 		snapshot.Reason = decision.reason
-		return snapshot
+		return snapshot, healthObservations
 	}
-	return applyHealthTransition(snapshot, *previous, decision, healthObservations, recoveryEvidence, probeOnly, metrics, policy, now)
+	return applyHealthTransition(snapshot, *previous, decision, healthObservations, recoveryEvidence, probeOnly, metrics, policy, now), decisionRows
+}
+
+// RecoveryBaseline retains the fault recovery gate while expired evidence is
+// displayed as unknown. It does not modify the persisted snapshot.
+func RecoveryBaseline(previous *storage.HealthSnapshot) *storage.HealthSnapshot {
+	if previous == nil || previous.State != storage.HealthStateUnknown || previous.PendingState != storage.HealthStateOpen || previous.PendingSince == nil || previous.PendingReason != staleRecoveryReason {
+		return previous
+	}
+	baseline := *previous
+	baseline.State, baseline.StateSince = storage.HealthStateOpen, *previous.PendingSince
+	baseline.PendingState, baseline.PendingSince, baseline.PendingReason = "", nil, ""
+	return &baseline
+}
+
+func latencyDecision(d healthDecision) bool {
+	return d.reason == ttftDegradation || d.reason == probeTTFTDegradation
+}
+
+// Only the latest consecutive successful probes from the current plan count.
+// A failure, missing TTFT, simultaneous retry or fast probe breaks the series.
+func slowProbeSeries(probes []storage.HealthObservation, planID *uint, freshAfter time.Time, limit int64) bool {
+	if planID == nil || len(probes) < slowProbeStreak || healthEvidenceTime(probes[len(probes)-1]).Before(freshAfter) {
+		return false
+	}
+	var last time.Time
+	for _, probe := range probes[len(probes)-slowProbeStreak:] {
+		if !probe.Success || probe.FirstTokenMS == nil || *probe.FirstTokenMS < limit || !healthEvidenceTime(probe).After(last) {
+			return false
+		}
+		if probe.ProbePlanID == nil || *planID != *probe.ProbePlanID {
+			return false
+		}
+		last = healthEvidenceTime(probe)
+	}
+	return true
+}
+
+// Count only measured first tokens, from the same evidence as the P95.
+func ttftCounts(rows []storage.HealthObservation, threshold int64) (samples, slow int) {
+	for _, row := range rows {
+		if row.FirstTokenMS == nil || *row.FirstTokenMS < 0 {
+			continue
+		}
+		samples++
+		if *row.FirstTokenMS >= threshold {
+			slow++
+		}
+	}
+	return samples, slow
 }
 
 func rawHealthDecision(observations []storage.HealthObservation, metrics Metrics, observedAt *time.Time, now time.Time, policy storage.HealthThresholdPolicy) healthDecision {
@@ -1089,9 +1570,6 @@ func rawHealthDecision(observations []storage.HealthObservation, metrics Metrics
 	if observedAt == nil {
 		return healthDecision{state: storage.HealthStateUnknown, reason: "健康数据已过期", immediate: true}
 	}
-	if metrics.RequestCount < policy.Unknown.MinimumSamples {
-		return healthDecision{state: storage.HealthStateUnknown, reason: "有效样本数低于未知状态阈值", immediate: true}
-	}
 	if consecutiveFailuresByClass(observations, "authentication") >= policy.Open.ConsecutiveAuthFailures {
 		return healthDecision{state: storage.HealthStateOpen, reason: "连续鉴权失败达到故障阈值", immediate: true}
 	}
@@ -1100,6 +1578,9 @@ func rawHealthDecision(observations []storage.HealthObservation, metrics Metrics
 	}
 	if consecutiveFailures(observations) >= policy.Open.ConsecutiveFailures {
 		return healthDecision{state: storage.HealthStateOpen, reason: "连续请求失败达到故障阈值"}
+	}
+	if metrics.RequestCount < policy.Unknown.MinimumSamples {
+		return healthDecision{state: storage.HealthStateUnknown, reason: "有效样本数低于未知状态阈值", immediate: true}
 	}
 	if metrics.RequestCount >= policy.Open.MinimumSamples && metrics.ConservativeAvailability != nil &&
 		*metrics.ConservativeAvailability <= policy.Open.AvailabilityEnter {
@@ -1110,7 +1591,9 @@ func rawHealthDecision(observations []storage.HealthObservation, metrics Metrics
 		return healthDecision{state: storage.HealthStateDegraded, reason: "可用率达到降级阈值"}
 	}
 	if metrics.TTFTP95MS != nil && *metrics.TTFTP95MS >= policy.Degraded.TTFTEnterMS {
-		return healthDecision{state: storage.HealthStateDegraded, reason: "首字延迟 P95 达到降级阈值"}
+		if samples, slow := ttftCounts(observations, policy.Degraded.TTFTEnterMS); samples >= minTTFTSamples && slow >= minSlowSamples {
+			return healthDecision{state: storage.HealthStateDegraded, reason: ttftDegradation}
+		}
 	}
 	if metrics.FailureCount > 0 && metrics.SuccessCount == 0 {
 		return healthDecision{state: storage.HealthStateUnknown, reason: "仅有失败样本，尚不足以判定渠道健康", immediate: true}
@@ -1157,7 +1640,7 @@ func applyHealthTransition(snapshot storage.HealthSnapshot, previous storage.Hea
 			snapshot.State, snapshot.Reason = storage.HealthStateHalfOpen, "恢复成功次数不足"
 			return clearPending(snapshot)
 		}
-		if !probeOnly && len(observations) > 0 && !healthyRecoverySatisfied(observations, metrics, policy) {
+		if latencyDecision(decision) || (!probeOnly && len(observations) > 0 && !healthyRecoverySatisfied(observations, metrics, policy)) {
 			snapshot.State, snapshot.Reason = storage.HealthStateDegraded, "恢复后指标仍未达到健康阈值"
 			return clearPending(snapshot)
 		}
@@ -1191,6 +1674,9 @@ func applyHealthTransition(snapshot storage.HealthSnapshot, previous storage.Hea
 			}
 		case storage.HealthStateDegraded:
 			delay = policy.Degraded.EnterForSeconds
+			if latencyDecision(decision) {
+				delay = max(delay, minTTFTHold)
+			}
 		}
 		return applyHeldDecision(snapshot, previous, decision, delay, now)
 	}
@@ -1209,7 +1695,8 @@ func applyHeldDecision(snapshot storage.HealthSnapshot, previous storage.HealthS
 		snapshot.State, snapshot.Reason = decision.state, decision.reason
 		return clearPending(snapshot)
 	}
-	if previous.PendingState == decision.state && previous.PendingSince != nil {
+	if previous.PendingState == decision.state && previous.PendingSince != nil &&
+		(decision.state != storage.HealthStateDegraded || previous.PendingReason == decision.reason) {
 		if now.Sub(*previous.PendingSince) >= time.Duration(delaySeconds)*time.Second {
 			snapshot.State, snapshot.Reason = decision.state, decision.reason
 			return clearPending(snapshot)
@@ -1301,7 +1788,7 @@ func trailingFailures(observations []storage.HealthObservation) int {
 func observationsSince(observations []storage.HealthObservation, start time.Time) []storage.HealthObservation {
 	out := make([]storage.HealthObservation, 0, len(observations))
 	for _, observation := range observations {
-		if !observation.StartedAt.Before(start) {
+		if !healthEvidenceTime(observation).Before(start) {
 			out = append(out, observation)
 		}
 	}
@@ -1317,6 +1804,13 @@ func healthEvidenceWindow(policy storage.HealthThresholdPolicy) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+func healthEvidenceTime(observation storage.HealthObservation) time.Time {
+	if observation.Source == "upstream" && observation.MatchConfidence == "active_probe" && observation.CollectedAt.After(observation.StartedAt) {
+		return observation.CollectedAt
+	}
+	return observation.StartedAt
+}
+
 func filterSource(observations []storage.HealthObservation, source string) []storage.HealthObservation {
 	out := make([]storage.HealthObservation, 0, len(observations))
 	for _, observation := range observations {
@@ -1324,7 +1818,7 @@ func filterSource(observations []storage.HealthObservation, source string) []sto
 			out = append(out, observation)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	sort.SliceStable(out, func(i, j int) bool { return healthEvidenceTime(out[i]).Before(healthEvidenceTime(out[j])) })
 	return out
 }
 
@@ -1336,12 +1830,12 @@ func filterActiveProbes(observations []storage.HealthObservation) []storage.Heal
 			out = append(out, observation)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	sort.SliceStable(out, func(i, j int) bool { return healthEvidenceTime(out[i]).Before(healthEvidenceTime(out[j])) })
 	return out
 }
 
 func preferredHealthEvidence(downstream, probes []storage.HealthObservation, freshAfter time.Time) ([]storage.HealthObservation, bool) {
-	if len(downstream) > 0 && !downstream[len(downstream)-1].StartedAt.Before(freshAfter) {
+	if len(downstream) > 0 && !healthEvidenceTime(downstream[len(downstream)-1]).Before(freshAfter) {
 		return downstream, false
 	}
 	if len(probes) > 0 {

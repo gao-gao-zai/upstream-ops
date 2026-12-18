@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
+import { createSharedQueryFetcher } from "@/lib/shared-query"
 import { useRefreshTick } from "@/lib/refresh-context"
 import type {
   AppVersion,
@@ -27,6 +28,7 @@ import type {
   NotificationChannel,
   NotificationLog,
   NotificationLogPage,
+  NotifyCoordinationStatus,
   RateChangeLog,
   RateChangeLogPage,
   RateGroupView,
@@ -54,42 +56,10 @@ export interface QueryState<T> {
  * 为什么需要：useDashboardSummary() 在 5 个组件里都被调用，没去重的话每次 mount /
  * refresh 都会发 5 个相同请求。开发环境叠加 StrictMode 翻倍后会更夸张。
  */
-const inflight = new Map<string, Promise<unknown>>()
-
-/** Cache 已完成的响应一小段时间，便于同一帧内挂载的多个组件共享结果（即使第一次的 Promise 已经 resolve）。 */
-interface CacheEntry {
-  data: unknown
-  expiresAt: number
-}
-const cache = new Map<string, CacheEntry>()
-const CACHE_TTL_MS = 800
+const fetchShared = createSharedQueryFetcher(apiFetch)
 
 function cacheKey(path: string, tick: number, bump: number) {
   return `${path}#${tick}#${bump}`
-}
-
-function fetchShared<T>(path: string, key: string): Promise<T> {
-  const now = Date.now()
-
-  const cached = cache.get(key)
-  if (cached && cached.expiresAt > now) {
-    return Promise.resolve(cached.data as T)
-  }
-
-  const existing = inflight.get(key) as Promise<T> | undefined
-  if (existing) return existing
-
-  const p = apiFetch<T>(path)
-    .then((d) => {
-      cache.set(key, { data: d, expiresAt: Date.now() + CACHE_TTL_MS })
-      return d
-    })
-    .finally(() => {
-      // 让下一帧（refresh tick++）拉到新的数据，不要永远 hold 住旧 promise
-      inflight.delete(key)
-    })
-  inflight.set(key, p)
-  return p
 }
 
 /**
@@ -415,4 +385,8 @@ export function useCaptchaConfigs(enabled = true) {
 
 export function useSystemConfig() {
   return useApi<SystemConfigResponse>("/settings/config")
+}
+
+export function useNotifyCoordination() {
+  return useApi<NotifyCoordinationStatus>("/notifications/coordination")
 }

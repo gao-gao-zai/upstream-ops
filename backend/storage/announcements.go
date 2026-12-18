@@ -27,6 +27,17 @@ func (r *UpstreamAnnouncements) ListLatest(limit int) ([]UpstreamAnnouncement, e
 }
 
 func (r *UpstreamAnnouncements) ListPage(page, pageSize int) ([]UpstreamAnnouncement, int64, error) {
+	return r.listPage(nil, page, pageSize)
+}
+
+func (r *UpstreamAnnouncements) ListScopedPage(ids []uint, page, pageSize int) ([]UpstreamAnnouncement, int64, error) {
+	if len(ids) == 0 {
+		return []UpstreamAnnouncement{}, 0, nil
+	}
+	return r.listPage(ids, page, pageSize)
+}
+
+func (r *UpstreamAnnouncements) listPage(ids []uint, page, pageSize int) ([]UpstreamAnnouncement, int64, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -34,11 +45,15 @@ func (r *UpstreamAnnouncements) ListPage(page, pageSize int) ([]UpstreamAnnounce
 		pageSize = 20
 	}
 	var total int64
-	if err := r.db.Model(&UpstreamAnnouncement{}).Count(&total).Error; err != nil {
+	q := r.db.Model(&UpstreamAnnouncement{})
+	if ids != nil {
+		q = q.Where("channel_id IN ?", ids)
+	}
+	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	var list []UpstreamAnnouncement
-	if err := r.db.Order(upstreamAnnouncementOrder).
+	if err := q.Order(upstreamAnnouncementOrder).
 		Offset((page - 1) * pageSize).
 		Limit(pageSize).
 		Find(&list).Error; err != nil {

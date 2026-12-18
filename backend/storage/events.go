@@ -57,19 +57,24 @@ type EventConsumerOffset struct {
 func (EventConsumerOffset) TableName() string { return "event_consumer_offsets" }
 
 type EventFilter struct {
+	NativeScope   *NativeReadScope
 	Type          string
 	Source        string
 	AggregateType string
 	AggregateID   string
 	Severity      string
 	Visibility    string
-	TraceID       string
-	CorrelationID string
-	Search        string
-	Start         *time.Time
-	End           *time.Time
-	Page          int
-	PageSize      int
+	// VisibilityAllow 是"可见性白名单"（SQL IN 条件），用于多用户权限过滤：
+	// 非超管只能看到 internal+public，admin 事件（含安全细节）不可见。
+	// 与 Visibility（单值等值过滤）可叠加；空切片表示不过滤。
+	VisibilityAllow []string
+	TraceID         string
+	CorrelationID   string
+	Search          string
+	Start           *time.Time
+	End             *time.Time
+	Page            int
+	PageSize        int
 }
 
 type Events struct{ db *gorm.DB }
@@ -77,19 +82,26 @@ type Events struct{ db *gorm.DB }
 func NewEvents(db *gorm.DB) *Events { return &Events{db: db} }
 
 func (r *Events) ConsumerOffset(consumer string) (uint64, error) {
+	sequence, _, err := r.LoadConsumerOffset(consumer)
+	return sequence, err
+}
+
+// LoadConsumerOffset is ConsumerOffset that also reports whether the consumer
+// saved an offset at all, so a saved 0 is not mistaken for a first start.
+func (r *Events) LoadConsumerOffset(consumer string) (uint64, bool, error) {
 	consumer = strings.TrimSpace(consumer)
 	if consumer == "" {
-		return 0, errors.New("event consumer name is required")
+		return 0, false, errors.New("event consumer name is required")
 	}
 	var offset EventConsumerOffset
 	err := r.db.First(&offset, "consumer = ?", consumer).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return offset.LastSequence, nil
+	return offset.LastSequence, true, nil
 }
 
 // SaveConsumerOffset advances a consumer offset monotonically. A replayed
@@ -181,7 +193,7 @@ func (r *Events) List(filter EventFilter) ([]EventRecord, int64, error) {
 		filter.PageSize = 200
 	}
 
-	query := r.db.Model(&EventRecord{})
+	query := filter.NativeScope.events(r.db.Model(&EventRecord{}))
 	if value := strings.TrimSpace(filter.Type); value != "" {
 		query = query.Where("type = ?", value)
 	}
@@ -199,6 +211,9 @@ func (r *Events) List(filter EventFilter) ([]EventRecord, int64, error) {
 	}
 	if value := strings.TrimSpace(filter.Visibility); value != "" {
 		query = query.Where("visibility = ?", value)
+	}
+	if len(filter.VisibilityAllow) > 0 {
+		query = query.Where("visibility IN ?", filter.VisibilityAllow)
 	}
 	if value := strings.TrimSpace(filter.TraceID); value != "" {
 		query = query.Where("trace_id = ?", value)

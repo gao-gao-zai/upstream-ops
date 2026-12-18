@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/go-resty/resty/v2"
 )
 
@@ -27,6 +28,7 @@ func init() {
 // Client NewAPI connector 实现。
 type Client struct {
 	http *resty.Client
+	now  func() time.Time
 }
 
 func New() *Client {
@@ -34,7 +36,8 @@ func New() *Client {
 		SetTimeout(30*time.Second).
 		SetHeader("User-Agent", "upstream-ops/0.1").
 		SetHeader("Accept", "application/json")
-	return &Client{http: c}
+	c.OnBeforeRequest(func(_ *resty.Client, r *resty.Request) error { return egress.CheckClusterLease(r.Context()) })
+	return &Client{http: c, now: time.Now}
 }
 
 func (c *Client) SetProxy(proxyURL string) {
@@ -268,7 +271,7 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 		status.QuotaPerUnit = 500000
 	}
 
-	now := time.Now()
+	now := connector.CostReportingTime(c.now())
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
 	end := now.Unix()
 	logBody, err := c.getJSON(ctx, site+"/api/log/self/stat?type=0&token_name=&model_name=&start_timestamp="+strconv.FormatInt(start, 10)+"&end_timestamp="+strconv.FormatInt(end, 10)+"&group=", session)
@@ -298,6 +301,7 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 	return &connector.CostResult{
 		TodayCost: connector.ApplyRechargeMultiplier(todayCost, ch.RechargeMultiplier, ch.RechargeMultiplierMode),
 		TotalCost: connector.ApplyRechargeMultiplier(totalCost, ch.RechargeMultiplier, ch.RechargeMultiplierMode),
+		SampledAt: now,
 	}, nil
 }
 
@@ -712,26 +716,83 @@ func (c *Client) CreateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	applyNewAPIAuth(restyReq, session)
 	resp, err := restyReq.Post(strings.TrimRight(ch.SiteURL, "/") + "/api/token/")
 	if err != nil {
-		return nil, fmt.Errorf("newapi create api key http: %w", err)
+		return nil, fmt.Errorf("%w: 创建请求未得到确定响应", connector.ErrAPIKeyCreateUncertain)
 	}
 	if resp.IsError() {
-		return nil, fmt.Errorf("newapi create api key: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+		if resp.StatusCode() >= http.StatusInternalServerError {
+			return nil, fmt.Errorf("%w: HTTP %d", connector.ErrAPIKeyCreateUncertain, resp.StatusCode())
+		}
+		return nil, fmt.Errorf("newapi create api key: HTTP %d", resp.StatusCode())
 	}
-	if err := decodeNewAPIWrite(resp.Body(), "newapi create api key"); err != nil {
-		return nil, err
+	var wrapped newapiResp
+	if json.Unmarshal(resp.Body(), &wrapped) != nil {
+		return nil, fmt.Errorf("%w: 创建响应格式不可识别", connector.ErrAPIKeyCreateUncertain)
 	}
-	return &connector.APIKey{
-		Name:               req.Name,
-		Status:             "active",
-		Group:              req.Group,
-		Quota:              float64(valueOr(req.RemainQuota, 0)),
-		UnlimitedQuota:     valueOr(req.UnlimitedQuota, false),
-		ExpiredTime:        valueOr(req.ExpiredTime, int64(-1)),
-		ModelLimitsEnabled: valueOr(req.ModelLimitsEnabled, false),
-		ModelLimits:        req.ModelLimits,
-		AllowIPs:           req.AllowIPs,
-		CrossGroupRetry:    valueOr(req.CrossGroupRetry, false),
-	}, nil
+	if !wrapped.Success {
+		return nil, errors.New("newapi 创建密钥未成功")
+	}
+	var created newAPIToken
+	if json.Unmarshal(wrapped.Data, &created) == nil && created.ID > 0 {
+		key := created.toConnector()
+		key.Key = ""
+		if key.Name == "" {
+			key.Name = strings.TrimSpace(req.Name)
+		}
+		if created.Status == 0 {
+			key.Status = "active"
+		}
+		if key.Group == "" {
+			key.Group = req.Group
+		}
+		return &key, nil
+	}
+	// Some NewAPI versions acknowledge creation without returning the token ID.
+	// Recover only a unique exact name from a complete result, never create again.
+	var found *connector.APIKey
+	const pageSize = 100
+	for page := 1; page <= 100; page++ {
+		keys, listErr := c.ListAPIKeys(ctx, ch, session, connector.APIKeyQuery{Page: page, PageSize: pageSize, Search: strings.TrimSpace(req.Name)})
+		if listErr != nil || keys == nil {
+			return nil, fmt.Errorf("%w: 无法读取创建后的密钥身份", connector.ErrAPIKeyCreateUncertain)
+		}
+		for _, item := range keys.Items {
+			if item.ID <= 0 || strings.TrimSpace(item.Name) != strings.TrimSpace(req.Name) {
+				continue
+			}
+			if found != nil && found.ID != item.ID {
+				return nil, fmt.Errorf("%w: 同名密钥不唯一", connector.ErrAPIKeyCreateUncertain)
+			}
+			item.Key = ""
+			copy := item
+			found = &copy
+		}
+		if len(keys.Items) == 0 || (keys.Pages > 0 && page >= keys.Pages) || (keys.Total > 0 && int64(page*pageSize) >= keys.Total) {
+			if found == nil {
+				return nil, fmt.Errorf("%w: 尚未找到创建后的密钥", connector.ErrAPIKeyCreateUncertain)
+			}
+			return found, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: 密钥查询超过分页上限", connector.ErrAPIKeyCreateUncertain)
+}
+
+// APIKeyQuotaUnit reads only the public unit metadata. Creation must not silently
+// guess a quota scale or expose management credentials in this request.
+func (c *Client) APIKeyQuotaUnit(ctx context.Context, ch *connector.Channel) (float64, error) {
+	resp, err := c.http.R().SetContext(ctx).Get(strings.TrimRight(ch.SiteURL, "/") + "/api/status")
+	if err != nil || resp.IsError() {
+		return 0, errors.New("无法读取上游额度单位")
+	}
+	var wrapped struct {
+		Success bool `json:"success"`
+		Data    struct {
+			QuotaPerUnit float64 `json:"quota_per_unit"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(resp.Body(), &wrapped) != nil || !wrapped.Success || wrapped.Data.QuotaPerUnit <= 0 || math.IsNaN(wrapped.Data.QuotaPerUnit) || math.IsInf(wrapped.Data.QuotaPerUnit, 0) {
+		return 0, errors.New("上游额度单位缺失或无效")
+	}
+	return wrapped.Data.QuotaPerUnit, nil
 }
 
 func (c *Client) UpdateAPIKey(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, id int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error) {

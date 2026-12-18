@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,15 +44,16 @@ type upstreamUsageSource interface {
 }
 
 type Service struct {
-	repo       *storage.Margins
-	downRepo   *storage.Downstreams
-	downstream downstreamSource
-	channels   *storage.Channels
-	rates      *storage.Rates
-	upstream   upstreamUsageSource
-	log        *slog.Logger
-	events     eventbus.Publisher
-	mu         sync.Mutex
+	repo        *storage.Margins
+	downRepo    *storage.Downstreams
+	downstream  downstreamSource
+	channels    *storage.Channels
+	rates       *storage.Rates
+	upstream    upstreamUsageSource
+	log         *slog.Logger
+	events      eventbus.Publisher
+	mu          sync.Mutex
+	nativeScope *storage.NativeReadScope
 }
 
 func NewService(repo *storage.Margins, downRepo *storage.Downstreams, downstreamSvc downstreamSource, channels *storage.Channels, rates *storage.Rates, upstream upstreamUsageSource, log *slog.Logger) *Service {
@@ -101,6 +103,12 @@ func (s *Service) Collect(ctx context.Context) error {
 			return err
 		}
 		remoteChannels, err := s.downstream.ListChannels(ctx)
+		if s.nativeEnabled() {
+			if err != nil {
+				return err
+			}
+			bindings = nativeCollectionBindings(item.ID, remoteChannels)
+		}
 		if err != nil {
 			s.log.Warn("collect downstream channel routing failed", "err", err)
 		} else {
@@ -115,7 +123,11 @@ func (s *Service) Collect(ctx context.Context) error {
 						groups = []string{channel.Group}
 					}
 					rawGroups, _ := json.Marshal(groups)
-					if err := s.downRepo.UpdateKeyBindingRouting(item.ID, channel.ID, string(rawGroups), channel.Priority, channel.Weight); err != nil {
+					if s.nativeEnabled() {
+						bindings[i].DownstreamGroups = string(rawGroups)
+						bindings[i].DownstreamPriority = channel.Priority
+						bindings[i].DownstreamWeight = channel.Weight
+					} else if err := s.downRepo.UpdateKeyBindingRouting(item.ID, channel.ID, string(rawGroups), channel.Priority, channel.Weight); err != nil {
 						s.log.Warn("save downstream channel routing failed", "channel", channel.Name, "err", err)
 					} else {
 						bindings[i].DownstreamGroups = string(rawGroups)
@@ -125,8 +137,10 @@ func (s *Service) Collect(ctx context.Context) error {
 				}
 			}
 		}
-		if err := s.repo.ReplaceActiveBindingSnapshots(item.ID, bindings, now); err != nil {
-			return err
+		if !s.nativeEnabled() {
+			if err := s.repo.ReplaceActiveBindingSnapshots(item.ID, bindings, now); err != nil {
+				return err
+			}
 		}
 
 		seenChannels := make(map[uint]struct{})
@@ -138,6 +152,9 @@ func (s *Service) Collect(ctx context.Context) error {
 			usage, err := s.upstream.GetMarginUsage(ctx, channel.ID, connector.MarginUsageQuery{Start: now.Add(-time.Minute), End: now, KeyID: binding.UpstreamKeyID})
 			if err != nil {
 				s.log.Warn("collect margin key usage failed", "channel", channel.Name, "key", binding.UpstreamKeyName, "err", err)
+				continue
+			}
+			if usage == nil {
 				continue
 			}
 			if usage.CumulativeUsage != nil {
@@ -232,9 +249,23 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 	if err != nil {
 		return err
 	}
+	if s.nativeEnabled() {
+		// Facts are hourly. Read complete historical buckets so a partial
+		// requested window cannot replace the rest of an already settled hour.
+		start = start.In(shanghai).Truncate(time.Hour)
+		if rounded := end.In(shanghai).Truncate(time.Hour); !rounded.Equal(end) {
+			end = rounded.Add(time.Hour)
+			if now := time.Now(); end.After(now) {
+				end = now
+			}
+		}
+	}
 	logs, err := s.downstream.MarginLogs(ctx, start, end)
 	if err != nil {
 		return err
+	}
+	if s.nativeEnabled() {
+		return s.settleNative(ctx, item, pricing, logs, start, end, backfill)
 	}
 	bindings, err := s.downRepo.ListKeyBindings(item.ID)
 	if err != nil {
@@ -475,6 +506,11 @@ func (s *Service) Summary(ctx context.Context, start, end time.Time) (*Summary, 
 	return &Summary{MarginAggregate: storage.MarginAggregateFromRow(row), Start: start, End: end}, nil
 }
 
+func (s *Service) ReadScoped(scope storage.NativeReadScope) *Service {
+	return &Service{repo: s.repo.WithNativeReadScope(scope), downRepo: s.downRepo,
+		downstream: s.downstream, channels: s.channels, rates: s.rates, upstream: s.upstream, log: s.log, nativeScope: scope.Copy()}
+}
+
 type marginRouteCandidate struct {
 	downGroup string
 	priority  int
@@ -499,8 +535,31 @@ func (s *Service) marginEstimateContext(downstreamID uint) (*marginEstimateConte
 	if err != nil {
 		return nil, err
 	}
+	if s.nativeEnabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		channels, err := s.downstream.ListChannels(ctx)
+		if err != nil {
+			return nil, err
+		}
+		bindings = nil
+		for _, channel := range channels {
+			if channel.Status == 1 && channel.Binding != nil {
+				binding := *channel.Binding
+				rawGroups, _ := json.Marshal(channel.Groups)
+				binding.DownstreamGroups = string(rawGroups)
+				binding.DownstreamPriority, binding.DownstreamWeight = channel.Priority, channel.Weight
+				bindings = append(bindings, binding)
+			}
+		}
+	}
 	if len(bindings) == 0 {
 		return nil, nil
+	}
+	if s.nativeScope != nil {
+		bindings = slices.DeleteFunc(bindings, func(binding storage.DownstreamKeyBinding) bool {
+			return !s.nativeScope.CanReadBinding(binding.DownstreamID, binding.DownstreamChannelID, binding.UpstreamChannelID)
+		})
 	}
 	downstreamRatios := map[string]float64{}
 	_ = json.Unmarshal([]byte(pricingSnapshot.GroupRatiosJSON), &downstreamRatios)

@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,7 +14,8 @@ import (
 // Cipher 对敏感字段做对称加密。主密钥通过 APP_SECRET 环境变量配置，长度任意，
 // 内部统一 sha256 衍生 32 字节 AES key。
 type Cipher struct {
-	aead cipher.AEAD
+	aead           cipher.AEAD
+	fingerprintKey [32]byte
 }
 
 func NewCipher(key string) (*Cipher, error) {
@@ -29,8 +31,16 @@ func NewCipher(key string) (*Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cipher{aead: aead}, nil
+	derivation := hmac.New(sha256.New, sum[:])
+	_, _ = derivation.Write([]byte("upstreamops/native-key-association/v1"))
+	var fingerprintKey [32]byte
+	copy(fingerprintKey[:], derivation.Sum(nil))
+	return &Cipher{aead: aead, fingerprintKey: fingerprintKey}, nil
 }
+
+// NativeFingerprintKey is purpose separated from encryption and authentication.
+// Its only transport is the private host socket; never expose it to an API/UI.
+func (c *Cipher) NativeFingerprintKey() [32]byte { return c.fingerprintKey }
 
 func (c *Cipher) Encrypt(plain string) (string, error) {
 	if plain == "" {

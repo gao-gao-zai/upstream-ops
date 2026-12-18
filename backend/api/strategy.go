@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	strategyservice "github.com/bejix/upstream-ops/backend/strategy"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -15,11 +16,20 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 	if d.StrategySvc == nil {
 		return
 	}
+	registerNativeStrategy(g, d)
 	g.GET("/strategy/overview", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		value, err := d.StrategySvc.Overview()
+		if value != nil {
+			nativeAutomationForPrincipal(c, value.NativeAutomation)
+			nativeAutomationForPrincipal(c, value.NativePricingAutomation, true)
+			p := authz.FromContext(c)
+			value.NativePricingAllowed = value.NativePricingReady && p != nil && p.NativeProvider == "newapi" && p.IsSuperAdmin && p.Can(authz.PermStrategyExecute) && p.Can(authz.PermDownstreamManage)
+		}
 		strategyResponse(c, value, err)
 	})
 	g.GET("/strategy/policy", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		value, err := d.StrategySvc.Policy()
 		strategyResponse(c, value, err)
 	})
@@ -45,11 +55,13 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": value})
 	})
 	g.GET("/strategy/plans", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 		value, err := d.StrategySvc.ListPlans(limit)
 		strategyResponse(c, value, err)
 	})
 	g.GET("/strategy/plans/:id", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		id, ok := strategyID(c)
 		if !ok {
 			return
@@ -66,7 +78,8 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 			Actor string `json:"actor"`
 		}
 		_ = c.ShouldBindJSON(&input)
-		value, err := d.StrategySvc.Approve(id, strings.TrimSpace(input.Actor))
+		// Actor 一律取会话身份；body 里的 actor 仅作兼容忽略，防伪造。
+		value, err := d.StrategySvc.Approve(id, sessionActor(c))
 		strategyResponse(c, value, err)
 	})
 	g.POST("/strategy/plans/:id/reject", func(c *gin.Context) {
@@ -93,7 +106,7 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 			Actor string `json:"actor"`
 		}
 		_ = c.ShouldBindJSON(&input)
-		value, err := d.StrategySvc.Execute(c.Request.Context(), id, strings.TrimSpace(input.Actor))
+		value, err := d.StrategySvc.Execute(c.Request.Context(), id, sessionActor(c))
 		if err != nil {
 			fail(c, http.StatusConflict, err)
 			return
@@ -114,7 +127,7 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 			Actor string `json:"actor"`
 		}
 		_ = c.ShouldBindJSON(&input)
-		value, err := d.StrategySvc.ExecuteAction(c.Request.Context(), id, uint(actionValue), strings.TrimSpace(input.Actor))
+		value, err := d.StrategySvc.ExecuteAction(c.Request.Context(), id, uint(actionValue), sessionActor(c))
 		if err != nil {
 			fail(c, http.StatusConflict, err)
 			return
@@ -143,7 +156,7 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 			c.Request.Context(),
 			id,
 			uint(actionValue),
-			strings.TrimSpace(input.Actor),
+			sessionActor(c),
 			strings.TrimSpace(input.Reason),
 		)
 		if err != nil {
@@ -153,11 +166,13 @@ func registerStrategy(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": value})
 	})
 	g.GET("/strategy/executions", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 		value, err := d.StrategySvc.ListExecutions(limit)
 		strategyResponse(c, value, err)
 	})
 	g.GET("/strategy/executions/:id", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		id, ok := strategyID(c)
 		if !ok {
 			return
@@ -174,6 +189,16 @@ func strategyID(c *gin.Context) (uint, bool) {
 		return 0, false
 	}
 	return uint(value), true
+}
+
+// sessionActor 从已认证 Principal 派生操作人。策略执行审计依赖它，
+// 绝不能信任请求体里的 actor 字段（可伪造）。鉴权关闭时是匿名超管
+// （"anonymous"），与旧行为一致。
+func sessionActor(c *gin.Context) string {
+	if principal := authz.FromContext(c); principal != nil {
+		return principal.Username
+	}
+	return "anonymous"
 }
 
 func strategyResponse(c *gin.Context, value any, err error) {

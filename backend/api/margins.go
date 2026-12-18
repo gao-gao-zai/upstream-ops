@@ -26,6 +26,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		return
 	}
 	g.GET("/downstream/margins/summary", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		start, end, ok := marginRange(c)
 		if !ok {
 			return
@@ -34,6 +35,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		marginResponse(c, result, err)
 	})
 	g.GET("/downstream/margins/trend", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		start, end, ok := marginRange(c)
 		if !ok {
 			return
@@ -47,6 +49,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		marginResponse(c, result, err)
 	})
 	g.GET("/downstream/margins/breakdown", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		start, end, ok := marginRange(c)
 		if !ok {
 			return
@@ -62,6 +65,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		marginResponse(c, result, err)
 	})
 	g.GET("/downstream/margins/detail", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		start, end, ok := marginRange(c)
 		if !ok {
 			return
@@ -97,6 +101,7 @@ func registerMargins(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"reconciled": true, "start": start, "end": end}})
 	})
 	g.GET("/downstream/margins/jobs", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		result, err := d.MarginSvc.Jobs()
 		marginResponse(c, result, err)
 	})

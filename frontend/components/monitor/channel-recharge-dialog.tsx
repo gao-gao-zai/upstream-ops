@@ -1,7 +1,10 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
-import QRCode from "qrcode"
+import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useTranslation } from "react-i18next"
+import { rechargeI18n } from "@/lib/i18n"
+import { CatfkRecharge } from "@/components/monitor/catfk-recharge"
+import { RechargeQRCode } from "@/components/monitor/recharge-qr-code"
 import {
   Dialog,
   DialogContent,
@@ -40,7 +43,7 @@ interface ChannelRechargeDialogProps {
   channel: Channel | null
 }
 
-type ActiveTab = "recharge" | "subscription"
+type ActiveTab = "recharge" | "subscription" | "catfk"
 
 function openFormInNewTab(action: string, fields: Record<string, string>) {
   const form = document.createElement("form")
@@ -213,6 +216,8 @@ export function ChannelRechargeDialog({
   onOpenChange,
   channel,
 }: ChannelRechargeDialogProps) {
+  const { t } = useTranslation(undefined, { i18n: rechargeI18n })
+  const catfkEnabled = !!channel?.catfk_url
   const isMobile = useIsMobile()
   const subscriptionEnabled = channel?.type === "sub2api" && !!channel?.subscription_enabled
   const channelID = channel?.id ?? null
@@ -233,12 +238,11 @@ export function ChannelRechargeDialog({
   const [subscriptionMethod, setSubscriptionMethod] = useState<SubscriptionPaymentMethod | "">("")
   const [launch, setLaunch] = useState<ChannelRechargeLaunch | ChannelSubscriptionLaunch | null>(null)
   const [launchMethod, setLaunchMethod] = useState("")
-  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
     if (!open || channelID == null) return
     let cancelled = false
-    setActiveTab("recharge")
+    setActiveTab(catfkEnabled ? "catfk" : "recharge")
     setLoading(true)
     setSubLoading(false)
     setUsageLoading(false)
@@ -277,7 +281,7 @@ export function ChannelRechargeDialog({
     return () => {
       cancelled = true
     }
-  }, [open, channelID])
+  }, [open, channelID, catfkEnabled])
 
   useEffect(() => {
     if (!open || channelID == null || !subscriptionEnabled || activeTab !== "subscription") {
@@ -325,16 +329,6 @@ export function ChannelRechargeDialog({
       cancelled = true
     }
   }, [open, channelID, subscriptionEnabled, activeTab, subscriptionReloadTick])
-
-  useEffect(() => {
-    if (!launch || launch.mode !== "qrcode" || !launch.qr_code || !qrCanvasRef.current) {
-      return
-    }
-    void QRCode.toCanvas(qrCanvasRef.current, launch.qr_code, {
-      width: 220,
-      margin: 1,
-    })
-  }, [launch])
 
   const parsedAmount = Number(amount)
   const selectedMethod = useMemo(
@@ -756,7 +750,7 @@ export function ChannelRechargeDialog({
           <div className="space-y-3">
             <div className="rounded-lg border border-border bg-muted/20 p-4">
               <div className="flex justify-center">
-                <canvas ref={qrCanvasRef} className="rounded bg-white p-2" />
+                <RechargeQRCode value={launch.qr_code || ""} label={t('Payment QR code')} />
               </div>
               <p className="mt-3 text-center text-sm text-foreground">
                 请使用{paymentMethodLabel(launchMethod)}扫码支付
@@ -787,7 +781,7 @@ export function ChannelRechargeDialog({
               </Button>
             </DialogFooter>
           </div>
-        ) : subscriptionEnabled ? (
+        ) : subscriptionEnabled || catfkEnabled ? (
           <Tabs
             value={activeTab}
             onValueChange={(value) => {
@@ -796,9 +790,10 @@ export function ChannelRechargeDialog({
             }}
             className="gap-4"
           >
-            <TabsList className="grid w-full grid-cols-2">
+            <TabsList className={cn("grid w-full", subscriptionEnabled && catfkEnabled ? "grid-cols-3" : "grid-cols-2")}>
               <TabsTrigger value="recharge">充值</TabsTrigger>
-              <TabsTrigger value="subscription">订阅</TabsTrigger>
+              {subscriptionEnabled ? <TabsTrigger value="subscription">订阅</TabsTrigger> : null}
+              {catfkEnabled ? <TabsTrigger value="catfk">{t('Catfk recharge')}</TabsTrigger> : null}
             </TabsList>
             <TabsContent value="recharge" className="mt-0">
               {renderRechargeForm()}
@@ -806,6 +801,9 @@ export function ChannelRechargeDialog({
             <TabsContent value="subscription" className="mt-0">
               {renderSubscriptionForm()}
             </TabsContent>
+            {catfkEnabled && channel ? <TabsContent value="catfk" className="mt-0">
+              <CatfkRecharge key={channel.id} channel={channel} active={open && activeTab === 'catfk'} />
+            </TabsContent> : null}
           </Tabs>
         ) : (
           renderRechargeForm()

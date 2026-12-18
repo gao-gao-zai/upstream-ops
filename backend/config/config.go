@@ -1,11 +1,16 @@
 package config
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
@@ -146,7 +151,7 @@ type RetentionConfig struct {
 	HealthObservationsDays int    `mapstructure:"healthObservationsDays" yaml:"healthObservationsDays" json:"healthObservationsDays"`
 }
 
-// NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
+// NotificationsConfig 通知去抖与跨系统协调策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
 //
 //   - BatchRateChanges：同次扫描中将多个分组的变化合并成 1 条消息，避免上游一次大调价
 //     瞬间发出 30+ 条通知刷屏。默认 true。
@@ -157,16 +162,64 @@ type RetentionConfig struct {
 //     notification_cooldowns 表，跨重启生效。
 //   - SendMaxAttempts：单条通知发送失败时最多尝试次数（含首次）。
 //     1 = 不重试。重试采用指数退避：1s / 2s / 4s …，上限 30s。
+//   - DelegatedEvents：委托给 NewAPI 通知桥接管的事件类型（仅允许双方重合事件：
+//     balance_low / login_failed / monitor_failed）。仅在 NewAPI 通知桥实际启用时
+//     抑制 Ops 自带通知渠道，避免重复推送且防止桥未开启时漏报。
 type NotificationsConfig struct {
-	BatchRateChanges                         bool    `mapstructure:"batchRateChanges" yaml:"batchRateChanges" json:"batchRateChanges"`
-	MinChangePct                             float64 `mapstructure:"minChangePct" yaml:"minChangePct" json:"minChangePct"`
-	BalanceLowCooldownMinutes                int     `mapstructure:"balanceLowCooldownMinutes" yaml:"balanceLowCooldownMinutes" json:"balanceLowCooldownMinutes"`
-	SubscriptionDailyRemainingThresholdPct   float64 `mapstructure:"subscriptionDailyRemainingThresholdPct" yaml:"subscriptionDailyRemainingThresholdPct" json:"subscriptionDailyRemainingThresholdPct"`
-	SubscriptionWeeklyRemainingThresholdPct  float64 `mapstructure:"subscriptionWeeklyRemainingThresholdPct" yaml:"subscriptionWeeklyRemainingThresholdPct" json:"subscriptionWeeklyRemainingThresholdPct"`
-	SubscriptionMonthlyRemainingThresholdPct float64 `mapstructure:"subscriptionMonthlyRemainingThresholdPct" yaml:"subscriptionMonthlyRemainingThresholdPct" json:"subscriptionMonthlyRemainingThresholdPct"`
-	SubscriptionExpiryThresholdHours         int     `mapstructure:"subscriptionExpiryThresholdHours" yaml:"subscriptionExpiryThresholdHours" json:"subscriptionExpiryThresholdHours"`
-	SubscriptionAlertCooldownMinutes         int     `mapstructure:"subscriptionAlertCooldownMinutes" yaml:"subscriptionAlertCooldownMinutes" json:"subscriptionAlertCooldownMinutes"`
-	SendMaxAttempts                          int     `mapstructure:"sendMaxAttempts" yaml:"sendMaxAttempts" json:"sendMaxAttempts"`
+	BatchRateChanges                         bool     `mapstructure:"batchRateChanges" yaml:"batchRateChanges" json:"batchRateChanges"`
+	MinChangePct                             float64  `mapstructure:"minChangePct" yaml:"minChangePct" json:"minChangePct"`
+	BalanceLowCooldownMinutes                int      `mapstructure:"balanceLowCooldownMinutes" yaml:"balanceLowCooldownMinutes" json:"balanceLowCooldownMinutes"`
+	SubscriptionDailyRemainingThresholdPct   float64  `mapstructure:"subscriptionDailyRemainingThresholdPct" yaml:"subscriptionDailyRemainingThresholdPct" json:"subscriptionDailyRemainingThresholdPct"`
+	SubscriptionWeeklyRemainingThresholdPct  float64  `mapstructure:"subscriptionWeeklyRemainingThresholdPct" yaml:"subscriptionWeeklyRemainingThresholdPct" json:"subscriptionWeeklyRemainingThresholdPct"`
+	SubscriptionMonthlyRemainingThresholdPct float64  `mapstructure:"subscriptionMonthlyRemainingThresholdPct" yaml:"subscriptionMonthlyRemainingThresholdPct" json:"subscriptionMonthlyRemainingThresholdPct"`
+	SubscriptionExpiryThresholdHours         int      `mapstructure:"subscriptionExpiryThresholdHours" yaml:"subscriptionExpiryThresholdHours" json:"subscriptionExpiryThresholdHours"`
+	SubscriptionAlertCooldownMinutes         int      `mapstructure:"subscriptionAlertCooldownMinutes" yaml:"subscriptionAlertCooldownMinutes" json:"subscriptionAlertCooldownMinutes"`
+	SendMaxAttempts                          int      `mapstructure:"sendMaxAttempts" yaml:"sendMaxAttempts" json:"sendMaxAttempts"`
+	DelegatedEvents                          []string `mapstructure:"delegatedEvents" yaml:"delegatedEvents" json:"delegatedEvents"`
+}
+
+// DelegatableNotificationEvents 是允许委托给 NewAPI 通知桥的闭合事件白名单。
+// 仅包含 Ops 自带通知与 NewAPI nativenotify 通知桥双向覆盖的事件，防止误委托导致漏报。
+var DelegatableNotificationEvents = []string{
+	string(storage.EventBalanceLow),
+	string(storage.EventLoginFailed),
+	string(storage.EventMonitorFailed),
+}
+
+// NormalizeDelegatedEvents 返回去重并按白名单顺序规整后的合法事件，以及所有不在白名单中的项。
+func NormalizeDelegatedEvents(events []string) (valid []string, invalid []string) {
+	seen := make(map[string]struct{}, len(events))
+	invalidSeen := make(map[string]struct{})
+	for _, raw := range events {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if slices.Contains(DelegatableNotificationEvents, item) {
+			seen[item] = struct{}{}
+			continue
+		}
+		if _, dup := invalidSeen[item]; !dup {
+			invalidSeen[item] = struct{}{}
+			invalid = append(invalid, item)
+		}
+	}
+	valid = make([]string, 0, len(seen))
+	for _, allowed := range DelegatableNotificationEvents {
+		if _, ok := seen[allowed]; ok {
+			valid = append(valid, allowed)
+		}
+	}
+	return valid, invalid
+}
+
+// ValidateDelegatedEvents 校验并规整委托事件列表；遇到未知或不可委托事件返回错误。
+func ValidateDelegatedEvents(events []string) ([]string, error) {
+	valid, invalid := NormalizeDelegatedEvents(events)
+	if len(invalid) > 0 {
+		return nil, fmt.Errorf("unsupported delegated notification events: %s", strings.Join(invalid, ", "))
+	}
+	return valid, nil
 }
 
 type ProxyConfig struct {
@@ -287,24 +340,102 @@ func load(path string, withEnv bool) (*Config, string, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, "", fmt.Errorf("unmarshal config: %w", err)
 	}
+	if err := managedSecrets(cfg, false); err != nil {
+		return nil, "", err
+	}
 	cfg.Upstream = cfg.Upstream.WithDefaults()
 	cfg.Display = cfg.Display.WithDefaults()
+	cfg.Notifications.DelegatedEvents, _ = NormalizeDelegatedEvents(cfg.Notifications.DelegatedEvents)
 	return cfg, v.ConfigFileUsed(), nil
 }
 
 func Save(path string, cfg *Config) error {
+	if err := egress.CheckClusterLease(context.Background()); err != nil {
+		return err
+	}
 	if path == "" {
 		return fmt.Errorf("config path is empty")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
-	body, err := yaml.Marshal(cfg)
+	saved := *cfg
+	if err := managedSecrets(&saved, true); err != nil {
+		return err
+	}
+	body, err := yaml.Marshal(&saved)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	mode := os.FileMode(0o644)
+	if os.Getenv("MANAGED_MODE") == "true" {
+		mode = 0o600
+	}
+	// Atomic replacement also prevents a failover candidate from reading a
+	// partially written configuration on the shared configuration volume.
+	file, err := os.CreateTemp(filepath.Dir(path), ".upstreamops-config-*")
+	if err != nil {
+		return fmt.Errorf("create config: %w", err)
+	}
+	defer os.Remove(file.Name())
+	if err := file.Chmod(mode); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("restrict config permissions: %w", err)
+	}
+	_, writeErr := file.Write(body)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return fmt.Errorf("write config: %w", err)
+	}
+	if err := egress.CheckClusterLease(context.Background()); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("replace config: %w", err)
+	}
+	return nil
+}
+
+// The gateway supplies the master key through the environment. Keep secrets
+// encrypted when settings are saved; never persist that key beside ciphertext.
+// Standalone UpstreamOps retains its original configuration behavior.
+func managedSecrets(cfg *Config, encrypt bool) error {
+	if os.Getenv("MANAGED_MODE") != "true" {
+		return nil
+	}
+	key := os.Getenv("APP_SECRET")
+	if key == "" {
+		return fmt.Errorf("managed mode requires APP_SECRET in the environment")
+	}
+	cipher, err := crypto.NewCipher(key)
+	if err != nil {
+		return fmt.Errorf("initialize managed configuration encryption: %w", err)
+	}
+	const prefix = "enc:v1:"
+	fields := []*string{&cfg.Auth.Password, &cfg.Auth.TokenSecret, &cfg.Database.Password, &cfg.Proxy.Password}
+	for _, value := range fields {
+		if *value == "" {
+			continue
+		}
+		if encrypt {
+			encoded, err := cipher.Encrypt(*value)
+			if err != nil {
+				return fmt.Errorf("encrypt managed configuration secret: %w", err)
+			}
+			*value = prefix + encoded
+		} else if strings.HasPrefix(*value, prefix) {
+			decoded, err := cipher.Decrypt(strings.TrimPrefix(*value, prefix))
+			if err != nil {
+				return fmt.Errorf("decrypt managed configuration secret: %w", err)
+			}
+			*value = decoded
+		}
+	}
+	if encrypt {
+		cfg.Security.AppSecret = ""
+	} else {
+		cfg.Security.AppSecret = key
 	}
 	return nil
 }
@@ -402,6 +533,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("notifications.subscriptionExpiryThresholdHours", 0)
 	v.SetDefault("notifications.subscriptionAlertCooldownMinutes", 1440)
 	v.SetDefault("notifications.sendMaxAttempts", 3)
+	v.SetDefault("notifications.delegatedEvents", []string{})
 
 	v.SetDefault("proxy.protocol", "http")
 	v.SetDefault("proxy.port", 0)

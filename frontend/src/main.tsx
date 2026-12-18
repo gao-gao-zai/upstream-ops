@@ -8,6 +8,7 @@ import { AuthProvider } from '@/lib/auth-context'
 import { RefreshProvider } from '@/lib/refresh-context'
 import { AddChannelProvider } from '@/lib/add-channel-context'
 import { AuthGate } from '@/components/auth/auth-gate'
+import { RequirePermission, RequireAnyPermission } from '@/components/auth/require-permission'
 import { AppShell } from '@/components/app-shell'
 import { Toaster } from '@/components/ui/sonner'
 import DashboardPage from '@/app/page'
@@ -26,18 +27,53 @@ createRoot(document.getElementById('root')!).render(
       <AuthProvider>
         <AuthGate>
           <RefreshProvider>
-            <BrowserRouter>
+            <BrowserRouter basename={import.meta.env.BASE_URL}>
               <AddChannelProvider>
                 <Routes>
                   <Route element={<AppShell />}>
                     <Route index element={<DashboardPage />} />
                     <Route path="captcha" element={<CaptchaPage />} />
                     <Route path="notifications" element={<NotificationsPage />} />
-                    <Route path="settings" element={<SettingsPage />} />
-                    <Route path="downstream" element={<DownstreamPage />} />
-                    <Route path="strategy" element={<StrategyPage />} />
-                    <Route path="events" element={<EventsPage />} />
-                    <Route path="health" element={<HealthPage />} />
+                    <Route
+                      path="settings"
+                      element={
+                        <RequireAnyPermission perms={['settings:read', 'users:read', 'roles:read', 'audit:read']}>
+                          <SettingsPage />
+                        </RequireAnyPermission>
+                      }
+                    />
+                    <Route
+                      path="downstream"
+                      element={
+                        <RequirePermission perm="downstream:read">
+                          <DownstreamPage />
+                        </RequirePermission>
+                      }
+                    />
+                    <Route
+                      path="strategy"
+                      element={
+                        <RequirePermission perm="strategy:read">
+                          <StrategyPage />
+                        </RequirePermission>
+                      }
+                    />
+                    <Route
+                      path="events"
+                      element={
+                        <RequirePermission perm="events:read">
+                          <EventsPage />
+                        </RequirePermission>
+                      }
+                    />
+                    <Route
+                      path="health"
+                      element={
+                        <RequirePermission perm="health:read">
+                          <HealthPage />
+                        </RequirePermission>
+                      }
+                    />
                   </Route>
                 </Routes>
               </AddChannelProvider>

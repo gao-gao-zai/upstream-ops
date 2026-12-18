@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -32,6 +33,25 @@ import (
 // cg NATPrefix 运营商级 NAT（100.64.0.0/10）。IsPrivate 不覆盖该段，
 // 但它绝不该是出站目标。
 var cgNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+var clusterLeaseCheck atomic.Pointer[func(context.Context) error]
+
+// SetClusterLeaseCheck is installed before services start in a managed cluster.
+// Standalone deployments retain their original transport behavior.
+func SetClusterLeaseCheck(check func(context.Context) error) {
+	if check == nil {
+		clusterLeaseCheck.Store(nil)
+		return
+	}
+	clusterLeaseCheck.Store(&check)
+}
+
+func CheckClusterLease(ctx context.Context) error {
+	if check := clusterLeaseCheck.Load(); check != nil {
+		return (*check)(ctx)
+	}
+	return nil
+}
 
 // blockedIP 判定是否为禁止出站的目标地址。
 // 覆盖云元数据（169.254.169.254 属 link-local）、环回、RFC1918/ULA、
@@ -191,6 +211,9 @@ type Transport struct {
 }
 
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := CheckClusterLease(req.Context()); err != nil {
+		return nil, err
+	}
 	if t.G != nil {
 		if err := t.G.CheckTarget(req.Context(), req.URL.Hostname()); err != nil {
 			return nil, err

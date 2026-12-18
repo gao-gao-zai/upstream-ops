@@ -634,7 +634,8 @@ func TestDashboardCostTrend(t *testing.T) {
 		t.Fatalf("create channel2: %v", err)
 	}
 
-	now := time.Now()
+	// The trend groups by Shanghai day, independently of the test host timezone.
+	now := time.Now().In(time.FixedZone("Asia/Shanghai", 8*60*60))
 	day0 := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	day1 := day0.AddDate(0, 0, -1)
 	if err := rates.AppendCost(&storage.CostSnapshot{ChannelID: 1, TodayCost: 1.2, SampledAt: day1.Add(10 * time.Hour)}); err != nil {
@@ -766,7 +767,7 @@ func TestSyncAllChannelsHonorsConfiguredConcurrency(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	runtime := runtimeconfig.New(
-		"", "", nil, nil, nil, nil, nil,
+		"", "", nil, nil, nil, nil, nil, nil,
 		config.ProxyConfig{}, config.UpstreamConfig{}, nil,
 	)
 	runtime.SetSchedulerConfig(config.SchedulerConfig{Concurrency: 2})
@@ -853,6 +854,8 @@ func syncSubscriptionAlertTest(t *testing.T, path string) {
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"access_token":"token","expires_in":3600}}`))
 		case "/api/v1/auth/me":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":10}}`))
+		case "/api/v1/usage/stats":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":1}}`))
 		case "/api/v1/usage/dashboard/stats":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":1,"total_actual_cost":2}}`))
 		case "/api/v1/subscriptions/progress":

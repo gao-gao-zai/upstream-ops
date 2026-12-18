@@ -25,10 +25,24 @@ func (r *MonitorLogs) Append(l *MonitorLog) error {
 
 // List 倒序拉取监控日志。channelID 为 0 表示不过滤。
 func (r *MonitorLogs) List(channelID uint, limit int) ([]MonitorLog, error) {
+	return r.list(nil, channelID, limit)
+}
+
+func (r *MonitorLogs) ListScoped(ids []uint, channelID uint, limit int) ([]MonitorLog, error) {
+	if len(ids) == 0 {
+		return []MonitorLog{}, nil
+	}
+	return r.list(ids, channelID, limit)
+}
+
+func (r *MonitorLogs) list(ids []uint, channelID uint, limit int) ([]MonitorLog, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	q := r.db.Order("started_at DESC").Limit(limit)
+	if ids != nil {
+		q = q.Where("channel_id IN ?", ids)
+	}
 	if channelID != 0 {
 		q = q.Where("channel_id = ?", channelID)
 	}

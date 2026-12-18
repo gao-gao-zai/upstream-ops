@@ -52,7 +52,7 @@ function Metric({ label, value, footer, tone }: { label: string; value: string; 
   )
 }
 
-export function DownstreamMarginAnalytics({ enabled }: { enabled: boolean }) {
+export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabled: boolean; readOnly?: boolean }) {
   const [days, setDays] = useState(30)
   const [custom, setCustom] = useState<{ start: string; end: string } | null>(null)
   const [scope, setScope] = useState<"group" | "channel">("group")
@@ -137,10 +137,10 @@ export function DownstreamMarginAnalytics({ enabled }: { enabled: boolean }) {
         </div>
         {custom ? <div className="flex items-center gap-1 text-xs text-muted-foreground"><input aria-label="开始日期" type="date" value={custom.start} onChange={(event) => setCustom({ ...custom, start: event.target.value })} className="h-8 rounded-md border border-border bg-background px-2" /><span>至</span><input aria-label="结束日期" type="date" value={custom.end} onChange={(event) => setCustom({ ...custom, end: event.target.value })} className="h-8 rounded-md border border-border bg-background px-2" /></div> : null}
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={refreshing || reconciling}>
+          <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={refreshing || reconciling || readOnly}>
             {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}刷新当前小时
           </Button>
-          <Button type="button" variant="outline" size="sm" onClick={reconcile} disabled={refreshing || reconciling}>
+          <Button type="button" variant="outline" size="sm" onClick={reconcile} disabled={refreshing || reconciling || readOnly}>
             {reconciling ? <Loader2 className="animate-spin" /> : <Calculator />}清算今日
           </Button>
         </div>

@@ -2,6 +2,8 @@
 
 import { useEffect, useState, type FormEvent } from "react"
 import { HelpCircle } from "lucide-react"
+import { useTranslation } from "react-i18next"
+import { rechargeI18n } from "@/lib/i18n"
 import {
   Dialog,
   DialogContent,
@@ -76,6 +78,7 @@ interface FormState {
   name: string
   type: ChannelType
   site_url: string
+  relay_urls: string
   username: string
   sort_order: string
   password: string
@@ -100,6 +103,8 @@ interface FormState {
   turnstile_enabled: boolean
   ignore_announcements: boolean
   subscription_enabled: boolean
+  catfk_url: string
+  catfk_contact: string
   proxy_enabled: boolean
   captcha_config_id: string // "" 表示不绑定
 }
@@ -110,6 +115,7 @@ function initialState(c?: Channel | null): FormState {
     name: c?.name ?? "",
     type: c?.type ?? "sub2api",
     site_url: c?.site_url ?? "",
+    relay_urls: c?.relay_urls?.join("\n") ?? "",
     username: c?.username ?? "",
     sort_order: c?.sort_order != null ? String(c.sort_order) : "1",
     password: "",
@@ -129,6 +135,8 @@ function initialState(c?: Channel | null): FormState {
     turnstile_enabled: c?.turnstile_enabled ?? false,
     ignore_announcements: c?.ignore_announcements ?? false,
     subscription_enabled: c?.subscription_enabled ?? false,
+    catfk_url: c?.catfk_url ?? "",
+    catfk_contact: c?.catfk_contact ?? "",
     proxy_enabled: c?.proxy_enabled ?? false,
     captcha_config_id: c?.captcha_config_id != null ? String(c.captcha_config_id) : "",
   }
@@ -159,6 +167,7 @@ function buildTokenCredential(form: FormState): string {
 }
 
 export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDialogProps) {
+  const { t } = useTranslation(undefined, { i18n: rechargeI18n })
   const [form, setForm] = useState<FormState>(() => initialState(channel))
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -186,6 +195,10 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
     setError(null)
     setSubmitting(true)
     try {
+      const relayURLs = [...new Set(form.relay_urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean))]
+      if (relayURLs.length > 8) {
+        throw new Error(t("At most 8 relay URLs are allowed."))
+      }
       const threshold = Number(form.balance_threshold)
       if (!Number.isFinite(threshold) || threshold < 0) {
         throw new Error("余额阈值必须是非负数")
@@ -237,8 +250,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           }
         } else {
           if (!isEdit || modeChanged || form.sub2api_access_token || form.sub2api_refresh_token) {
-            if (!form.sub2api_access_token.trim())
+            if (!form.sub2api_access_token.trim()) {
               throw new Error("Sub2API token 模式必须填写 Access Token")
+            }
           }
         }
         // 只在用户填写了字段、或者首次创建、或者切换模式时下发 token_credential
@@ -274,10 +288,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         if (modeChanged && !form.password) throw new Error("切换到账号密码模式时必须填写密码")
       }
 
-      if (isEdit) {
+      if (channel) {
         const body: Record<string, unknown> = {
           name: form.name,
           site_url: form.site_url,
+          relay_urls: relayURLs,
           username: form.username,
           sort_order: sortOrder,
           credential_mode: form.credential_mode,
@@ -290,12 +305,14 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           turnstile_enabled: !isTokenMode && form.turnstile_enabled,
           ignore_announcements: form.ignore_announcements,
           subscription_enabled: supportsSubscription && form.subscription_enabled,
+          catfk_url: form.catfk_url.trim(),
+          catfk_contact: form.catfk_contact.trim(),
           proxy_enabled: form.proxy_enabled,
           captcha_config_id: captchaConfigID,
         }
         if (!isTokenMode && form.password) body.password = form.password
         if (isTokenMode && tokenCredential) body.token_credential = tokenCredential
-        await apiFetch(`/channels/${channel!.id}`, {
+        await apiFetch(`/channels/${channel.id}`, {
           method: "PUT",
           body: JSON.stringify(body),
         })
@@ -306,6 +323,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             name: form.name,
             type: form.type,
             site_url: form.site_url,
+            relay_urls: relayURLs,
             username: form.username,
             sort_order: sortOrder,
             credential_mode: form.credential_mode,
@@ -319,6 +337,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             turnstile_enabled: !isTokenMode && form.turnstile_enabled,
             ignore_announcements: form.ignore_announcements,
             subscription_enabled: supportsSubscription && form.subscription_enabled,
+            catfk_url: form.catfk_url.trim(),
+            catfk_contact: form.catfk_contact.trim(),
             proxy_enabled: form.proxy_enabled,
             captcha_config_id: captchaConfigID,
           }),
@@ -402,6 +422,22 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             />
           </div>
 
+          <div className="space-y-1.5">
+            <Label htmlFor="relay_urls">{t("API relay URLs (optional)")}</Label>
+            <Textarea
+              id="relay_urls"
+              value={form.relay_urls}
+              onChange={(e) => setForm({ ...form, relay_urls: e.target.value })}
+              placeholder="https://api.example.com"
+              aria-describedby="relay-urls-help"
+              rows={2}
+              disabled={submitting}
+            />
+            <p id="relay-urls-help" className="text-[11px] text-muted-foreground">
+              {t("One URL per line, up to 8. Add API URLs that differ from the site URL to identify channel ownership. Login still uses the site URL.")}
+            </p>
+          </div>
+
           {/* 凭据类型 toggle */}
           <div className="space-y-1.5">
             <Label>凭据类型</Label>
@@ -442,7 +478,6 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
 
           {/* —— password 模式字段 —— */}
           {!isTokenMode ? (
-            <>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="username">账号 / 邮箱</Label>
@@ -468,7 +503,6 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                   />
                 </div>
               </div>
-            </>
           ) : null}
 
           {/* —— token 模式字段 —— */}
@@ -663,6 +697,19 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
               onChange={(e) => setForm({ ...form, balance_threshold: e.target.value })}
               disabled={submitting}
             />
+          </div>
+
+          <div className="space-y-3 rounded-lg border border-border p-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="catfk-url">{t('Catfk recharge link')}</Label>
+              <Input id="catfk-url" type="url" placeholder="https://catfk.com/shop/STORE" value={form.catfk_url} disabled={submitting} onChange={(e) => setForm({ ...form, catfk_url: e.target.value })} />
+              <p className="text-xs text-muted-foreground">{t('Use a Catfk shop or recharge-card category link. Leave empty to disable Catfk recharge.')}</p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="catfk-contact">{t('Catfk purchase contact')}</Label>
+              <Input id="catfk-contact" value={form.catfk_contact} disabled={submitting} required={!!form.catfk_url.trim()} onChange={(e) => setForm({ ...form, catfk_contact: e.target.value })} />
+              <p className="text-xs text-muted-foreground">{t('Email or phone used to recover your Catfk order.')}</p>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -981,6 +1028,10 @@ function Sub2APITokenTutorial({
     }
   }
 
+  let copyLabel = "复制代码"
+  if (websiteUrl.trim()) copyLabel = "复制并打开网站"
+  if (copied) copyLabel = "已复制"
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[calc(100dvh-1rem)] overflow-y-auto sm:max-w-lg">
@@ -1002,7 +1053,7 @@ function Sub2APITokenTutorial({
             {SUB2API_TOKEN_FETCH_SCRIPT}
           </pre>
           <Button type="button" variant="outline" size="sm" className="absolute top-2 right-2" onClick={handleCopy}>
-            {copied ? "已复制" : websiteUrl.trim() ? "复制并打开网站" : "复制代码"}
+            {copyLabel}
           </Button>
         </div>
         <div className="space-y-1.5">
@@ -1011,7 +1062,7 @@ function Sub2APITokenTutorial({
             id="sub2api-token-result"
             rows={3}
             className="field-sizing-fixed font-mono text-xs"
-            placeholder={'{"auth_token":"eyJ...","refresh_token":"eyJ..."}'}
+            placeholder='{"auth_token":"eyJ...","refresh_token":"eyJ..."}'
             value={pasteValue}
             onChange={(event) => handlePaste(event.target.value)}
           />

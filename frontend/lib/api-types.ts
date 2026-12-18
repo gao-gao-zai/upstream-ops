@@ -49,6 +49,7 @@ export interface Channel {
   name: string
   type: ChannelType
   site_url: string
+  relay_urls?: string[] | null
   username: string
   sort_order: number
   user_id?: string
@@ -58,6 +59,8 @@ export interface Channel {
   turnstile_enabled: boolean
   ignore_announcements: boolean
   subscription_enabled: boolean
+  catfk_url?: string
+  catfk_contact?: string
   proxy_enabled: boolean
   captcha_config_id?: number | null
   balance_threshold: number
@@ -373,6 +376,19 @@ export interface SystemNotificationsConfig {
   subscriptionExpiryThresholdHours: number
   subscriptionAlertCooldownMinutes: number
   sendMaxAttempts: number
+  delegatedEvents: NotificationEvent[]
+}
+
+export interface NotifyCoordinationStatus {
+  bridge_enabled: boolean
+  bridge_healthy: boolean
+  pending_count: number
+  last_ack_at: number | null
+  last_error_at: number | null
+  last_error_status?: number
+  delegatable_events: NotificationEvent[]
+  configured_delegated_events: NotificationEvent[]
+  effective_delegated_events: NotificationEvent[]
 }
 
 export interface SystemProxyConfig {
@@ -409,6 +425,7 @@ export interface SystemConfig {
 
 export interface SystemConfigResponse {
   config_path: string
+  notify_coordination?: NotifyCoordinationStatus
   config: SystemConfig
 }
 
@@ -426,7 +443,7 @@ export interface AppVersion {
 export interface Downstream {
   id: number
   name: string
-  type: "newapi"
+  type: "newapi" | "newapi-native"
   site_url: string
   user_id: string
   enabled: boolean
@@ -436,6 +453,13 @@ export interface Downstream {
   exclude_total_consumed: boolean
   exclude_margin: boolean
   has_access_token: boolean
+  native_data_enabled?: boolean
+  native_association_confirmation_allowed?: boolean
+  native_key_control_allowed?: boolean
+  local_writes_ready?: boolean
+  channel_controls_ready?: boolean
+	group_ratio_controls_ready?: boolean
+ temporary_ratio_controls_ready?: boolean
   remote_version?: string
   remote_role?: number
   last_test_at?: string | null
@@ -444,7 +468,25 @@ export interface Downstream {
   updated_at: string
 }
 
+export interface NativeControlChannel {
+  id: number
+  status: number
+  priority: number | null
+  weight: number | null
+  version: string
+}
+
+export interface NativeControlResult {
+  command_id: string
+  cache_synced: boolean
+  verified: boolean
+  current: NativeControlChannel[]
+  result: { revision: number; replayed: boolean }
+}
+
 export interface TemporaryGroupRatio {
+ native_lease_id?: string
+ native_authorized_until?: string
   id: number
   downstream_id: number
   group: string
@@ -488,6 +530,15 @@ export interface DownstreamKeyBinding {
   updated_at: string
 }
 
+export interface OrphanDownstreamBinding extends DownstreamKeyBinding {
+  cleanup_version: string
+}
+
+export interface DownstreamChannelsWithOrphans {
+  items: DownstreamRemoteChannel[]
+  orphan_bindings: OrphanDownstreamBinding[]
+}
+
 export interface DownstreamRemoteChannel {
   id: number
   name: string
@@ -499,9 +550,33 @@ export interface DownstreamRemoteChannel {
   group?: string
   groups?: string[]
   downstream_group_ratios?: Record<string, number>
+  invalid_groups?: string[]
   base_url?: string | null
   balance: number
   binding?: DownstreamKeyBinding | null
+  native_association_status?: string
+  native_binding?: boolean
+  native_key_diagnostics?: Array<{
+    upstream_channel_id: number
+    upstream_channel_name: string
+    upstream_key_name: string
+    upstream_key_status: ChannelAPIKeyStatus
+    group_name?: string
+    group_description?: string
+  }>
+  native_associations?: Array<{
+	manual?: boolean
+    id: number
+    upstream_channel_id?: number
+    upstream_key_id?: number
+    upstream_channel_name?: string
+    upstream_key_name?: string
+    group_name?: string
+    ratio?: number
+    active: boolean
+    reason: string
+    valid_until?: string
+  }>
 }
 
 export interface DownstreamKeyOption {
@@ -609,6 +684,8 @@ export type HealthBackfillAPIFormat =
   | "anthropic_messages"
 
 export interface HealthProbePlan {
+  max_output_tokens?: number
+  reasoning_effort?: string
   id: number
   name: string
   enabled: boolean
@@ -626,6 +703,23 @@ export interface HealthProbePlan {
 export interface HealthDedicatedProbePlanResult {
   plan: HealthProbePlan
   key: ChannelAPIKey
+}
+
+export interface HealthProbeKey {
+  id: number
+  operation_id?: string | null
+  upstream_channel_id: number
+  upstream_key_id: number
+  name: string
+  group_key: string
+  group_name: string
+  source: string
+  state: string
+  budget: number
+  quota_per_unit: number
+  probe_plan_id?: number | null
+  created_at: string
+  updated_at: string
 }
 
 export interface HealthProbeSource {
@@ -698,6 +792,7 @@ export interface HealthSettings {
   }
   targets: HealthTarget[]
   probe_plans: HealthProbePlan[]
+  probe_keys?: HealthProbeKey[]
 }
 
 export interface HealthThresholdPreviewItem {
@@ -726,6 +821,7 @@ export interface HealthMetrics {
   request_count: number
   success_count: number
   failure_count: number
+  unknown_count?: number
   client_error_count: number
   ignored_error_count: number
   availability?: number | null
@@ -744,16 +840,19 @@ export interface HealthMetrics {
 }
 
 export interface HealthChannelOverview {
+  missing_from_inventory?: boolean
   target: HealthTarget
   downstream_groups: string[]
   state: HealthState
   reason?: string
   observed_at?: string | null
   metrics: HealthMetrics
+  request_metrics?: HealthMetrics
   downstream_failure_matched: number
 }
 
 export interface HealthGroupOverview {
+  missing_configuration?: boolean
   key: string
   name: string
   state: HealthState
@@ -770,6 +869,7 @@ export interface HealthGroupOverview {
   poll_interval_min_seconds: number
   poll_interval_max_seconds: number
   metrics: HealthMetrics
+  request_metrics?: HealthMetrics
   trend: HealthTrendPoint[]
 }
 
@@ -804,6 +904,7 @@ export interface HealthProbeConsumptionOverview {
 }
 
 export interface HealthOverview {
+  invalid_groups?: HealthGroupOverview[]
   start: string
   end: string
   summary: {
@@ -814,6 +915,8 @@ export interface HealthOverview {
     unknown: number
     manual_off: number
     request_count: number
+    unknown_count?: number
+    ignored_count?: number
     availability?: number | null
   }
   groups: HealthGroupOverview[]
@@ -987,6 +1090,8 @@ export interface StrategyPolicy {
   daily_max_lower_pct: number
   max_consecutive_raises: number
   max_consecutive_lowers: number
+  /** 距上一次同向调价超过该分钟数后连续计数清零；0 表示永不重置 */
+  consecutive_reset_minutes?: number
   raise_to_lower_lock_minutes: number
   lower_to_raise_lock_minutes: number
   emergency_raise_enabled: boolean
@@ -1076,12 +1181,13 @@ export interface StrategyGroupChannel {
 }
 
 export interface StrategyGroupSummary {
+  group_ratio_configured?: boolean
   group: string
   confidence: string
   target_margin?: number
   band_low?: number
   band_high?: number
-  current_margin: number
+  current_margin: number | null
   hour_margin: number | null
   current_route_margin?: number | null
   raw_proposed_margin?: number | null
@@ -1176,11 +1282,31 @@ export interface StrategyExecution {
   steps?: StrategyExecutionStep[]
 }
 
+export interface NativeAutomation {
+  can_authorize: boolean
+  current_policy_version: number
+  enabled: boolean
+  configured: boolean
+  available: boolean
+  can_enable: boolean
+  policy_version: number
+  expires_at: number
+  never_expires?: boolean
+  enable_body: string
+  permanent_enable_body?: string
+  disable_body: string
+}
+
 export interface StrategyOverview {
   policy: StrategyPolicy
   latest_plan?: StrategyPlan
   pending_approvals: number
   last_execution?: StrategyExecution
+  native_routing_ready?: boolean
+	 native_pricing_ready?: boolean
+	 native_pricing_allowed?: boolean
+  native_automation?: NativeAutomation
+ native_pricing_automation?: NativeAutomation
 }
 
 export interface ApplyConfigResult {
@@ -1359,4 +1485,23 @@ export interface ChannelAPIKeyGroup {
 
 export interface ChannelAPIKeyReveal {
   key: string
+}
+
+export interface NativeGroupRatioState {
+  group_ratios: Record<string, number>
+  version: string
+}
+export interface NativeGroupRatioResult {
+  command_id: string
+  committed: boolean
+  verified: boolean
+  cache_synced: boolean
+}
+
+export interface NativeTemporaryRatioResult {
+ command_id: string
+ committed: boolean
+ verified: boolean
+ cache_synced: boolean
+ result: { lease: TemporaryGroupRatio | null; replayed: boolean }
 }

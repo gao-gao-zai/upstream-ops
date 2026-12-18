@@ -18,6 +18,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
@@ -30,14 +31,28 @@ type summaryCacheEntry struct {
 }
 
 type Service struct {
-	items            *storage.Downstreams
-	cipher           *crypto.Cipher
-	http             *http.Client
-	events           eventbus.Publisher
-	margins          *storage.Margins
-	temporaryRatioMu sync.Mutex
-	summaryMu        sync.Mutex
-	summaryCache     map[int]summaryCacheEntry
+	items                   *storage.Downstreams
+	cipher                  *crypto.Cipher
+	http                    *http.Client
+	events                  eventbus.Publisher
+	margins                 *storage.Margins
+	temporaryRatioMu        sync.Mutex
+	summaryMu               sync.Mutex
+	summaryCache            map[int]summaryCacheEntry
+	native                  nativedata.Reader
+	nativeAutomation        bool
+	nativePricingAutomation bool
+	nativeTemporaryPricing  bool
+	nativePricing           bool
+	nativeStrategyPricing   bool
+	nativeControls          bool
+	nativeRelayKeys         bool
+	nativeRelayKeySlots     bool
+	nativeID                uint
+	nativeKeys              *storage.NativeKeys
+	nativeKeyMetadata       nativeKeyMetadataReader
+	nativeMatchMu           sync.Mutex
+	nativeLogsRepo          *storage.NativeLogs
 }
 
 func (s *Service) SetEventPublisher(p eventbus.Publisher) {
@@ -135,19 +150,26 @@ type Summary struct {
 }
 
 type RemoteChannel struct {
-	ID                    int64                         `json:"id"`
-	Name                  string                        `json:"name"`
-	Type                  int                           `json:"type"`
-	Status                int                           `json:"status"`
-	Models                string                        `json:"models"`
-	Priority              int                           `json:"priority"`
-	Weight                int                           `json:"weight"`
-	Group                 string                        `json:"group,omitempty"`
-	Groups                []string                      `json:"groups,omitempty"`
-	DownstreamGroupRatios map[string]float64            `json:"downstream_group_ratios,omitempty"`
-	BaseURL               *string                       `json:"base_url,omitempty"`
-	Balance               float64                       `json:"balance"`
-	Binding               *storage.DownstreamKeyBinding `json:"binding,omitempty"`
+	ID                         int64                          `json:"id"`
+	Name                       string                         `json:"name"`
+	Type                       int                            `json:"type"`
+	Status                     int                            `json:"status"`
+	Models                     string                         `json:"models"`
+	Priority                   int                            `json:"priority"`
+	Weight                     int                            `json:"weight"`
+	Group                      string                         `json:"group,omitempty"`
+	Groups                     []string                       `json:"groups,omitempty"`
+	DownstreamGroupRatios      map[string]float64             `json:"downstream_group_ratios,omitempty"`
+	InvalidGroups              []string                       `json:"invalid_groups,omitempty"`
+	BaseURL                    *string                        `json:"base_url,omitempty"`
+	Balance                    float64                        `json:"balance"`
+	Binding                    *storage.DownstreamKeyBinding  `json:"binding,omitempty"`
+	NativeAssociationStatus    string                         `json:"native_association_status,omitempty"`
+	NativeBinding              bool                           `json:"native_binding,omitempty"`
+	NativeKeyDiagnostics       []NativeKeyDiagnostic          `json:"native_key_diagnostics,omitempty"`
+	NativeAssociations         []storage.NativeKeyAssociation `json:"native_associations,omitempty"`
+	NativeCostAssociations     []storage.NativeKeyAssociation `json:"-"` // Verified observations hidden by legacy UI bindings.
+	NativeConfigurationVersion string                         `json:"-"`
 }
 
 type ControlState struct {
@@ -278,6 +300,26 @@ func (s *Service) invalidateSummaryCache() {
 func (s *Service) Get() (*storage.Downstream, error) { return s.items.Get() }
 
 func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
+	if s.native != nil {
+		item, err := s.nativeItem(false)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(input.AccessToken) != "" || !sameNativeSite(input.SiteURL, item.SiteURL) || input.UserID != item.UserID {
+			return nil, errors.New("本地下游由 NewAPI 自动提供，不能修改地址或凭据")
+		}
+		if input.ExcludedUserIDsSet {
+			if len(input.ExcludedUserIDs) > 500 {
+				return nil, errors.New("本地统计最多排除 500 个用户")
+			}
+			for _, raw := range input.ExcludedUserIDs {
+				id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+				if err != nil || id < 1 {
+					return nil, errors.New("排除用户必须使用有效的 NewAPI 用户 ID")
+				}
+			}
+		}
+	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return nil, errors.New("下游名称不能为空")
@@ -327,9 +369,15 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.native == nil && item.AccessTokenCipher == "" && strings.TrimSpace(input.AccessToken) == "" {
+		return nil, errors.New("配置远程下游需要 NewAPI 系统访问令牌")
+	}
 	item.Name = name
 	item.SiteURL = siteURL
 	item.UserID = userID
+	if s.native == nil {
+		item.Type = "newapi"
+	}
 	item.Enabled = input.Enabled
 	if input.ExcludedUserIDsSet {
 		item.ExcludedUserIDs = encodeExcludedUserIDs(input.ExcludedUserIDs)
@@ -359,11 +407,24 @@ func (s *Service) Save(input SaveInput) (*storage.Downstream, error) {
 }
 
 func (s *Service) Delete() error {
+	if s.native != nil {
+		return errors.New("不能删除自动接入的本地下游，可在配置中停用")
+	}
 	s.invalidateSummaryCache()
 	return s.items.Delete()
 }
 
 func (s *Service) Test(ctx context.Context) (*ProbeResult, error) {
+	if s.native != nil {
+		if _, err := s.nativeItem(false); err != nil {
+			return nil, err
+		}
+		capability, err := s.native.Capabilities(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &ProbeResult{Version: capability.Version}, nil
+	}
 	item, err := s.items.Get()
 	if err != nil {
 		return nil, err
@@ -413,6 +474,18 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 	// Keep the lock during a cache miss so concurrent page widgets share one
 	// expensive remote aggregation instead of multiplying the downstream load.
 	defer s.summaryMu.Unlock()
+	if s.native != nil {
+		item, err := s.nativeItem(true)
+		if err != nil {
+			return nil, err
+		}
+		result, err := s.nativeSummary(ctx, days, item)
+		if err != nil {
+			return nil, err
+		}
+		s.summaryCache[days] = summaryCacheEntry{value: result, expiresAt: time.Now().Add(downstreamSummaryCacheTTL)}
+		return result, nil
+	}
 	item, err := s.items.Get()
 	if err != nil {
 		return nil, err
@@ -477,6 +550,13 @@ func (s *Service) Summary(ctx context.Context, days int) (*Summary, error) {
 }
 
 func (s *Service) ListChannels(ctx context.Context) ([]RemoteChannel, error) {
+	if s.native != nil {
+		state, err := s.nativeState(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		return state.Channels, nil
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
@@ -546,6 +626,9 @@ func (s *Service) ReadControlState(ctx context.Context) (*ControlState, error) {
 }
 
 func (s *Service) readControlState(ctx context.Context, requireEnabled bool) (*ControlState, error) {
+	if s.native != nil {
+		return s.nativeState(ctx, requireEnabled)
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
@@ -569,14 +652,16 @@ func (s *Service) readControlState(ctx context.Context, requireEnabled bool) (*C
 
 func attachDownstreamGroupRatios(channels []RemoteChannel, groupRatios map[string]float64) {
 	for i := range channels {
+		channels[i].InvalidGroups = nil
 		if len(channels[i].Groups) == 0 {
 			continue
 		}
 		channels[i].DownstreamGroupRatios = make(map[string]float64, len(channels[i].Groups))
 		for _, group := range channels[i].Groups {
-			ratio := groupRatios[group]
-			if ratio <= 0 {
-				ratio = 1
+			ratio, configured := groupRatios[group]
+			if !configured {
+				channels[i].InvalidGroups = append(channels[i].InvalidGroups, group)
+				continue
 			}
 			channels[i].DownstreamGroupRatios[group] = ratio
 		}
@@ -611,7 +696,7 @@ func (s *Service) UpdateGroupRatio(ctx context.Context, group string, ratio floa
 
 func (s *Service) updateGroupRatio(ctx context.Context, group string, ratio float64, expectedHash string, requireEnabled bool) error {
 	group = strings.TrimSpace(group)
-	if group == "" || ratio <= 0 {
+	if group == "" || ratio < 0 || !validFinite(ratio) {
 		return errors.New("分组或倍率无效")
 	}
 	state, err := s.readControlState(ctx, requireEnabled)
@@ -620,6 +705,9 @@ func (s *Service) updateGroupRatio(ctx context.Context, group string, ratio floa
 	}
 	if expectedHash != "" && state.Hash != expectedHash {
 		return errors.New("下游配置已被修改，请重新生成建议")
+	}
+	if !controlStateHasGroup(state, group) {
+		return errors.New("下游分组未配置收费倍率")
 	}
 	previousRatio := controlStateGroupRatio(state, group)
 	state.GroupRatios[group] = ratio
@@ -680,16 +768,17 @@ func (s *Service) readGroupRatios(ctx context.Context, siteURL, userID, token st
 
 func controlStateHash(channels []RemoteChannel, ratios map[string]float64) string {
 	type hashChannel struct {
-		ID       int64    `json:"id"`
-		Status   int      `json:"status"`
-		Priority int      `json:"priority"`
-		Weight   int      `json:"weight"`
-		Groups   []string `json:"groups"`
-		Models   string   `json:"models"`
+		ID                   int64    `json:"id"`
+		Status               int      `json:"status"`
+		Priority             int      `json:"priority"`
+		Weight               int      `json:"weight"`
+		Groups               []string `json:"groups"`
+		Models               string   `json:"models"`
+		ConfigurationVersion string   `json:"configuration_version,omitempty"`
 	}
 	items := make([]hashChannel, 0, len(channels))
 	for _, channel := range channels {
-		items = append(items, hashChannel{ID: channel.ID, Status: channel.Status, Priority: channel.Priority, Weight: channel.Weight, Groups: channel.Groups, Models: channel.Models})
+		items = append(items, hashChannel{ID: channel.ID, Status: channel.Status, Priority: channel.Priority, Weight: channel.Weight, Groups: channel.Groups, Models: channel.Models, ConfigurationVersion: channel.NativeConfigurationVersion})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	data, _ := json.Marshal(struct {
@@ -726,9 +815,6 @@ func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, do
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
-		return nil, fmt.Errorf("更新下游渠道 Key 失败: %w", err)
-	}
 	group := key.GroupName
 	if strings.TrimSpace(group) == "" {
 		group = key.Group
@@ -748,8 +834,15 @@ func (s *Service) BindChannel(ctx context.Context, downstreamChannelID int64, do
 		UpstreamGroupID: key.GroupID, UpstreamKeyGroup: group,
 		UpstreamGroupDescription: key.GroupDescription, UpstreamRatio: key.GroupRatio,
 	}
-	if err := s.items.UpsertKeyBinding(binding); err != nil {
-		return nil, fmt.Errorf("保存绑定关系失败（下游 Key 已更新）: %w", err)
+	unlock := storage.LockProbeKeyAccount(upstream.ID)
+	defer unlock()
+	if err := s.items.BindAvailableKey(ctx, binding, func() error {
+		if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
+			return fmt.Errorf("更新下游渠道 Key 失败: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("保存绑定关系失败，请核对下游当前 Key: %w", err)
 	}
 	s.publish(ctx, eventbus.Event{
 		Type: "downstream.channel.bound", Source: "downstream", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(downstreamChannelID),
@@ -807,45 +900,14 @@ func (s *Service) SetBindingRatioOverride(downstreamChannelID int64, ratio *floa
 }
 
 func (s *Service) UnbindChannel(ctx context.Context, downstreamChannelID int64) error {
-	if downstreamChannelID <= 0 {
-		return errors.New("下游渠道 ID 无效")
-	}
-	item, token, err := s.credentials()
-	if err != nil {
-		return err
-	}
-	channels, err := s.listChannels(ctx, item, token)
-	if err != nil {
-		return err
-	}
-	exists := false
-	for _, channel := range channels {
-		if channel.ID == downstreamChannelID {
-			exists = true
-			break
-		}
-	}
-	if !exists {
-		return errors.New("下游渠道不存在")
-	}
-	payload, err := json.Marshal(map[string]any{"id": downstreamChannelID, "key": ""})
-	if err != nil {
-		return err
-	}
-	if _, err := s.request(ctx, http.MethodPut, item.SiteURL+"/api/channel/", item.UserID, token, payload); err != nil {
-		return fmt.Errorf("清空下游渠道 Key 失败: %w", err)
-	}
-	if err := s.items.DeleteKeyBinding(item.ID, downstreamChannelID); err != nil {
-		return fmt.Errorf("删除绑定关系失败（下游 Key 已清空）: %w", err)
-	}
-	s.publish(ctx, eventbus.Event{
-		Type: "downstream.channel.unbound", Source: "downstream", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(downstreamChannelID),
-		Summary: "上下游渠道绑定已解除", Data: map[string]any{"downstream_id": item.ID, "downstream_channel_id": downstreamChannelID},
-	})
-	return nil
+	_, err := s.UnbindChannelWithVersion(ctx, downstreamChannelID, "", "system")
+	return err
 }
 
 func (s *Service) credentials() (*storage.Downstream, string, error) {
+	if s.native != nil {
+		return nil, "", ErrNativeWriteNotReady
+	}
 	item, err := s.items.Get()
 	if err != nil {
 		return nil, "", err
@@ -1075,6 +1137,9 @@ func (s *Service) get(ctx context.Context, endpoint, userID, token string) ([]by
 }
 
 func (s *Service) request(ctx context.Context, method, endpoint, userID, token string, payload []byte) ([]byte, error) {
+	if s.native != nil {
+		return nil, ErrNativeWriteNotReady
+	}
 	var bodyReader io.Reader
 	if payload != nil {
 		bodyReader = strings.NewReader(string(payload))

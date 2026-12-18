@@ -65,7 +65,7 @@ export function useConfirm() {
         <AlertDialogHeader>
           <AlertDialogTitle>{state.title}</AlertDialogTitle>
           {state.description ? (
-            <AlertDialogDescription>{state.description}</AlertDialogDescription>
+            <AlertDialogDescription className="max-h-72 overflow-y-auto break-words">{state.description}</AlertDialogDescription>
           ) : null}
         </AlertDialogHeader>
         <AlertDialogFooter>

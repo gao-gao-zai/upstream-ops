@@ -26,13 +26,20 @@ import { toast } from "sonner"
 export function MonitorHeader() {
   const navigate = useNavigate()
   const { theme, setTheme } = useTheme()
-  const { username, authDisabled, logout } = useAuth()
+  const { username, authDisabled, logout, can, canAny } = useAuth()
   const refresh = useTriggerRefresh()
   const channels = useChannels()
   const appVersion = useAppVersion()
   const [mounted, setMounted] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [checkingVersion, setCheckingVersion] = useState(false)
+
+  // 导航入口权限：页面级按"读权限"放行；写权限由页面内部按钮控制。
+  const canHealth = can("health:read")
+  const canStrategy = can("strategy:read")
+  const canDownstream = can("downstream:read")
+  const canEvents = can("events:read")
+  const canSettings = canAny(["settings:read", "users:read", "roles:read", "audit:read"])
 
   const appTitle = appVersion.data?.title?.trim() || "UpstreamOps"
   const version = appVersion.data?.version?.trim()
@@ -191,21 +198,30 @@ export function MonitorHeader() {
               <DropdownMenuItem onClick={() => navigate("/")}>
                 <Home className="size-4" />主页
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => navigate("/health")}>
-                <HeartPulse className="size-4" />渠道健康
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => navigate("/downstream")}>
-                <Network className="size-4" />下游 NewAPI
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => navigate("/strategy")}>
-                <Route className="size-4" />策略控制台
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => navigate("/events")}>
-                <Radio className="size-4" />事件中心
-              </DropdownMenuItem>
+              {canHealth ? (
+                <DropdownMenuItem onClick={() => navigate("/health")}>
+                  <HeartPulse className="size-4" />渠道健康
+                </DropdownMenuItem>
+              ) : null}
+              {canDownstream ? (
+                <DropdownMenuItem onClick={() => navigate("/downstream")}>
+                  <Network className="size-4" />下游 NewAPI
+                </DropdownMenuItem>
+              ) : null}
+              {canStrategy ? (
+                <DropdownMenuItem onClick={() => navigate("/strategy")}>
+                  <Route className="size-4" />策略控制台
+                </DropdownMenuItem>
+              ) : null}
+              {canEvents ? (
+                <DropdownMenuItem onClick={() => navigate("/events")}>
+                  <Radio className="size-4" />事件中心
+                </DropdownMenuItem>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
 
+          {canHealth ? (
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
@@ -222,7 +238,9 @@ export function MonitorHeader() {
               {"渠道健康"}
             </TooltipContent>
           </Tooltip>
+          ) : null}
 
+          {canStrategy ? (
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
@@ -239,6 +257,7 @@ export function MonitorHeader() {
               {"策略控制台"}
             </TooltipContent>
           </Tooltip>
+          ) : null}
 
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
@@ -257,6 +276,7 @@ export function MonitorHeader() {
             </TooltipContent>
           </Tooltip>
 
+          {canDownstream ? (
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
@@ -273,7 +293,9 @@ export function MonitorHeader() {
               {"下游 NewAPI"}
             </TooltipContent>
           </Tooltip>
+          ) : null}
 
+          {canEvents ? (
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
@@ -290,8 +312,10 @@ export function MonitorHeader() {
               {"事件中心"}
             </TooltipContent>
           </Tooltip>
+          ) : null}
 
           {/* settings */}
+          {canSettings ? (
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>
               <Button
@@ -308,6 +332,7 @@ export function MonitorHeader() {
               {"系统设置"}
             </TooltipContent>
           </Tooltip>
+          ) : null}
 
           <Tooltip delayDuration={200}>
             <TooltipTrigger asChild>

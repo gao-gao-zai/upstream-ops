@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/go-resty/resty/v2"
 )
 
@@ -24,6 +25,7 @@ func init() {
 
 type Client struct {
 	http *resty.Client
+	now  func() time.Time
 }
 
 func New() *Client {
@@ -31,7 +33,8 @@ func New() *Client {
 		SetTimeout(30*time.Second).
 		SetHeader("User-Agent", "upstream-ops/0.1").
 		SetHeader("Accept", "application/json")
-	return &Client{http: c}
+	c.OnBeforeRequest(func(_ *resty.Client, r *resty.Request) error { return egress.CheckClusterLease(r.Context()) })
+	return &Client{http: c, now: time.Now}
 }
 
 func (c *Client) SetProxy(proxyURL string) {
@@ -261,21 +264,42 @@ func (c *Client) GetBalance(ctx context.Context, ch *connector.Channel, session 
 }
 
 func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.CostResult, error) {
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/usage/dashboard/stats", session)
+	now := connector.CostReportingTime(c.now())
+	day := now.Format("2006-01-02")
+	params := url.Values{"start_date": {day}, "end_date": {day}, "timezone": {connector.CostReportingTimezone}}
+	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/usage/stats?"+params.Encode(), session)
+	if err != nil {
+		return nil, fmt.Errorf("sub2api Beijing-day usage stats: %w", err)
+	}
+	var daily struct {
+		ActualCost *float64 `json:"total_actual_cost"`
+	}
+	if err := json.Unmarshal(body, &daily); err != nil {
+		return nil, fmt.Errorf("sub2api daily usage stats decode: %w", err)
+	}
+	if daily.ActualCost == nil || math.IsNaN(*daily.ActualCost) || math.IsInf(*daily.ActualCost, 0) || *daily.ActualCost < 0 {
+		return nil, errors.New("sub2api daily usage stats missing or invalid total_actual_cost")
+	}
+	// The dashboard's today counter uses the upstream server timezone. Only its
+	// all-time total is safe to combine with our explicitly bounded daily cost.
+	body, err = c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/v1/usage/dashboard/stats", session)
 	if err != nil {
 		return nil, fmt.Errorf("sub2api dashboard stats: %w", err)
 	}
 	var stats struct {
-		TodayActualCost float64 `json:"today_actual_cost"`
-		TotalActualCost float64 `json:"total_actual_cost"`
+		TotalActualCost *float64 `json:"total_actual_cost"`
 	}
 	if err := json.Unmarshal(body, &stats); err != nil {
 		return nil, fmt.Errorf("sub2api dashboard stats decode: %w", err)
 	}
+	if stats.TotalActualCost == nil || math.IsNaN(*stats.TotalActualCost) || math.IsInf(*stats.TotalActualCost, 0) || *stats.TotalActualCost < 0 {
+		return nil, errors.New("sub2api dashboard stats missing or invalid total_actual_cost")
+	}
 	multiplier := c.rechargeMultiplier(ctx, ch, session)
 	return &connector.CostResult{
-		TodayCost: connector.ApplyRechargeMultiplier(stats.TodayActualCost, multiplier, ch.RechargeMultiplierMode),
-		TotalCost: connector.ApplyRechargeMultiplier(stats.TotalActualCost, multiplier, ch.RechargeMultiplierMode),
+		TodayCost: connector.ApplyRechargeMultiplier(*daily.ActualCost, multiplier, ch.RechargeMultiplierMode),
+		TotalCost: connector.ApplyRechargeMultiplier(*stats.TotalActualCost, multiplier, ch.RechargeMultiplierMode),
+		SampledAt: now,
 	}, nil
 }
 

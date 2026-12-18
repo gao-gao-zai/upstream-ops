@@ -11,6 +11,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -144,6 +145,15 @@ type BalanceResult struct {
 type CostResult struct {
 	TodayCost float64
 	TotalCost float64
+	// SampledAt anchors TodayCost to the reporting day, even if collection crosses midnight.
+	SampledAt time.Time
+}
+
+const CostReportingTimezone = "Asia/Shanghai"
+
+// CostReportingTime matches the Beijing calendar days used by cost trends.
+func CostReportingTime(now time.Time) time.Time {
+	return now.In(time.FixedZone(CostReportingTimezone, 8*60*60)).Truncate(time.Second)
 }
 
 type MarginUsageQuery struct {
@@ -457,8 +467,10 @@ func ValidHealthProbeAPIFormat(value string) bool {
 }
 
 type HealthProbeRequest struct {
-	Model     string
-	APIFormat string
+	MaxOutputTokens int
+	ReasoningEffort string
+	Model           string
+	APIFormat       string
 }
 
 type HealthProbeResult struct {
@@ -471,7 +483,14 @@ type HealthProbeResult struct {
 	PromptTokens     *int64
 	CompletionTokens *int64
 	ErrorMessage     string
+	// FailureOrigin identifies a probe setup/key problem, not model availability.
+	FailureOrigin string
 }
+
+var (
+	ErrHealthProbeUnavailable = errors.New("健康探测暂不可执行")
+	ErrAPIKeyCreateUncertain  = errors.New("上游密钥创建结果待核对")
+)
 
 type HTTPConfig struct {
 	Timeout   time.Duration

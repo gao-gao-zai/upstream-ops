@@ -32,10 +32,20 @@ func (s *Service) ListTemporaryGroupRatios() ([]storage.TemporaryGroupRatio, err
 	if err != nil {
 		return nil, err
 	}
-	return s.items.ListTemporaryGroupRatios(item.ID, true)
+	values, err := s.items.ListTemporaryGroupRatios(item.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	if s.native != nil {
+		return s.listNativeTemporaryRatios(context.Background(), item.ID, values)
+	}
+	return values, nil
 }
 
 func (s *Service) ApplyTemporaryGroupRatio(ctx context.Context, group string, input TemporaryGroupRatioInput) (*storage.TemporaryGroupRatio, error) {
+	if s.native != nil {
+		return nil, ErrNativeWriteNotReady
+	}
 	s.temporaryRatioMu.Lock()
 	defer s.temporaryRatioMu.Unlock()
 
@@ -132,6 +142,9 @@ func (s *Service) ApplyTemporaryGroupRatio(ctx context.Context, group string, in
 }
 
 func (s *Service) CancelTemporaryGroupRatio(ctx context.Context, group string) (*storage.TemporaryGroupRatio, error) {
+	if s.native != nil {
+		return nil, ErrNativeWriteNotReady
+	}
 	s.temporaryRatioMu.Lock()
 	defer s.temporaryRatioMu.Unlock()
 
@@ -152,6 +165,9 @@ func (s *Service) CancelTemporaryGroupRatio(ctx context.Context, group string) (
 // EvaluateTemporaryGroupRatios detects external edits first, then evaluates the
 // optional timer and actual gross margin observed after a complete hourly bucket.
 func (s *Service) EvaluateTemporaryGroupRatios(ctx context.Context) error {
+	if s.native != nil {
+		return s.evaluateNativeTemporaryRatios(ctx)
+	}
 	s.temporaryRatioMu.Lock()
 	defer s.temporaryRatioMu.Unlock()
 
@@ -310,24 +326,12 @@ func temporaryGroupRatioEndedEvent(override *storage.TemporaryGroupRatio, curren
 }
 
 func controlStateHasGroup(state *ControlState, group string) bool {
-	if _, ok := state.GroupRatios[group]; ok {
-		return true
-	}
-	for _, channel := range state.Channels {
-		for _, candidate := range channel.Groups {
-			if candidate == group {
-				return true
-			}
-		}
-	}
-	return false
+	_, exists := state.GroupRatios[group]
+	return exists
 }
 
 func controlStateGroupRatio(state *ControlState, group string) float64 {
-	if value := state.GroupRatios[group]; value > 0 {
-		return value
-	}
-	return 1
+	return state.GroupRatios[group]
 }
 
 func ratiosEqual(left, right float64) bool {

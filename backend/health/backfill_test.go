@@ -11,9 +11,13 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type fakeHealthUpstream struct {
+	lastRequest  connector.HealthProbeRequest
 	mu           sync.Mutex
 	usageCalls   int
 	probeCalls   int
@@ -29,10 +33,11 @@ func (f *fakeHealthUpstream) GetMarginUsage(context.Context, uint, connector.Mar
 	return &connector.MarginUsageResult{}, nil
 }
 
-func (f *fakeHealthUpstream) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+func (f *fakeHealthUpstream) ProbeAPIKey(_ context.Context, _ uint, _ int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.probeCalls++
+	f.lastRequest = request
 	if len(f.probeResults) > 0 {
 		result := f.probeResults[0]
 		f.probeResults = f.probeResults[1:]
@@ -83,6 +88,12 @@ func (f *blockingHealthUpstream) stats() (int, int) {
 
 func openBackfillTestRepo(t *testing.T) *storage.Health {
 	t.Helper()
+	repo, _ := openBackfillTestRepoWithDB(t)
+	return repo
+}
+
+func openBackfillTestRepoWithDB(t *testing.T) (*storage.Health, *gorm.DB) {
+	t.Helper()
 	db, err := storage.Open(storage.DBConfig{
 		Driver: storage.DBDriverSQLite,
 		Path:   filepath.Join(t.TempDir(), "health-backfill.db"),
@@ -93,12 +104,16 @@ func openBackfillTestRepo(t *testing.T) *storage.Health {
 	if err := storage.AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
+	require.NoError(t, db.Create(&[]storage.Channel{
+		{ID: 7, Name: "fixture-upstream-7", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fixture-seven.invalid"},
+		{ID: 8, Name: "fixture-upstream-8", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fixture-eight.invalid"},
+	}).Error)
 	sqlDB, err := db.DB()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	return storage.NewHealth(db)
+	return storage.NewHealth(db), db
 }
 
 func TestObservationFromDownstreamPreservesActualRequestGroup(t *testing.T) {
@@ -252,6 +267,7 @@ func TestBackfillStaleTargetsUsesProbePlanAndKeepsMemberFreshnessIndependent(t *
 	plan, err := repo.CreateProbePlan(storage.HealthProbePlan{
 		Name: "shared", Enabled: true,
 		UpstreamChannelID: 7, UpstreamKeyID: 70,
+		MaxOutputTokens: 85, ReasoningEffort: "low",
 		Model: "probe-model", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
 	})
 	if err != nil {
@@ -305,6 +321,8 @@ func TestBackfillStaleTargetsUsesProbePlanAndKeepsMemberFreshnessIndependent(t *
 	if probeCalls != 1 {
 		t.Fatalf("probe calls = %d, want one physical probe for the quiet due member", probeCalls)
 	}
+	require.Equal(t, 85, upstream.lastRequest.MaxOutputTokens)
+	require.Equal(t, "low", upstream.lastRequest.ReasoningEffort)
 	rows, err := repo.Observations(storage.SortedTargetIDs(targets), now.Add(-time.Minute), now.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -480,6 +498,7 @@ func TestDueBackfillTargetsUsesHealthStateIntervals(t *testing.T) {
 		}
 		if err := repo.SaveObservation(&storage.HealthObservation{
 			TargetID: target.ID, Source: "upstream", SourceRecordID: "previous",
+			MatchConfidence:     "active_probe",
 			DownstreamChannelID: target.DownstreamChannelID, ChannelName: target.Name,
 			Success: true, StartedAt: now.Add(-30 * time.Second),
 			ReconcileStatus: "complete", CollectedAt: now.Add(-30 * time.Second),
@@ -585,6 +604,46 @@ func TestProbeWithRetryPreservesTransportErrorAttempt(t *testing.T) {
 		attempts[0].result.ErrorMessage != context.DeadlineExceeded.Error() ||
 		attempts[0].result.StartedAt.IsZero() || attempts[0].requestID == "" {
 		t.Fatalf("attempts = %#v, want one persisted transport failure", attempts)
+	}
+}
+
+func TestBackfillRetainsKeyDiagnosticsWithoutChangingAvailability(t *testing.T) {
+	for _, origin := range []string{"probe_unavailable", "probe_key_invalid"} {
+		t.Run(origin, func(t *testing.T) {
+			repo := openBackfillTestRepo(t)
+			now := time.Now().Truncate(time.Millisecond)
+			require.NoError(t, repo.SyncTargets(1, []storage.HealthTarget{{
+				DownstreamChannelID: 20, Name: "key-diagnostic", RemoteStatus: 1,
+				UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
+				AutoBackfillEnabled: true, BackfillModel: "probe-model",
+				BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+			}}, now))
+			targets, err := repo.ListTargets(false)
+			require.NoError(t, err)
+			upstream := &fakeHealthUpstream{}
+			if origin == "probe_unavailable" {
+				upstream.probeErr = errors.Join(connector.ErrHealthProbeUnavailable, errors.New("token=diagnostic-secret"))
+			} else {
+				upstream.probeResults = []*connector.HealthProbeResult{{StartedAt: now, StatusCode: 401, FailureOrigin: origin, ErrorMessage: "invalid sk-diagnostic-secret"}}
+			}
+			service := &Service{repo: repo, upstream: upstream}
+			err = service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{})
+			if origin == "probe_unavailable" {
+				require.ErrorIs(t, err, connector.ErrHealthProbeUnavailable)
+			} else {
+				require.NoError(t, err)
+			}
+			rows, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Second), now.Add(time.Second))
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			assert.Equal(t, origin, rows[0].FailureOrigin)
+			assert.NotContains(t, rows[0].ErrorMessage, "diagnostic-secret")
+			assert.Empty(t, filterHealthRelevant(rows, storage.DefaultHealthThresholdPolicy()))
+			_, calls := upstream.counts()
+			assert.Equal(t, 1, calls)
+			// Historical provider failures keep their prior semantics.
+			assert.True(t, healthRelevantObservation(storage.HealthObservation{Source: "upstream", FailureOrigin: "upstream_probe", StatusCode: 401}, storage.DefaultHealthThresholdPolicy()))
+		})
 	}
 }
 

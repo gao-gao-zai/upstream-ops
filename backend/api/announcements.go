@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/bejix/upstream-ops/backend/storage"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -24,7 +25,13 @@ func registerAnnouncements(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, total, err := d.Announcements.ListPage(page, pageSize)
+		var list []storage.UpstreamAnnouncement
+		var total int64
+		if p := nativeScopedPrincipal(c); p != nil {
+			list, total, err = d.Announcements.ListScopedPage(p.ChannelIDs, page, pageSize)
+		} else {
+			list, total, err = d.Announcements.ListPage(page, pageSize)
+		}
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return

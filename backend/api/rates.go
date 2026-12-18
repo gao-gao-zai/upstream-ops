@@ -10,12 +10,18 @@ import (
 
 func registerRates(g *gin.RouterGroup, d *Deps) {
 	g.GET("/rate-groups", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		scope, err := storage.ParseRateScope(c.Query("scope"))
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, err := d.Rates.ListRateGroups(scope)
+		rates, err := currentNativeRates(c.Request.Context(), d)
+		if err != nil {
+			fail(c, http.StatusServiceUnavailable, err)
+			return
+		}
+		list, err := rates.ListRateGroups(scope)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
@@ -23,6 +29,7 @@ func registerRates(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": list})
 	})
 	g.GET("/rate-changes", func(c *gin.Context) {
+		d := nativeReadDeps(c, d)
 		scope, err := storage.ParseRateScope(c.Query("scope"))
 		if err != nil {
 			fail(c, http.StatusBadRequest, err)
@@ -42,7 +49,12 @@ func registerRates(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, total, err := d.Rates.ListChangeViewsPage(channelID, scope, page, pageSize)
+		rates, err := currentNativeRates(c.Request.Context(), d)
+		if err != nil {
+			fail(c, http.StatusServiceUnavailable, err)
+			return
+		}
+		list, total, err := rates.ListChangeViewsPage(channelID, scope, page, pageSize)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return

@@ -7,16 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/captcha"
+	"github.com/bejix/upstream-ops/backend/catfk"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/progress"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -37,15 +40,20 @@ type Service struct {
 	MonitorLogs  *storage.MonitorLogs
 	Cipher       *crypto.Cipher
 	Events       eventbus.Publisher
+	NativeKeys   *storage.NativeKeys
+	catfkClient  *catfk.Client
 
-	mu           sync.RWMutex
-	proxyConfig  config.ProxyConfig
-	upstream     config.UpstreamConfig
-	sessionLocks sync.Map
-	apiKeyCache  sync.Map
-	apiKeyLocks  sync.Map
-	apiKeyEpochs sync.Map
-	apiKeySerial atomic.Uint64
+	mu                sync.RWMutex
+	proxyConfig       config.ProxyConfig
+	upstream          config.UpstreamConfig
+	sessionLocks      sync.Map
+	apiKeyCache       sync.Map
+	apiKeyLocks       sync.Map
+	apiKeyUseLocks    sync.Map
+	apiKeyEpochs      sync.Map
+	apiKeySerial      atomic.Uint64
+	nativeKeyMu       sync.Mutex
+	nativeKeyMetadata sync.Map
 }
 
 func NewService(
@@ -63,6 +71,7 @@ func NewService(
 		Rates:        rates,
 		MonitorLogs:  monitorLogs,
 		Cipher:       cipher,
+		catfkClient:  catfk.New(),
 	}
 }
 
@@ -167,6 +176,7 @@ type CreateInput struct {
 	Name                   string
 	Type                   storage.ChannelType
 	SiteURL                string
+	RelayURLs              []string
 	Username               string
 	SortOrder              int
 	Password               string
@@ -177,6 +187,8 @@ type CreateInput struct {
 	TurnstileEnabled       bool
 	IgnoreAnnouncements    bool
 	SubscriptionEnabled    bool
+	CatfkURL               string
+	CatfkContact           string
 	ProxyEnabled           bool
 	CaptchaConfigID        *uint
 	BalanceThreshold       float64
@@ -196,13 +208,39 @@ func validateSiteURL(raw string) error {
 	return healthProbeGuard().CheckURLShallow(raw)
 }
 
+func normalizeRelayURLs(raw []string) ([]string, error) {
+	if len(raw) > 8 {
+		return nil, errors.New("最多配置 8 个转发地址")
+	}
+	endpoints := []string{}
+	for _, value := range raw {
+		value = strings.TrimSpace(value)
+		endpoint := nativedata.RelayEndpoint(value)
+		if len(value) > 2048 || endpoint == "" || validateSiteURL(value) != nil {
+			return nil, errors.New("转发地址必须是有效的公开 HTTP/HTTPS 地址，且不含凭据、查询参数或片段")
+		}
+		if !slices.Contains(endpoints, endpoint) {
+			endpoints = append(endpoints, endpoint)
+		}
+	}
+	slices.Sort(endpoints)
+	return endpoints, nil
+}
+
 func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
+	if err := validateCatfkBinding(in.CatfkURL, in.CatfkContact); err != nil {
+		return nil, err
+	}
 	mode := in.CredentialMode
 	if mode == "" {
 		mode = storage.CredentialModePassword
 	}
 	if err := validateSiteURL(in.SiteURL); err != nil {
 		return nil, fmt.Errorf("渠道地址无效: %w", err)
+	}
+	relayURLs, err := normalizeRelayURLs(in.RelayURLs)
+	if err != nil {
+		return nil, err
 	}
 	rawCred, err := selectRawCredential(mode, in.Password, in.TokenCredential)
 	if err != nil {
@@ -224,6 +262,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		Name:                   in.Name,
 		Type:                   in.Type,
 		SiteURL:                in.SiteURL,
+		RelayURLs:              relayURLs,
 		Username:               in.Username,
 		SortOrder:              normalizeSortOrder(in.SortOrder),
 		PasswordCipher:         enc,
@@ -233,6 +272,8 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		TurnstileEnabled:       in.TurnstileEnabled && mode == storage.CredentialModePassword,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    in.SubscriptionEnabled,
+		CatfkURL:               strings.TrimSpace(in.CatfkURL),
+		CatfkContact:           strings.TrimSpace(in.CatfkContact),
 		ProxyEnabled:           in.ProxyEnabled,
 		CaptchaConfigID:        in.CaptchaConfigID,
 		BalanceThreshold:       in.BalanceThreshold,
@@ -267,6 +308,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 type UpdateInput struct {
 	Name                   *string
 	SiteURL                *string
+	RelayURLs              *[]string
 	Username               *string
 	SortOrder              *int
 	Password               *string
@@ -277,6 +319,8 @@ type UpdateInput struct {
 	TurnstileEnabled       *bool
 	IgnoreAnnouncements    *bool
 	SubscriptionEnabled    *bool
+	CatfkURL               *string
+	CatfkContact           *string
 	ProxyEnabled           *bool
 	CaptchaConfigID        *uint
 	BalanceThreshold       *float64
@@ -286,11 +330,27 @@ type UpdateInput struct {
 }
 
 func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
+	unlock := storage.LockProbeKeyAccount(id)
+	defer unlock()
+	sessionLock := s.sessionLock(id)
+	sessionLock.Lock()
+	defer sessionLock.Unlock()
 	c, err := s.Channels.FindByID(id)
 	if err != nil {
 		return nil, err
 	}
+	previousProbeIdentity := storage.ProbeAccountVersion(c)
+	manualCredentialChanged := false
 	previousRechargeMultiplier := cloneFloat64(c.RechargeMultiplier)
+	if in.CatfkURL != nil {
+		c.CatfkURL = strings.TrimSpace(*in.CatfkURL)
+	}
+	if in.CatfkContact != nil {
+		c.CatfkContact = strings.TrimSpace(*in.CatfkContact)
+	}
+	if err := validateCatfkBinding(c.CatfkURL, c.CatfkContact); err != nil {
+		return nil, err
+	}
 	previousRechargeMode := connector.NormalizeRechargeMultiplierMode(c.RechargeMultiplierMode)
 	if in.Name != nil {
 		c.Name = *in.Name
@@ -300,6 +360,12 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 			return nil, fmt.Errorf("渠道地址无效: %w", err)
 		}
 		c.SiteURL = *in.SiteURL
+	}
+	if in.RelayURLs != nil {
+		c.RelayURLs, err = normalizeRelayURLs(*in.RelayURLs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if in.Username != nil {
 		c.Username = *in.Username
@@ -341,6 +407,22 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if rawCred != "" {
 		if err := validateCredential(c.Type, finalMode, rawCred); err != nil {
 			return nil, err
+		}
+		previousRaw, decryptErr := s.Cipher.Decrypt(c.PasswordCipher)
+		manualCredentialChanged = modeChanged || decryptErr != nil || previousRaw != rawCred
+		if !modeChanged && decryptErr == nil && finalMode == storage.CredentialModeToken {
+			switch c.Type {
+			case storage.ChannelTypeNewAPI:
+				var previousCredential, nextCredential NewAPITokenCredential
+				if json.Unmarshal([]byte(previousRaw), &previousCredential) == nil && json.Unmarshal([]byte(rawCred), &nextCredential) == nil {
+					manualCredentialChanged = previousCredential != nextCredential
+				}
+			case storage.ChannelTypeSub2API:
+				var previousCredential, nextCredential Sub2APITokenCredential
+				if json.Unmarshal([]byte(previousRaw), &previousCredential) == nil && json.Unmarshal([]byte(rawCred), &nextCredential) == nil {
+					manualCredentialChanged = previousCredential != nextCredential
+				}
+			}
 		}
 		enc, err := s.Cipher.Encrypt(rawCred)
 		if err != nil {
@@ -401,6 +483,9 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	}
 	if in.MonitorEnabled != nil {
 		c.MonitorEnabled = *in.MonitorEnabled
+	}
+	if manualCredentialChanged || storage.ProbeAccountVersion(c) != previousProbeIdentity {
+		c.ProbeIdentityEpoch++
 	}
 	if err := s.Channels.Update(c); err != nil {
 		return nil, err
@@ -585,6 +670,11 @@ func (s *Service) Delete(id uint) error {
 // password 模式：只删除登录后缓存的 AuthSession（access_token / refresh_token / cookie / csrf）。
 // token 模式：同时清空用户直接保存的 token/cookie JSON，避免继续复用旧凭据。
 func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
+	unlock := storage.LockProbeKeyAccount(id)
+	defer unlock()
+	sessionLock := s.sessionLock(id)
+	sessionLock.Lock()
+	defer sessionLock.Unlock()
 	c, err := s.Channels.FindByID(id)
 	if err != nil {
 		return nil, err
@@ -592,6 +682,7 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 	if err := s.AuthSessions.Delete(c.ID); err != nil {
 		return nil, err
 	}
+	c.ProbeIdentityEpoch++
 	if c.CredentialMode == storage.CredentialModeToken {
 		c.PasswordCipher = ""
 		c.LastError = ""
@@ -610,7 +701,7 @@ func (s *Service) ClearLoginInfo(id uint) (*storage.Channel, error) {
 		return c, nil
 	}
 	c.LastError = ""
-	if err := s.Channels.SetLastError(c.ID, ""); err != nil {
+	if err := s.Channels.Update(c); err != nil {
 		return nil, err
 	}
 	s.InvalidateAPIKeyCache(c.ID)
@@ -1045,8 +1136,11 @@ func (s *Service) persistTokenCredential(c *storage.Channel, session *connector.
 		if err != nil {
 			return fmt.Errorf("encrypt token credential: %w", err)
 		}
+		if err := s.Channels.UpdateRefreshedCredential(c, enc); err != nil {
+			return err
+		}
 		c.PasswordCipher = enc
-		return s.Channels.Update(c)
+		return nil
 	default:
 		return fmt.Errorf("%s token 模式不支持 refresh_token", c.Type)
 	}
@@ -1436,6 +1530,11 @@ func (s *Service) ListAPIKeys(ctx context.Context, channelID uint, query connect
 	if err != nil {
 		return nil, err
 	}
+	if page != nil {
+		for i := range page.Items {
+			s.observeNativeKey(ctx, c, &page.Items[i], page.Items[i].Key, "list")
+		}
+	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	return page, nil
 }
@@ -1484,6 +1583,9 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 	if err != nil {
 		return nil, err
 	}
+	if key != nil {
+		s.observeNativeKey(ctx, c, key, key.Key, "create")
+	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	s.publish(ctx, eventbus.Event{
 		Type:          "channel.api_key.created",
@@ -1498,15 +1600,41 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 }
 
 func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error) {
+	unlock := storage.LockProbeKeyAccount(channelID)
+	defer unlock()
+	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
+	useLock.Lock()
+	defer useLock.Unlock()
 	c, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
 	if err != nil {
 		return nil, err
+	}
+	previous := s.NativeAPIKeyMetadata(c, keyID)
+	if previous == nil && (req.Group != nil || req.GroupID != nil) {
+		previous, err = s.FindAPIKey(ctx, channelID, keyID)
+		if err != nil {
+			return nil, errors.New("无法核对密钥原分组，尚未更新上游")
+		}
 	}
 	key, err := conn.UpdateAPIKey(ctx, resolved, session, keyID, req)
 	if err != nil {
 		return nil, err
 	}
 	s.InvalidateAPIKey(c.ID, keyID)
+	changesIdentity := (req.Group != nil && (previous == nil || previous.Group != *req.Group)) || (req.GroupID != nil && (previous == nil || previous.GroupID == nil || *previous.GroupID != *req.GroupID)) || (req.Status != nil && *req.Status != "active" && *req.Status != "enabled" && *req.Status != "1")
+	if req.ExpiredTime != nil && *req.ExpiredTime > 0 && *req.ExpiredTime <= time.Now().Unix() {
+		changesIdentity = true
+	}
+	if req.ExpiresAt != nil {
+		if expires, parseErr := time.Parse(time.RFC3339, *req.ExpiresAt); parseErr == nil && !expires.After(time.Now()) {
+			changesIdentity = true
+		}
+	}
+	if changesIdentity {
+		if lifecycleErr := s.Channels.ProbeKeyLifecycle().MarkProbeKeyInvalid(c.ID, keyID, "invalid"); lifecycleErr != nil {
+			return key, errors.New("上游密钥已更新，探测计划状态保存失败，请核对后再操作")
+		}
+	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	s.publish(ctx, eventbus.Event{
 		Type:          "channel.api_key.updated",
@@ -1521,6 +1649,18 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 }
 
 func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error {
+	unlock := storage.LockProbeKeyAccount(channelID)
+	defer unlock()
+	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
+	useLock.Lock()
+	defer useLock.Unlock()
+	inUse, err := s.Channels.ProbeKeyLifecycle().HasProbePlanReferences(channelID, keyID)
+	if err != nil {
+		return err
+	}
+	if inUse {
+		return errors.New("该密钥仍被探测计划引用，请先解除计划引用")
+	}
 	c, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
 	if err != nil {
 		return err
@@ -1529,6 +1669,9 @@ func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64)
 		return err
 	}
 	s.InvalidateAPIKey(c.ID, keyID)
+	if lifecycleErr := s.Channels.ProbeKeyLifecycle().MarkProbeKeyInvalid(c.ID, keyID, "deleted"); lifecycleErr != nil {
+		return errors.New("上游密钥已删除，探测密钥状态保存失败，请核对后再操作")
+	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	s.publish(ctx, eventbus.Event{
 		Type:          "channel.api_key.deleted",

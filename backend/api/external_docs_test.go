@@ -14,7 +14,7 @@ import (
 )
 
 func TestExternalDocumentationJSON(t *testing.T) {
-	paths, err := filepath.Glob("../../docs/external*.md")
+	paths, err := filepath.Glob("testdata/external*.md")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("find external docs: paths=%v err=%v", paths, err)
 	}
@@ -37,7 +37,7 @@ func TestExternalDocumentationJSON(t *testing.T) {
 // Round-trip examples through the production types and HTTP field filter.
 // This checks field names, required fields, nesting and omission, not live data.
 func TestExternalHealthDocumentationShapes(t *testing.T) {
-	body, err := os.ReadFile("../../docs/external-api-health-responses.md")
+	body, err := os.ReadFile("testdata/external-api-health-responses.md")
 	if err != nil {
 		t.Fatal(err)
 	}

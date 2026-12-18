@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 
+	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
@@ -36,6 +38,10 @@ func registerNotifications(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 	gpc.POST("/:id/test", func(c *gin.Context) { testNotify(c, d) })
+
+	g.GET("/notifications/coordination", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"data": buildNotifyCoordinationView(d)})
+	})
 
 	g.GET("/notifications/logs", func(c *gin.Context) {
 		page, pageSize, err := parsePageQuery(c)
@@ -247,4 +253,47 @@ func testNotify(c *gin.Context, d *Deps) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type notifyCoordinationView struct {
+	BridgeEnabled             bool     `json:"bridge_enabled"`
+	BridgeHealthy             bool     `json:"bridge_healthy"`
+	PendingCount              int      `json:"pending_count"`
+	LastAckAt                 *int64   `json:"last_ack_at"`
+	LastErrorAt               *int64   `json:"last_error_at"`
+	LastErrorStatus           int      `json:"last_error_status,omitempty"`
+	DelegatableEvents         []string `json:"delegatable_events"`
+	ConfiguredDelegatedEvents []string `json:"configured_delegated_events"`
+	EffectiveDelegatedEvents  []string `json:"effective_delegated_events"`
+}
+
+func buildNotifyCoordinationView(d *Deps) notifyCoordinationView {
+	view := notifyCoordinationView{
+		DelegatableEvents:         slices.Clone(config.DelegatableNotificationEvents),
+		ConfiguredDelegatedEvents: []string{},
+		EffectiveDelegatedEvents:  []string{},
+	}
+	if d == nil || d.Dispatcher == nil {
+		return view
+	}
+	state := d.Dispatcher.CoordinationState()
+	view.BridgeEnabled = state.Bridge.Enabled
+	view.BridgeHealthy = state.Bridge.Healthy
+	view.PendingCount = state.Bridge.PendingCount
+	view.LastErrorStatus = state.Bridge.LastErrorStatus
+	if !state.Bridge.LastAckAt.IsZero() {
+		ts := state.Bridge.LastAckAt.Unix()
+		view.LastAckAt = &ts
+	}
+	if !state.Bridge.LastErrorAt.IsZero() {
+		ts := state.Bridge.LastErrorAt.Unix()
+		view.LastErrorAt = &ts
+	}
+	for _, ev := range state.ConfiguredEvents {
+		view.ConfiguredDelegatedEvents = append(view.ConfiguredDelegatedEvents, string(ev))
+	}
+	for _, ev := range state.EffectiveEvents {
+		view.EffectiveDelegatedEvents = append(view.EffectiveDelegatedEvents, string(ev))
+	}
+	return view
 }

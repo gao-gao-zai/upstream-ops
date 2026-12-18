@@ -34,6 +34,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build standalone binaries on the host
+        shell: pwsh
+        run: |
+          ./scripts/build-host.ps1 -Architecture amd64
+          ./scripts/build-host.ps1 -Architecture arm64 -SkipFrontend
+
       # QEMU 让 amd64 runner 能跑 arm64 emulation 出 ARM 镜像。
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -67,8 +82,7 @@ jobs:
           flavor: |
             latest=false
 
-      # 多架构构建 + 推送。GitHub Actions 内置 cache (type=gha) 把
-      # 前端 pnpm install 和后端 go mod download 都缓存住，二次构建 1-2 分钟。
+      # Docker 只打包前面生成的宿主机产物。
       - name: Build and push
         uses: docker/build-push-action@v5
         with:

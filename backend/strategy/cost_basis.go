@@ -351,7 +351,7 @@ func aggregateCostBasis(selected []candidateInfo, weights map[int64]int) map[str
 		if weight > bestWeight {
 			bestWeight, dominant = weight, candidate
 		}
-		if rank := confidenceRank(candidate.costBasis.Confidence); rank > confidenceRank(confidence) {
+		if rank := confidenceRank(candidate.costBasis.Confidence); rank < confidenceRank(confidence) {
 			confidence = candidate.costBasis.Confidence
 		}
 		if candidate.costBasis.Source != "" {

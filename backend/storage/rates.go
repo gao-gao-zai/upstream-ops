@@ -11,7 +11,11 @@ import (
 	"gorm.io/gorm"
 )
 
-type Rates struct{ db *gorm.DB }
+type Rates struct {
+	db               *gorm.DB
+	nativeScope      *NativeReadScope
+	currentInventory *NativeReadScope
+}
 
 type RateScope string
 
@@ -68,6 +72,20 @@ type KeyBindingMetadata struct {
 }
 
 func NewRates(db *gorm.DB) *Rates { return &Rates{db: db} }
+
+// WithCurrentChannels filters current references without deleting history.
+func (r *Rates) WithCurrentChannels(downstreamID uint, ids []int64) *Rates {
+	copy := *r
+	copy.currentInventory = (NativeReadScope{DownstreamID: downstreamID, GatewayIDs: ids}).Copy()
+	return &copy
+}
+
+func (r *Rates) currentBindings(q *gorm.DB, downstreamColumn, channelColumn string) *gorm.DB {
+	if r.currentInventory == nil {
+		return q
+	}
+	return q.Where("("+downstreamColumn+" <> ? OR "+channelColumn+" IN ?)", r.currentInventory.DownstreamID, r.currentInventory.GatewayIDs)
+}
 
 var trendNow = time.Now
 var trendLocation = loadTrendLocation()
@@ -448,8 +466,6 @@ func applyRateScope(q *gorm.DB, scope RateScope, channelExpr, groupIDExpr, group
 	switch scope {
 	case RateScopeWithKey:
 		return q.Where("EXISTS (SELECT 1 FROM rate_snapshots rs_scope WHERE rs_scope.channel_id = " + channelExpr + " AND " + identity + " AND rs_scope.key_count > 0)")
-	case RateScopeBound:
-		return q.Where("(EXISTS (SELECT 1 FROM downstream_key_bindings db_scope WHERE db_scope.upstream_channel_id = "+channelExpr+" AND (("+groupIDExpr+" IS NOT NULL AND db_scope.upstream_group_id = "+groupIDExpr+") OR (db_scope.upstream_group_id IS NULL AND db_scope.upstream_key_group = "+groupNameExpr+"))) OR EXISTS (SELECT 1 FROM downstream_channel_bindings legacy_scope WHERE legacy_scope.channel_id = "+channelExpr+" AND legacy_scope.group_name = "+groupNameExpr+" AND legacy_scope.active = ?))", true)
 	default:
 		return q
 	}
@@ -457,7 +473,7 @@ func applyRateScope(q *gorm.DB, scope RateScope, channelExpr, groupIDExpr, group
 
 func (r *Rates) ListRateGroups(scope RateScope) ([]RateGroupView, error) {
 	var snapshots []RateSnapshot
-	q := applyRateScope(r.db.Model(&RateSnapshot{}), scope, "rate_snapshots.channel_id", "rate_snapshots.group_id", "rate_snapshots.model_name")
+	q := r.applyReadScope(r.nativeScope.upstream(r.db.Model(&RateSnapshot{}), "rate_snapshots.channel_id", false), scope, "rate_snapshots.channel_id", "rate_snapshots.group_id", "rate_snapshots.model_name")
 	if err := q.Order("channel_id ASC, model_name ASC").Find(&snapshots).Error; err != nil {
 		return nil, err
 	}
@@ -516,7 +532,7 @@ func (r *Rates) ListChanges(channelID uint, limit int) ([]RateChangeLog, error) 
 	if limit <= 0 {
 		limit = 50
 	}
-	q := r.db.Model(&RateChangeLog{}).Order("changed_at DESC").Limit(limit)
+	q := r.nativeScope.upstream(r.db.Model(&RateChangeLog{}), "channel_id", false).Order("changed_at DESC").Limit(limit)
 	if channelID != 0 {
 		q = q.Where("channel_id = ?", channelID)
 	}
@@ -535,7 +551,7 @@ func (r *Rates) ListChangesPage(channelID uint, page, pageSize int) ([]RateChang
 		pageSize = 20
 	}
 
-	q := r.db.Model(&RateChangeLog{})
+	q := r.nativeScope.upstream(r.db.Model(&RateChangeLog{}), "channel_id", false)
 	if channelID != 0 {
 		q = q.Where("channel_id = ?", channelID)
 	}
@@ -563,11 +579,11 @@ func (r *Rates) ListChangeViewsPage(channelID uint, scope RateScope, page, pageS
 		pageSize = 20
 	}
 
-	q := r.db.Model(&RateChangeLog{})
+	q := r.nativeScope.upstream(r.db.Model(&RateChangeLog{}), "rate_change_logs.channel_id", false)
 	if channelID != 0 {
 		q = q.Where("rate_change_logs.channel_id = ?", channelID)
 	}
-	q = applyRateScope(q, scope, "rate_change_logs.channel_id", "rate_change_logs.group_id", "rate_change_logs.model_name")
+	q = r.applyReadScope(q, scope, "rate_change_logs.channel_id", "rate_change_logs.group_id", "rate_change_logs.model_name")
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -642,6 +658,21 @@ func changesToKeys(items []RateChangeLog) []rateContextKey {
 	return out
 }
 
+// Use the same effective native associations for filtering and binding details.
+// Explicit legacy bindings take precedence over automatic key matches.
+func (r *Rates) nativeRateAssociations() *gorm.DB {
+	now := time.Now().UTC()
+	q := r.db.Table("native_key_associations AS a").Where("a.retired_at IS NULL AND a.active = ? AND a.reason IN ? AND a.valid_from <= ? AND a.valid_until > ? AND a.upstream_channel_id > 0 AND a.upstream_key_id > 0", true, []string{"matched", "manual_matched"}, now, now).
+		Where("NOT EXISTS (SELECT 1 FROM downstream_key_bindings b WHERE b.downstream_id = a.downstream_id AND b.downstream_channel_id = a.channel_id)")
+	if s := r.nativeScope; s != nil {
+		if s.DownstreamID == 0 {
+			return q.Where("1 = 0")
+		}
+		q = q.Where("a.downstream_id = ? AND a.channel_id IN ? AND a.upstream_channel_id IN ?", s.DownstreamID, s.GatewayIDs, s.UpstreamIDs)
+	}
+	return r.currentBindings(q, "a.downstream_id", "a.channel_id")
+}
+
 func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[rateContextKey][]DownstreamBindingRef, error) {
 	channels := make(map[uint]Channel)
 	bindings := make(map[rateContextKey][]DownstreamBindingRef)
@@ -664,7 +695,7 @@ func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[ra
 		channels[channel.ID] = channel
 	}
 	var bindingRows []DownstreamKeyBinding
-	if err := r.db.Where("upstream_channel_id IN ?", channelIDs).
+	if err := r.currentBindings(r.nativeScope.gateway(r.db), "downstream_id", "downstream_channel_id").Where("upstream_channel_id IN ?", channelIDs).
 		Order("downstream_channel_name ASC").Find(&bindingRows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -689,7 +720,7 @@ func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[ra
 		legacyKeys[rateNameLookupKey(snapshot.ChannelID, snapshot.ModelName)] = newRateContextKey(snapshot.ChannelID, snapshot.GroupID, snapshot.ModelName)
 	}
 	var legacyRows []DownstreamChannelBinding
-	if err := r.db.Where("channel_id IN ? AND active = ?", channelIDs, true).
+	if err := r.currentBindings(r.nativeScope.gateway(r.db), "downstream_id", "downstream_channel_id").Where("channel_id IN ? AND active = ?", channelIDs, true).
 		Order("downstream_channel_name ASC").Find(&legacyRows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -705,6 +736,29 @@ func (r *Rates) loadRateContext(keys []rateContextKey) (map[uint]Channel, map[ra
 		bindings[key] = appendBindingRef(bindings[key], DownstreamBindingRef{
 			ChannelID: binding.DownstreamChannelID, ChannelName: binding.DownstreamChannelName, Groups: groups,
 		})
+	}
+	var nativeRows []struct {
+		NativeKeyAssociation
+		ChannelName string
+		GroupsJSON  string
+	}
+	if err := r.nativeRateAssociations().Select("a.*, h.name AS channel_name, h.downstream_groups AS groups_json").
+		Joins("LEFT JOIN health_targets h ON h.downstream_id = a.downstream_id AND h.downstream_channel_id = a.channel_id").
+		Where("a.upstream_channel_id IN ?", channelIDs).Order("a.channel_id ASC, a.id ASC").Scan(&nativeRows).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, binding := range nativeRows {
+		key, ok := legacyKeys[rateNameLookupKey(binding.UpstreamChannelID, binding.GroupName)]
+		if !ok {
+			key = newRateContextKey(binding.UpstreamChannelID, nil, binding.GroupName)
+		}
+		var groups []string
+		_ = json.Unmarshal([]byte(binding.GroupsJSON), &groups)
+		name := binding.ChannelName
+		if name == "" {
+			name = "#" + strconv.FormatInt(binding.ChannelID, 10)
+		}
+		bindings[key] = appendBindingRef(bindings[key], DownstreamBindingRef{ChannelID: binding.ChannelID, ChannelName: name, Groups: groups})
 	}
 	return channels, bindings, nil
 }
@@ -811,6 +865,12 @@ func (r *Rates) AggregateBalanceTrend(days int) ([]DailyAggregate, error) {
 	since := today.AddDate(0, 0, -(days - 1))
 
 	dayExpr := trendDaySQL(r.db, "sampled_at")
+	scopeWhere := ""
+	args := []any{since}
+	if r.nativeScope != nil {
+		scopeWhere = " AND channel_id IN ?"
+		args = append(args, r.nativeScope.UpstreamIDs)
+	}
 	query := fmt.Sprintf(`
 		SELECT day, COALESCE(SUM(balance), 0) AS balance
 		FROM (
@@ -820,15 +880,15 @@ func (r *Rates) AggregateBalanceTrend(days int) ([]DailyAggregate, error) {
 					ORDER BY sampled_at DESC, id DESC
 				) AS row_num
 			FROM balance_snapshots
-			WHERE sampled_at >= ?
+			WHERE sampled_at >= ?%s
 		) AS latest
 		WHERE row_num = 1
 		GROUP BY day
 		ORDER BY day
-	`, dayExpr, dayExpr)
+	`, dayExpr, dayExpr, scopeWhere)
 
 	var rows []dailyBalanceAggregateRow
-	if err := r.db.Raw(query, since).Scan(&rows).Error; err != nil {
+	if err := r.db.Raw(query, args...).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -851,6 +911,15 @@ func (r *Rates) AggregateCostTrend(days int) ([]DailyCostAggregate, error) {
 	since := today.AddDate(0, 0, -(days - 1))
 
 	dayExpr := trendDaySQL(r.db, "sampled_at")
+	scopeWhere := ""
+	args := []any{since}
+	if r.db.Dialector.Name() == "mysql" {
+		args[0] = since.Format("2006-01-02 15:04:05")
+	}
+	if r.nativeScope != nil {
+		scopeWhere = " AND channel_id IN ?"
+		args = append(args, r.nativeScope.UpstreamIDs)
+	}
 	query := fmt.Sprintf(`
 		SELECT day, COALESCE(SUM(today_cost), 0) AS cost
 		FROM (
@@ -860,15 +929,15 @@ func (r *Rates) AggregateCostTrend(days int) ([]DailyCostAggregate, error) {
 					ORDER BY sampled_at DESC, id DESC
 				) AS row_num
 			FROM cost_snapshots
-			WHERE sampled_at >= ?
+			WHERE sampled_at >= ?%s
 		) AS latest
 		WHERE row_num = 1
 		GROUP BY day
 		ORDER BY day
-	`, dayExpr, dayExpr)
+	`, dayExpr, dayExpr, scopeWhere)
 
 	var rows []dailyCostAggregateRow
-	if err := r.db.Raw(query, since).Scan(&rows).Error; err != nil {
+	if err := r.db.Raw(query, args...).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 {
@@ -893,6 +962,9 @@ type dailyCostAggregateRow struct {
 }
 
 func trendDaySQL(db *gorm.DB, column string) string {
+	if db.Dialector.Name() == "postgres" {
+		return fmt.Sprintf("TO_CHAR(%s AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD')", column)
+	}
 	if db.Dialector.Name() == "mysql" {
 		return fmt.Sprintf("DATE_FORMAT(%s, '%%Y-%%m-%%d')", column)
 	}

@@ -43,7 +43,7 @@ func DefaultStrategyPolicy() StrategyPolicy {
 		MinRatioChangePct: 0, RaiseCooldownMinutes: 30, LowerCooldownMinutes: 30,
 		RaiseMinCoverage: 0.50, LowerMinCoverage: 0.80, MinRevenue: 1.0,
 		DailyMaxRaisePct: 0, DailyMaxLowerPct: 0.10,
-		MaxConsecutiveRaises: 0, MaxConsecutiveLowers: 3,
+		MaxConsecutiveRaises: 0, MaxConsecutiveLowers: 3, ConsecutiveResetMinutes: 1440,
 		RaiseToLowerLockMinutes: 180, LowerToRaiseLockMinutes: 0,
 		EmergencyRaiseEnabled: false, EmergencyMargin: 0.08, EmergencyMaxRaisePct: 0.05,
 		MaxPrimaryShare: 0.70, MinPrimaryChannels: 2,
@@ -418,6 +418,7 @@ type EffectiveStrategyPriceControl struct {
 	DailyMaxLowerPct         float64
 	MaxConsecutiveRaises     int
 	MaxConsecutiveLowers     int
+	ConsecutiveResetMinutes  int
 	RaiseToLowerLockMinutes  int
 	LowerToRaiseLockMinutes  int
 	EmergencyRaiseEnabled    bool
@@ -444,13 +445,14 @@ func EffectiveStrategyPriceControlForGroup(policy StrategyPolicy, group string) 
 		DailyMaxLowerPct:         policy.DailyMaxLowerPct,
 		MaxConsecutiveRaises:     policy.MaxConsecutiveRaises,
 		MaxConsecutiveLowers:     policy.MaxConsecutiveLowers,
+		ConsecutiveResetMinutes:  policy.ConsecutiveResetMinutes,
 		RaiseToLowerLockMinutes:  policy.RaiseToLowerLockMinutes,
 		LowerToRaiseLockMinutes:  policy.LowerToRaiseLockMinutes,
 		EmergencyRaiseEnabled:    policy.EmergencyRaiseEnabled,
 		EmergencyMargin:          policy.EmergencyMargin,
 		EmergencyMaxRaisePct:     policy.EmergencyMaxRaisePct,
-		AutoRaisePrice:           policy.AutoRaisePrice,
-		AutoLowerPrice:           policy.AutoLowerPrice,
+		// Global switches are master gates, never implicit group selections.
+		// Missing entries or nil direction pointers deny automatic pricing.
 	}
 	override, ok := policy.GroupPriceControls[strings.TrimSpace(group)]
 	if !ok {
@@ -472,10 +474,10 @@ func EffectiveStrategyPriceControlForGroup(policy StrategyPolicy, group string) 
 		value.MinRevenue = *override.MinRevenue
 	}
 	if override.AutoRaisePrice != nil {
-		value.AutoRaisePrice = *override.AutoRaisePrice
+		value.AutoRaisePrice = policy.AutoRaisePrice && *override.AutoRaisePrice
 	}
 	if override.AutoLowerPrice != nil {
-		value.AutoLowerPrice = *override.AutoLowerPrice
+		value.AutoLowerPrice = policy.AutoLowerPrice && *override.AutoLowerPrice
 	}
 	return value
 }

@@ -1,4 +1,4 @@
-"use client"
+'use client'
 
 import {
   createContext,
@@ -8,21 +8,48 @@ import {
   useMemo,
   useState,
   type ReactNode,
-} from "react"
-import {
-  apiFetch,
-  setUnauthorizedHandler,
-} from "@/lib/api"
+} from 'react'
 
-type AuthStatus = "loading" | "anonymous" | "authenticated"
+import { GlobalStepUpDialog } from '@/components/auth/global-step-up-dialog'
+import { apiFetch, setUnauthorizedHandler, isApiError } from '@/lib/api'
+import {
+  isNativeAuth,
+  nativeAuthHint,
+  notifyNativeParent,
+  setNativeAuth,
+} from '@/lib/native-auth'
+
+type AuthStatus = 'loading' | 'anonymous' | 'authenticated'
 
 interface AuthContextValue {
   status: AuthStatus
+  authProvider: 'newapi' | null
+  nativeUserID: number | null
+  nativeSessionExpired: boolean
+  nativePartialScope: boolean
   username: string | null
-  /** 后端关闭了鉴权（AUTH_ENABLED=false），整套 UI 当作"已登录"渲染。 */
+  displayName: string | null
+  /** 后端关闭了鉴权（AUTH_ENABLED=false），整套 UI 当作"匿名超管"渲染。 */
   authDisabled: boolean
+  isSuperAdmin: boolean
+  /** 已做蕴含展开的有效权限集合（null 表示尚未加载，authDisabled 时为空集）。 */
+  permissions: Set<string> | null
+  /** 权限视图版本号；变更说明管理员调整了我的角色，需要刷新界面。 */
+  permissionsVersion: number
+  /** step-up 再认证窗口的截止时间戳（秒），0 表示未提权。 */
+  elevatedUntil: number
+  /** 首次登录/管理员重置口令后必须先改密。 */
+  mustChangePassword: boolean
+  /** 单权限判定。authDisabled 或超管恒 true。 */
+  can: (perm: string) => boolean
+  /** 任一权限判定。 */
+  canAny: (perms: string[]) => boolean
   login: (username: string, password: string) => Promise<void>
   logout: () => Promise<void>
+  /** step-up：高危操作前重新输口令（5 分钟窗口）。 */
+  stepUp: (password: string) => Promise<void>
+  /** 重新拉取 /auth/me（管理员改了我的角色后界面自动对齐）。 */
+  refreshMe: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -31,97 +58,250 @@ interface LoginResponse {
   expires_at?: number
   username: string
   auth_disabled?: boolean
+  must_change_password?: boolean
 }
 
-interface MeResponse {
+export interface MeResponse {
+  native_partial_scope?: boolean
+  auth_provider?: 'newapi'
+  native_user_id?: number
   username: string
+  display_name?: string
   auth_disabled?: boolean
+  is_super_admin?: boolean
+  permissions?: string[]
+  permissions_version?: number
+  elevated_until?: number
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-	useEffect(() => {
-	  // Upgrade cleanup: browser sessions now live in an HttpOnly Cookie.
-	  window.localStorage.removeItem("uh_token")
-	}, [])
+  useEffect(() => {
+    // Upgrade cleanup: browser sessions now live in an HttpOnly Cookie.
+    window.localStorage.removeItem('uh_token')
+  }, [])
 
-	// 启动时无论有没有 token 都先 /auth/me 探测一次，因为后端可能开了"无鉴权模式"。
-  const [status, setStatus] = useState<AuthStatus>("loading")
+  // 启动时无论有没有 token 都先 /auth/me 探测一次，因为后端可能开了"无鉴权模式"。
+  const [status, setStatus] = useState<AuthStatus>('loading')
+  const [authProvider, setAuthProvider] = useState<'newapi' | null>(() => {
+    const native = nativeAuthHint()
+    return native ? 'newapi' : null
+  })
+  const [nativeUserID, setNativeUserID] = useState<number | null>(null)
+  const [nativeSessionExpired, setNativeSessionExpired] = useState(false)
+  const [nativePartialScope, setNativePartialScope] = useState(false)
   const [username, setUsername] = useState<string | null>(null)
+  const [displayName, setDisplayName] = useState<string | null>(null)
   const [authDisabled, setAuthDisabled] = useState(false)
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false)
+  const [permissions, setPermissions] = useState<Set<string> | null>(null)
+  const [permissionsVersion, setPermissionsVersion] = useState(0)
+  const [elevatedUntil, setElevatedUntil] = useState(0)
+  const [mustChangePassword, setMustChangePassword] = useState(false)
+
+  const applyMe = useCallback((me: MeResponse) => {
+    const native = me.auth_provider === 'newapi'
+    setNativeAuth(native)
+    setAuthProvider(native ? 'newapi' : null)
+    setNativeUserID(native ? (me.native_user_id ?? null) : null)
+    setNativeSessionExpired(false)
+    setNativePartialScope(native && me.native_partial_scope === true)
+    if (me.auth_disabled) {
+      setAuthDisabled(true)
+      setIsSuperAdmin(true)
+      setPermissions(new Set())
+      setUsername(me.username ?? 'anonymous')
+      setStatus('authenticated')
+      return
+    }
+    setAuthDisabled(false)
+    setUsername(me.username ?? null)
+    setDisplayName(me.display_name ?? null)
+    setIsSuperAdmin(Boolean(me.is_super_admin))
+    setPermissions(new Set(me.permissions ?? []))
+    setPermissionsVersion(me.permissions_version ?? 0)
+    setElevatedUntil(me.elevated_until ?? 0)
+    setStatus('authenticated')
+  }, [])
+
+  const refreshMe = useCallback(async () => {
+    const me = await apiFetch<MeResponse>('/auth/me', {
+      skipAuthErrorHandler: true,
+    })
+    applyMe(me)
+  }, [applyMe])
 
   useEffect(() => {
     let cancelled = false
-    apiFetch<MeResponse>("/auth/me", { skipAuthErrorHandler: true })
+    setNativeAuth(nativeAuthHint())
+    apiFetch<MeResponse>('/auth/me', { skipAuthErrorHandler: true })
       .then((me) => {
         if (cancelled) return
-        if (me.auth_disabled) {
-          setAuthDisabled(true)
-          setUsername(me.username)
-          setStatus("authenticated")
-          return
-        }
-        // 后端开启鉴权：me 成功说明现有会话仍有效
-        setUsername(me.username)
-        setStatus("authenticated")
+        applyMe(me)
       })
-      .catch(() => {
+      .catch((error) => {
         if (cancelled) return
         // me 失败：会话不存在或已失效；显示登录页
         setUsername(null)
-        setStatus("anonymous")
+        setPermissions(null)
+        setStatus('anonymous')
+        setNativeSessionExpired(isApiError(error, 401))
+        if (isNativeAuth() && isApiError(error, 401))
+          notifyNativeParent('upstreamops.session.expired')
       })
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [applyMe])
 
   // 注册全局 401 回调：让 apiFetch 在任何业务请求 401 时把我们打回登录页。
   // 鉴权关闭时不可能拿到 401，这里也无害。
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      setNativeSessionExpired(true)
       setAuthDisabled(false)
       setUsername(null)
-      setStatus("anonymous")
+      setPermissions(null)
+      setStatus('anonymous')
     })
     return () => setUnauthorizedHandler(null)
   }, [])
 
-  const login = useCallback(async (u: string, p: string) => {
-    const res = await apiFetch<LoginResponse>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ username: u, password: p }),
-      skipAuthErrorHandler: true,
-    })
-    if (res.auth_disabled) {
-      setAuthDisabled(true)
-    } else {
-      setAuthDisabled(false)
-    }
-    setUsername(res.username)
-    setStatus("authenticated")
-  }, [])
+  const login = useCallback(
+    async (u: string, p: string) => {
+      const res = await apiFetch<LoginResponse>('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: u, password: p }),
+        skipAuthErrorHandler: true,
+      })
+      if (res.auth_disabled) {
+        setAuthDisabled(true)
+        setIsSuperAdmin(true)
+        setPermissions(new Set())
+      } else {
+        setAuthDisabled(false)
+        setMustChangePassword(Boolean(res.must_change_password))
+        // 登录后立即拉全量权限视图。
+        const me = await apiFetch<MeResponse>('/auth/me', {
+          skipAuthErrorHandler: true,
+        })
+        applyMe({
+          ...me,
+          must_change_password: res.must_change_password,
+        } as MeResponse)
+      }
+      setStatus('authenticated')
+    },
+    [applyMe]
+  )
 
   const logout = useCallback(async () => {
+    if (authProvider === 'newapi') {
+      notifyNativeParent('upstreamops.logout')
+      setNativeSessionExpired(true)
+      setStatus('anonymous')
+      return
+    }
     // 鉴权关闭时 logout 按钮在 UI 上不会展示，这里仍保留兜底逻辑
-    await apiFetch("/auth/logout", {
-      method: "POST",
+    await apiFetch('/auth/logout', {
+      method: 'POST',
       skipAuthErrorHandler: true,
     }).catch(() => {})
     setUsername(null)
-    setStatus("anonymous")
-  }, [])
+    setPermissions(null)
+    setElevatedUntil(0)
+    setStatus('anonymous')
+  }, [authProvider])
+
+  const stepUp = useCallback(
+    async (password: string) => {
+      if (authProvider === 'newapi') {
+        notifyNativeParent('upstreamops.security')
+        return
+      }
+      const res = await apiFetch<{ elevated_until?: number }>('/auth/step-up', {
+        method: 'POST',
+        body: JSON.stringify({ password }),
+        skipAuthErrorHandler: true,
+      })
+      setElevatedUntil(
+        res.elevated_until ?? Math.floor(Date.now() / 1000) + 300
+      )
+    },
+    [authProvider]
+  )
+
+  const can = useCallback(
+    (perm: string) => {
+      if (authDisabled || isSuperAdmin) return true
+      if (!permissions) return false
+      return permissions.has(perm)
+    },
+    [authDisabled, isSuperAdmin, permissions]
+  )
+
+  const canAny = useCallback(
+    (perms: string[]) => perms.some((p) => can(p)),
+    [can]
+  )
 
   const value = useMemo(
-    () => ({ status, username, authDisabled, login, logout }),
-    [status, username, authDisabled, login, logout],
+    () => ({
+      status,
+      authProvider,
+      nativeUserID,
+      nativeSessionExpired,
+      nativePartialScope,
+      username,
+      displayName,
+      authDisabled,
+      isSuperAdmin,
+      permissions,
+      permissionsVersion,
+      elevatedUntil,
+      mustChangePassword,
+      can,
+      canAny,
+      login,
+      logout,
+      stepUp,
+      refreshMe,
+    }),
+    [
+      status,
+      authProvider,
+      nativeUserID,
+      nativeSessionExpired,
+      nativePartialScope,
+      username,
+      displayName,
+      authDisabled,
+      isSuperAdmin,
+      permissions,
+      permissionsVersion,
+      elevatedUntil,
+      mustChangePassword,
+      can,
+      canAny,
+      login,
+      logout,
+      stepUp,
+      refreshMe,
+    ]
   )
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+      {/* 全站唯一的 step-up 口令对话框：任何 apiFetch 命中 403 step_up_required
+          都会经全局提示器弹到这里，验证通过后原请求自动重放。 */}
+      {authProvider !== 'newapi' && <GlobalStepUpDialog />}
+    </AuthContext.Provider>
+  )
 }
 
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext)
   if (!ctx) {
-    throw new Error("useAuth must be used within AuthProvider")
+    throw new Error('useAuth must be used within AuthProvider')
   }
   return ctx
 }

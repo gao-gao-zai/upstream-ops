@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +12,7 @@ import (
 )
 
 const apiKeyCacheTTL = 30 * time.Minute
+const apiKeyProbeCooldown = 5 * time.Minute
 
 type apiKeyCacheID struct {
 	ChannelID uint
@@ -18,10 +20,11 @@ type apiKeyCacheID struct {
 }
 
 type apiKeyCacheEntry struct {
-	Value        string
-	ExpiresAt    time.Time
-	Version      uint64
-	ChannelEpoch uint64
+	Value            string
+	ExpiresAt        time.Time
+	Version          uint64
+	ChannelEpoch     uint64
+	UnavailableUntil time.Time
 }
 
 func (s *Service) cachedAPIKey(
@@ -32,6 +35,9 @@ func (s *Service) cachedAPIKey(
 ) (string, uint64, error) {
 	cacheID := apiKeyCacheID{ChannelID: channel.ID, KeyID: keyID}
 	if entry, ok := s.loadAPIKeyCache(cacheID); ok {
+		if time.Now().Before(entry.UnavailableUntil) {
+			return "", 0, connector.ErrHealthProbeUnavailable
+		}
 		return entry.Value, entry.Version, nil
 	}
 
@@ -39,16 +45,21 @@ func (s *Service) cachedAPIKey(
 	lock.Lock()
 	defer lock.Unlock()
 	if entry, ok := s.loadAPIKeyCache(cacheID); ok {
+		if time.Now().Before(entry.UnavailableUntil) {
+			return "", 0, connector.ErrHealthProbeUnavailable
+		}
 		return entry.Value, entry.Version, nil
 	}
 
 	conn, session, err := s.prepareAPIKeyReveal(ctx, channel, resolved)
 	if err != nil {
-		return "", 0, err
+		s.cooldownAPIKey(cacheID, 0)
+		return "", 0, fmt.Errorf("%w: 无法获取上游管理会话", connector.ErrHealthProbeUnavailable)
 	}
 	key, version, err := s.revealAndCacheAPIKey(ctx, channel, resolved, conn, session, cacheID)
 	if err != nil {
-		return "", 0, err
+		s.cooldownAPIKey(cacheID, 0)
+		return "", 0, fmt.Errorf("%w: 无法读取探测密钥", connector.ErrHealthProbeUnavailable)
 	}
 	return key, version, nil
 }
@@ -66,16 +77,48 @@ func (s *Service) refreshAPIKeyAfterAuthFailure(
 	defer lock.Unlock()
 
 	if entry, ok := s.loadAPIKeyCache(cacheID); ok && entry.Version != failedVersion {
+		if time.Now().Before(entry.UnavailableUntil) {
+			return "", connector.ErrHealthProbeUnavailable
+		}
 		return entry.Value, nil
 	}
 	s.apiKeyCache.Delete(cacheID)
 
 	conn, session, err := s.prepareAPIKeyReveal(ctx, channel, resolved)
 	if err != nil {
-		return "", err
+		s.cooldownAPIKey(cacheID, 0)
+		return "", fmt.Errorf("%w: 无法获取上游管理会话", connector.ErrHealthProbeUnavailable)
 	}
 	key, _, err := s.revealAndCacheAPIKey(ctx, channel, resolved, conn, session, cacheID)
+	if err != nil {
+		s.cooldownAPIKey(cacheID, 0)
+		return "", fmt.Errorf("%w: 无法读取探测密钥", connector.ErrHealthProbeUnavailable)
+	}
 	return key, err
+}
+
+// Caller holds the per-key lock, or supplies the failed version for CAS.
+func (s *Service) cooldownAPIKey(cacheID apiKeyCacheID, failedVersion uint64) {
+	now := time.Now()
+	entry := apiKeyCacheEntry{ExpiresAt: now.Add(apiKeyProbeCooldown), Version: s.apiKeySerial.Add(1), ChannelEpoch: s.apiKeyEpoch(cacheID.ChannelID).Load()}
+	if raw, exists := s.apiKeyCache.Load(cacheID); exists {
+		current, ok := raw.(apiKeyCacheEntry)
+		if !ok || (failedVersion != 0 && current.Version != failedVersion) {
+			return
+		}
+		entry = current
+		entry.UnavailableUntil = now.Add(apiKeyProbeCooldown)
+		if entry.ExpiresAt.Before(entry.UnavailableUntil) {
+			entry.UnavailableUntil = entry.ExpiresAt
+		}
+		s.apiKeyCache.CompareAndSwap(cacheID, raw, entry)
+		return
+	}
+	if failedVersion != 0 {
+		return
+	}
+	entry.UnavailableUntil = entry.ExpiresAt
+	s.storeAPIKeyCache(cacheID, entry)
 }
 
 func (s *Service) prepareAPIKeyReveal(
@@ -117,6 +160,7 @@ func (s *Service) revealAndCacheAPIKey(
 		ChannelEpoch: epoch,
 	}
 	s.storeAPIKeyCache(cacheID, entry)
+	s.observeNativeKey(ctx, channel, &connector.APIKey{ID: cacheID.KeyID}, key, "reveal")
 	return key, version, nil
 }
 
@@ -153,7 +197,7 @@ func (s *Service) loadAPIKeyCache(cacheID apiKeyCacheID) (apiKeyCacheEntry, bool
 		return apiKeyCacheEntry{}, false
 	}
 	entry, ok := raw.(apiKeyCacheEntry)
-	if !ok || entry.Value == "" || time.Now().After(entry.ExpiresAt) ||
+	if !ok || (entry.Value == "" && !time.Now().Before(entry.UnavailableUntil)) || time.Now().After(entry.ExpiresAt) ||
 		entry.ChannelEpoch != s.apiKeyEpoch(cacheID.ChannelID).Load() {
 		s.apiKeyCache.Delete(cacheID)
 		return apiKeyCacheEntry{}, false
@@ -166,25 +210,51 @@ func (s *Service) apiKeyLock(cacheID apiKeyCacheID) *sync.Mutex {
 	return value.(*sync.Mutex)
 }
 
+// Probe readers may run concurrently. An explicit mutation waits for in-flight
+// probes of this key before invalidating or deleting its supplier identity.
+func (s *Service) apiKeyUseLock(cacheID apiKeyCacheID) *sync.RWMutex {
+	value, _ := s.apiKeyUseLocks.LoadOrStore(cacheID, &sync.RWMutex{})
+	return value.(*sync.RWMutex)
+}
+
 func (s *Service) apiKeyEpoch(channelID uint) *atomic.Uint64 {
 	value, _ := s.apiKeyEpochs.LoadOrStore(channelID, &atomic.Uint64{})
 	return value.(*atomic.Uint64)
 }
 
-func (s *Service) InvalidateAPIKey(channelID uint, keyID int64) {
+func (s *Service) InvalidateAPIKey(channelID uint, keyID int64) error {
 	cacheID := apiKeyCacheID{ChannelID: channelID, KeyID: keyID}
 	lock := s.apiKeyLock(cacheID)
 	lock.Lock()
+	s.nativeKeyMu.Lock()
+	var err error
+	if s.NativeKeys != nil {
+		err = s.NativeKeys.Invalidate(channelID, keyID)
+	}
 	s.apiKeyCache.Delete(cacheID)
+	s.nativeKeyMetadata.Delete(cacheID)
+	s.nativeKeyMu.Unlock()
 	lock.Unlock()
+	return err
 }
 
 func (s *Service) InvalidateAPIKeyCache(channelID uint) {
+	s.nativeKeyMu.Lock()
+	defer s.nativeKeyMu.Unlock()
 	s.apiKeyEpoch(channelID).Add(1)
+	if s.NativeKeys != nil {
+		_ = s.NativeKeys.Invalidate(channelID, 0)
+	}
 	s.apiKeyCache.Range(func(rawID, _ any) bool {
 		cacheID, ok := rawID.(apiKeyCacheID)
 		if ok && cacheID.ChannelID == channelID {
 			s.apiKeyCache.Delete(cacheID)
+		}
+		return true
+	})
+	s.nativeKeyMetadata.Range(func(rawID, _ any) bool {
+		if cacheID, ok := rawID.(apiKeyCacheID); ok && cacheID.ChannelID == channelID {
+			s.nativeKeyMetadata.Delete(cacheID)
 		}
 		return true
 	})

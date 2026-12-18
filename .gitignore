@@ -7,6 +7,7 @@
 
 /server
 /bin/
+/host-dist/
 /tmp/
 /upstream-ops
 /upstream-ops.exe
@@ -43,7 +44,7 @@ frontend/.vite/
 frontend/.turbo/
 
 # Embedded frontend dist — 仓库里只保留 .gitkeep 占位，
-# 真实 dist 在 docker build 阶段由 frontend-builder 填充。
+# 真实 dist 由 scripts/build-host.ps1 在宿主机生成。
 web/dist/*
 !web/dist/.gitkeep
 
@@ -69,6 +70,7 @@ cmd/seed-demo/
 
 # Frontend build info
 frontend/tsconfig.tsbuildinfo
+frontend/test-results/
 
 # 数据库导出与迁移工件 —— 生产数据快照，一次 git add -A 即泄密（HIGH-003）
 transfer/

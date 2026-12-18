@@ -8,12 +8,17 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
-func TestHealthLogsByTypeReturnsFetchedPagesOnTimeout(t *testing.T) {
+func TestHealthLogsByTypeReturnsFetchedPagesOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		page, _ := strconv.Atoi(r.URL.Query().Get("p"))
 		if page > 1 {
+			cancel()
 			<-r.Context().Done()
 			return
 		}
@@ -31,16 +36,10 @@ func TestHealthLogsByTypeReturnsFetchedPagesOnTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
 	svc := &Service{http: server.Client()}
 	logs, err := svc.healthLogsByType(ctx, server.URL, "1", "token", 2, time.Now().Add(-time.Hour), time.Now())
-	if err == nil {
-		t.Fatal("expected page 2 timeout")
-	}
-	if len(logs) != 100 {
-		t.Fatalf("fetched logs = %d, want 100 successful page items", len(logs))
-	}
+	require.Error(t, err)
+	require.Len(t, logs, 100, "cancelling page 2 must preserve the completed first page")
 }
 
 func TestHealthLogDurationParsing(t *testing.T) {

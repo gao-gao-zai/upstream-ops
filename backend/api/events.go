@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
@@ -30,10 +31,20 @@ func listEvents(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	applyVisibilityScope(c, &filter)
+	if value, exists := c.Get(nativeReadScopeKey); exists {
+		scope := value.(storage.NativeReadScope)
+		filter.NativeScope = scope.Copy()
+	}
 	events, total, err := d.Events.List(filter)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
+	}
+	if nativeScopedPrincipal(c) != nil {
+		for i := range events {
+			events[i].Sequence = 0
+		}
 	}
 	pages := 1
 	if total > 0 {
@@ -58,6 +69,14 @@ func getEvent(c *gin.Context, d *Deps) {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
+	// 单条事件同样受可见性约束：admin 事件对非超管等同不存在。
+	if !eventVisibleToPrincipal(*event, authz.FromContext(c)) || !nativeEventVisible(c, *event) {
+		fail(c, http.StatusNotFound, errors.New("事件不存在"))
+		return
+	}
+	if nativeScopedPrincipal(c) != nil {
+		event.Sequence = 0
+	}
 	c.JSON(http.StatusOK, gin.H{"data": event})
 }
 
@@ -67,11 +86,12 @@ func streamEvents(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	allowed := visibilityAllowFor(c)
 	ch, cancel := d.Events.Stream(128)
 	defer cancel()
 
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "no-cache, no-store")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	flusher, ok := c.Writer.(http.Flusher)
@@ -93,9 +113,22 @@ func streamEvents(c *gin.Context, d *Deps) {
 				return
 			}
 			flusher.Flush()
-		case event := <-ch:
+		case event, open := <-ch:
+			if !open {
+				return
+			}
 			if !eventMatchesFilter(event, filter) {
 				continue
+			}
+			// SSE 逐条过滤：非超管收不到 admin 事件。
+			if !visibilityAllows(allowed, event.Visibility) {
+				continue
+			}
+			if !nativeEventVisible(c, event) {
+				continue
+			}
+			if nativeScopedPrincipal(c) != nil {
+				event.Sequence = 0
 			}
 			data, err := json.Marshal(event)
 			if err != nil {
@@ -107,6 +140,41 @@ func streamEvents(c *gin.Context, d *Deps) {
 			flusher.Flush()
 		}
 	}
+}
+
+// visibilityAllowFor 计算当前主体的可见性白名单。
+// 超管（含匿名超管）不受限；普通用户 internal+public。
+func visibilityAllowFor(c *gin.Context) []string {
+	return visibilityAllowForPrincipal(authz.FromContext(c))
+}
+
+func visibilityAllowForPrincipal(principal *authz.Principal) []string {
+	if principal != nil && principal.IsSuperAdmin {
+		return nil
+	}
+	return []string{string(eventbus.VisibilityInternal), string(eventbus.VisibilityPublic)}
+}
+
+// applyVisibilityScope 把白名单推进 SQL（保证分页 total 正确）。
+func applyVisibilityScope(c *gin.Context, filter *storage.EventFilter) {
+	filter.VisibilityAllow = visibilityAllowFor(c)
+}
+
+// eventVisibleToPrincipal 单条事件的可见性判定。
+func eventVisibleToPrincipal(event eventbus.Event, principal *authz.Principal) bool {
+	return visibilityAllows(visibilityAllowForPrincipal(principal), event.Visibility)
+}
+
+func visibilityAllows(allowed []string, visibility eventbus.Visibility) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, v := range allowed {
+		if v == string(visibility) {
+			return true
+		}
+	}
+	return false
 }
 
 func eventFilterFromQuery(c *gin.Context) (storage.EventFilter, error) {

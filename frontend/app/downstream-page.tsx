@@ -1,7 +1,10 @@
 "use client"
 
-import { Fragment, useEffect, useMemo, useState, type FormEvent } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
 import { useSearchParams } from "react-router-dom"
+import { useTranslation } from "react-i18next"
+import { rechargeI18n } from "@/lib/i18n"
+import { configuredChannelGroups, invalidChannelGroups } from "@/lib/downstream-groups"
 import {
   AlertTriangle,
   ArrowRight,
@@ -48,6 +51,11 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { DownstreamMarginAnalytics } from "@/components/downstream/margin-analytics"
+import { NativeGroupRatioControl, NativeGroupRatioButton } from "@/components/downstream/native-group-ratio-control"
+import { NativeChannelControl } from "@/components/downstream/native-channel-control"
+import { NativeAssociationControl } from "@/components/downstream/native-association-control"
+import { NativeRelayKeyControl } from "@/components/downstream/native-relay-key-control"
+import { openNativeChannelEditor } from "@/lib/native-auth"
 import {
   Table,
   TableBody,
@@ -58,6 +66,7 @@ import {
 } from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
+import { useAuth } from "@/lib/auth-context"
 import type {
   Downstream,
   DownstreamKeyOption,
@@ -65,6 +74,8 @@ import type {
   DownstreamKeyOptionsResponse,
   DownstreamProbeResult,
   DownstreamRemoteChannel,
+  DownstreamChannelsWithOrphans,
+  OrphanDownstreamBinding,
   TemporaryGroupRatio,
 } from "@/lib/api-types"
 import { absoluteTime, channelTypeLabel, formatRatio } from "@/lib/format"
@@ -101,6 +112,24 @@ type BindingSort = "name" | "price" | "priority"
 type RatioOverrideMode = "until_change" | "always"
 type TemporaryMarginMode = "never" | "negative" | "threshold"
 
+function nativeAssociationLabel(reason: string) {
+  const labels: Record<string, string> = {
+    matched: "已自动关联",
+    mixed: "多 Key 归属或倍率不同",
+    pending: "待关联",
+    unavailable: "关联比对暂不可用",
+    no_active_keys: "没有有效 Key",
+    duplicate_key: "存在重复 Key",
+    inventory_missing: "缺少当前授权密钥库存",
+    candidate_conflict: "上游归属候选冲突",
+    masked_or_structured_key: "密钥遮盖或凭据格式未支持",
+    unsupported_provider: "渠道类型暂不支持自动关联",
+    unknown_endpoint: "上游端点身份不明",
+    credential_limit: "密钥数量或长度超出比对上限",
+  }
+  return labels[reason] ?? "待关联确认"
+}
+
 function keyOptionID(option: DownstreamKeyOption) {
   return `${option.upstream_channel_id}:${option.key.id}`
 }
@@ -115,6 +144,8 @@ function keyStatusLabel(status: string) {
       return "已过期"
     case "quota_exhausted":
       return "额度耗尽"
+    case "unknown":
+      return "未知"
     default:
       return status || "未知"
   }
@@ -204,6 +235,14 @@ function temporaryMarginLabel(item: TemporaryGroupRatio) {
 }
 
 export default function DownstreamPage() {
+  const { nativePartialScope, status } = useAuth()
+  if (status === "loading") return <div className="flex h-40 items-center justify-center"><Loader2 className="animate-spin" /></div>
+  if (nativePartialScope) return <div className="mx-auto w-full max-w-6xl space-y-3"><h1 className="text-lg font-semibold">渠道经营分析</h1><p className="text-xs text-muted-foreground">按当前授权的渠道范围汇总</p><DownstreamMarginAnalytics enabled readOnly /></div>
+  return <ConfiguredDownstreamPage />
+}
+
+function ConfiguredDownstreamPage() {
+  const { t } = useTranslation(undefined, { i18n: rechargeI18n })
   const [searchParams, setSearchParams] = useSearchParams()
   const activeTab = searchParams.get("tab") || "analytics"
   const { confirm, dialog: confirmDialog } = useConfirm()
@@ -213,6 +252,8 @@ export default function DownstreamPage() {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [channels, setChannels] = useState<DownstreamRemoteChannel[]>([])
+  const [orphanBindings, setOrphanBindings] = useState<OrphanDownstreamBinding[]>([])
+  const [cleaningBinding, setCleaningBinding] = useState<number | null>(null)
   const [keyOptions, setKeyOptions] = useState<DownstreamKeyOptionsResponse>({ items: [], errors: {} })
   const [channelsLoading, setChannelsLoading] = useState(false)
   const [keyOptionsLoading, setKeyOptionsLoading] = useState(false)
@@ -236,6 +277,11 @@ export default function DownstreamPage() {
   const [temporaryExpiryEnabled, setTemporaryExpiryEnabled] = useState(false)
   const [temporaryExpiresAt, setTemporaryExpiresAt] = useState("")
   const [temporarySaving, setTemporarySaving] = useState(false)
+  const [pricingGroup, setPricingGroup] = useState<string | null>(null)
+ const [nativeTemporaryGroup, setNativeTemporaryGroup] = useState<string | null>(null)
+  const [controlChannel, setControlChannel] = useState<DownstreamRemoteChannel | null>(null)
+  const [associationChannel, setAssociationChannel] = useState<DownstreamRemoteChannel | null>(null)
+  const [relayKeyChannel, setRelayKeyChannel] = useState<DownstreamRemoteChannel | null>(null)
 
   async function load() {
     setLoading(true)
@@ -256,6 +302,7 @@ export default function DownstreamPage() {
       } : emptyForm)
       if (!data?.enabled) {
         setChannels([])
+        setOrphanBindings([])
         setKeyOptions({ items: [], errors: {} })
         setTemporaryRatios([])
       }
@@ -266,25 +313,38 @@ export default function DownstreamPage() {
     }
   }
 
-  async function loadBindings() {
+  const loadBindings = useCallback(async () => {
     setChannelsLoading(true)
     setKeyOptionsLoading(true)
-    const channelsRequest = apiFetch<DownstreamRemoteChannel[]>("/downstream/channels")
-      .then(setChannels)
-      .catch((error) => toast.error((error as Error).message || "加载下游渠道失败"))
+    const channelsRequest = apiFetch<DownstreamChannelsWithOrphans | DownstreamRemoteChannel[]>("/downstream/channels?include_orphans=true")
+      .then((data) => {
+        setChannels(Array.isArray(data) ? data : data.items)
+        setOrphanBindings(Array.isArray(data) ? [] : data.orphan_bindings ?? [])
+      })
+      .catch((error) => {
+        setOrphanBindings([])
+        toast.error((error as Error).message || "加载下游渠道失败")
+      })
       .finally(() => setChannelsLoading(false))
-    const keyOptionsRequest = apiFetch<DownstreamKeyOptionsResponse>("/downstream/key-options")
+    let keyOptionsRequest: Promise<void>
+    if (item?.native_data_enabled) {
+      setKeyOptions({ items: [], errors: {} })
+      setKeyOptionsLoading(false)
+      keyOptionsRequest = Promise.resolve()
+    } else {
+      keyOptionsRequest = apiFetch<DownstreamKeyOptionsResponse>("/downstream/key-options")
       .then(setKeyOptions)
       .catch((error) => {
         setKeyOptions({ items: [], errors: {} })
         toast.error((error as Error).message || "加载上游 Key 失败")
       })
       .finally(() => setKeyOptionsLoading(false))
+    }
     const temporaryRatiosRequest = apiFetch<TemporaryGroupRatio[]>("/downstream/temporary-group-ratios")
       .then(setTemporaryRatios)
       .catch((error) => toast.error((error as Error).message || "加载临时倍率失败"))
     await Promise.all([channelsRequest, keyOptionsRequest, temporaryRatiosRequest])
-  }
+  }, [item?.native_data_enabled])
 
   useEffect(() => {
     void load()
@@ -293,7 +353,7 @@ export default function DownstreamPage() {
   useEffect(() => {
     if (!item?.enabled) return
     void loadBindings()
-  }, [item?.id, item?.enabled])
+  }, [item?.id, item?.enabled, loadBindings])
 
   const selectedOption = useMemo(
     () => keyOptions.items.find((option) => keyOptionID(option) === selectedOptionID) ?? null,
@@ -332,7 +392,7 @@ export default function DownstreamPage() {
     })
 
     for (const channel of sortedChannels) {
-      const channelGroups = downstreamChannelGroups(channel)
+      const channelGroups = configuredChannelGroups(channel)
       const names = channelGroups.length > 0 ? channelGroups : [""]
       for (const rawGroup of names) {
         const key = rawGroup || "__ungrouped__"
@@ -340,14 +400,14 @@ export default function DownstreamPage() {
         if (index == null) {
           index = groups.length
           indexes.set(key, index)
-          groups.push({ key, name: downstreamGroupName(rawGroup), channels: [], ungrouped: !rawGroup })
+          groups.push({ key, name: rawGroup ? downstreamGroupName(rawGroup) : t("Invalid references"), channels: [], ungrouped: !rawGroup })
         }
         groups[index].channels.push(channel)
       }
     }
 
     return groups.sort((a, b) => Number(a.ungrouped) - Number(b.ungrouped))
-  }, [bindingSort, channels, keyOptions.items])
+  }, [bindingSort, channels, keyOptions.items, t])
 
   const groupedKeyOptions = useMemo(() => {
     const groups: Array<{ key: string; name: string; type: string; options: DownstreamKeyOption[] }> = []
@@ -491,7 +551,7 @@ export default function DownstreamPage() {
   }
 
   function openRatioOverride(channel: DownstreamRemoteChannel) {
-    if (!channel.binding) return
+    if (!channel.binding || item?.local_writes_ready === false || item?.native_data_enabled) return
     setRatioChannel(channel)
     setRatioOverride(channel.binding.upstream_ratio_override?.toString() ?? "")
     setRatioOverrideMode(channel.binding.upstream_ratio_override_mode === "always" ? "always" : "until_change")
@@ -580,7 +640,7 @@ export default function DownstreamPage() {
   }
 
   async function saveRatioOverride(clear = false) {
-    if (!ratioChannel?.binding) return
+    if (!ratioChannel?.binding || item?.local_writes_ready === false || item?.native_data_enabled) return
     const currentRatio = bindingUpstreamRatio(ratioChannel.binding, keyOptions.items)
     const value = Number(ratioOverride)
     if (!clear && (!Number.isFinite(value) || value <= 0)) {
@@ -636,9 +696,65 @@ export default function DownstreamPage() {
     }
   }
 
+  async function cleanOrphanBinding(binding: OrphanDownstreamBinding) {
+    if (cleaningBinding !== null) return
+    const accepted = await confirm({
+      title: t('Clean orphan binding'),
+      description: t('The channel has been deleted. Clean this binding while retaining ownership history, monitoring and audit records. The supplier key is retained.'),
+      confirmLabel: t('Clean orphan binding'),
+      destructive: true,
+    })
+    if (!accepted) return
+    setCleaningBinding(binding.id)
+    try {
+      await apiFetch(`/downstream/channels/${binding.downstream_channel_id}/binding`, {
+        method: 'DELETE',
+        body: JSON.stringify({ expected_version: binding.cleanup_version }),
+      })
+      setOrphanBindings(current => current.filter(item => item.id !== binding.id))
+      setKeyOptions(current => ({
+        ...current,
+        items: current.items.map(option => option.upstream_channel_id === binding.upstream_channel_id && option.key.id === binding.upstream_key_id
+          ? { ...option, bound_channel_count: Math.max(0, option.bound_channel_count - 1) }
+          : option),
+      }))
+      toast.success(t('Orphan binding cleaned; supplier key retained.'))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t('Could not clean orphan binding.'))
+    } finally {
+      setCleaningBinding(null)
+    }
+  }
+
   const boundCount = channels.filter((channel) => channel.binding).length
   const optionErrorCount = Object.keys(keyOptions.errors ?? {}).length
   const bindingsLoading = channelsLoading || keyOptionsLoading
+  let connectionClass = "text-muted-foreground"
+  let connectionLabel = "尚未测试"
+  if (item?.native_data_enabled) {
+    connectionClass = "text-success"
+    connectionLabel = "本地直连"
+  } else if (item?.last_error) {
+    connectionClass = "text-danger"
+    connectionLabel = "连接异常"
+  } else if (item?.last_test_at) {
+    connectionClass = "text-success"
+    connectionLabel = "连接正常"
+  }
+  let roleLabel = ""
+  if (item?.remote_role != null) {
+    roleLabel = item.remote_role >= 100 ? " · Root" : ` · 角色 ${item.remote_role}`
+  }
+  let bindingDescription = `${boundCount} / ${channels.length} 个渠道已绑定`
+  if (!item) {
+    bindingDescription = "先保存下游 NewAPI 实例后再绑定渠道"
+  } else if (!item.enabled) {
+    bindingDescription = "启用下游实例后可以读取渠道并绑定 Key"
+  } else if (channelsLoading) {
+    bindingDescription = "正在读取下游渠道"
+  } else if (keyOptionsLoading) {
+    bindingDescription += " · 正在读取上游 Key"
+  }
 
   return (
     <div className="mx-auto w-full max-w-6xl space-y-3">
@@ -648,9 +764,9 @@ export default function DownstreamPage() {
           <p className="text-xs text-muted-foreground">当前安装仅管理一套下游实例</p>
         </div>
         {item ? (
-          <Badge variant="outline" className={item.last_error ? "text-danger" : item.last_test_at ? "text-success" : "text-muted-foreground"}>
+          <Badge variant="outline" className={connectionClass}>
             {item.last_error ? <XCircle className="size-3" /> : <CheckCircle2 className="size-3" />}
-            {item.last_error ? "连接异常" : item.last_test_at ? "连接正常" : "尚未测试"}
+            {connectionLabel}
           </Badge>
         ) : null}
       </div>
@@ -662,6 +778,14 @@ export default function DownstreamPage() {
           <TabsTrigger value="settings">实例设置</TabsTrigger>
         </TabsList>
       </Tabs>
+
+      {item?.native_data_enabled ? (
+        <Card className="border border-border shadow-none">
+          <CardContent className="py-3 text-sm text-muted-foreground">
+            已自动接入当前 NewAPI，无需填写站点连接凭据。渠道、请求日志及经营统计直接读取本地数据；渠道操作与策略执行使用 NewAPI 权限及安全验证。
+          </CardContent>
+        </Card>
+      ) : null}
 
       {activeTab === "analytics" ? <DownstreamMarginAnalytics enabled={Boolean(item?.enabled)} /> : null}
 
@@ -679,19 +803,19 @@ export default function DownstreamPage() {
                   <Label htmlFor="downstream-name">名称</Label>
                   <Input id="downstream-name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} required />
                 </div>
-                <div className="space-y-1.5">
+                {!item?.native_data_enabled ? <div className="space-y-1.5">
                   <Label htmlFor="downstream-user-id">Root User ID</Label>
                   <Input id="downstream-user-id" value={form.user_id} onChange={(event) => setForm({ ...form, user_id: event.target.value })} required />
-                </div>
+                </div> : null}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="downstream-url">站点地址</Label>
-                <Input id="downstream-url" type="url" placeholder="https://newapi.example.com" value={form.site_url} onChange={(event) => setForm({ ...form, site_url: event.target.value })} required />
+                <Input id="downstream-url" type="url" placeholder="https://newapi.example.com" value={form.site_url} onChange={(event) => setForm({ ...form, site_url: event.target.value })} disabled={item?.native_data_enabled} required />
               </div>
-              <div className="space-y-1.5">
+              {!item?.native_data_enabled ? <div className="space-y-1.5">
                 <Label htmlFor="downstream-token">系统访问令牌</Label>
                 <Input id="downstream-token" type="password" autoComplete="new-password" placeholder={item?.has_access_token ? "留空表示不修改" : "填写 Root 用户的系统访问令牌"} value={form.access_token} onChange={(event) => setForm({ ...form, access_token: event.target.value })} />
-              </div>
+              </div> : null}
               <div className="flex flex-col gap-3 rounded-md border border-border px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
@@ -717,13 +841,13 @@ export default function DownstreamPage() {
                 <div className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                   最近测试：{absoluteTime(item.last_test_at)}
                   {item.remote_version ? ` · ${item.remote_version}` : ""}
-                  {item.remote_role != null ? item.remote_role >= 100 ? " · Root" : ` · 角色 ${item.remote_role}` : ""}
+                  {roleLabel}
                   {item.last_error ? <p className="mt-1 text-danger">{item.last_error}</p> : null}
                 </div>
               ) : null}
 
               <div className="flex flex-wrap justify-end gap-2">
-                {item ? (
+                {item && !item.native_data_enabled ? (
                   <Button type="button" variant="ghost" className="mr-auto text-danger" onClick={remove}>
                     <Trash2 />删除
                   </Button>
@@ -745,15 +869,7 @@ export default function DownstreamPage() {
           <div>
             <CardTitle className="text-base">下游渠道绑定</CardTitle>
             <p className="mt-1 text-xs text-muted-foreground">
-              {!item
-                ? "先保存下游 NewAPI 实例后再绑定渠道"
-                : !item.enabled
-                  ? "启用下游实例后可以读取渠道并绑定 Key"
-                  : channelsLoading
-                    ? "正在读取下游渠道"
-                    : keyOptionsLoading
-                      ? `${boundCount} / ${channels.length} 个渠道已绑定 · 正在读取上游 Key`
-                    : `${boundCount} / ${channels.length} 个渠道已绑定`}
+              {bindingDescription}
               {item?.enabled && optionErrorCount > 0 ? ` · ${optionErrorCount} 个上游 Key 读取失败` : ""}
             </p>
           </div>
@@ -782,6 +898,43 @@ export default function DownstreamPage() {
             </div>
           ) : (
             <>
+            {orphanBindings.length > 0 ? (
+              <section className="mb-4 space-y-2" aria-label={t('Orphan bindings')}>
+                <p className="text-sm font-medium">{t('Orphan bindings')}</p>
+                <p className="text-xs text-muted-foreground">{t('These channels were deleted. Their manual bindings can be cleaned without deleting supplier keys or historical records.')}</p>
+                <div className="overflow-x-auto rounded-md border border-border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t('Deleted channel')}</TableHead>
+                        <TableHead>{t('Supplier key')}</TableHead>
+                        <TableHead className="text-right">{t('Actions')}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {orphanBindings.map(binding => (
+                        <TableRow key={binding.id}>
+                          <TableCell>
+                            <span className="break-words">{binding.downstream_channel_name || `#${binding.downstream_channel_id}`}</span>
+                            <span className="ml-2 text-xs text-muted-foreground">#{binding.downstream_channel_id}</span>
+                          </TableCell>
+                          <TableCell>
+                            <p className="break-words">{binding.upstream_key_name || `#${binding.upstream_key_id}`}</p>
+                            <p className="text-xs text-muted-foreground">{binding.upstream_channel_name}</p>
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Button type="button" variant="outline" size="sm" disabled={cleaningBinding !== null || channelsLoading} onClick={() => void cleanOrphanBinding(binding)}>
+                              {cleaningBinding === binding.id ? <Loader2 className="animate-spin" /> : <Unlink />}
+                              {t('Clean orphan binding')}
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </section>
+            ) : null}
             {optionErrorCount > 0 ? (
               <div className="mb-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
                 {Object.entries(keyOptions.errors).map(([name, message]) => (
@@ -801,15 +954,11 @@ export default function DownstreamPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {channelsLoading && channels.length === 0 ? (
+                {channels.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">
-                      <Loader2 className="mx-auto size-5 animate-spin" />
+                      {channelsLoading ? <Loader2 className="mx-auto size-5 animate-spin" /> : "暂无下游渠道"}
                     </TableCell>
-                  </TableRow>
-                ) : channels.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={5} className="h-28 text-center text-muted-foreground">暂无下游渠道</TableCell>
                   </TableRow>
                 ) : groupedChannels.map((group) => (
                   <Fragment key={group.key}>
@@ -821,18 +970,23 @@ export default function DownstreamPage() {
                           {!group.ungrouped ? (
                             <>
                               <Badge variant="outline" className="h-5 px-1.5 text-[10px] tabular-nums">
-                                下游倍率 {formatRatio(group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}
+                                下游倍率 {formatRatio(group.channels[0]?.downstream_group_ratios?.[group.key] ?? 0)}
                               </Badge>
-                              {temporaryRatios.find((item) => item.group === group.key) ? (() => {
-                                const temporary = temporaryRatios.find((item) => item.group === group.key)!
+                              {(() => {
+                                const temporary = temporaryRatios.find((item) => item.group === group.key)
+                                if (!temporary) { return null }
                                 return (
                                   <Badge variant="outline" className="h-5 border-warning/30 bg-warning/10 px-1.5 text-[10px] text-warning" title={temporary.last_margin_rate != null ? `最近利润率 ${(temporary.last_margin_rate * 100).toFixed(1)}%` : undefined}>
                                     临时 {formatRatio(temporary.temporary_ratio)} · {temporaryMarginLabel(temporary)}
                                     {temporary.expires_at ? ` · ${absoluteTime(temporary.expires_at)}` : ""}
                                   </Badge>
                                 )
-                              })() : null}
-                              <Button type="button" variant="ghost" size="icon-sm" title="设置临时分组倍率" onClick={() => openTemporaryRatio(group.key, group.channels[0]?.downstream_group_ratios?.[group.key] ?? 1)}>
+                              })()}
+                              {item?.native_data_enabled && item.group_ratio_controls_ready && (
+                                <NativeGroupRatioButton onClick={() => setPricingGroup(group.key)} />
+                              )}
+                              {item?.native_data_enabled && item.temporary_ratio_controls_ready && <NativeGroupRatioButton temporary onClick={() => setNativeTemporaryGroup(group.key)} />}
+                              <Button type="button" variant="ghost" size="icon-sm" title="设置临时分组倍率" disabled={item?.local_writes_ready === false || group.channels[0]?.downstream_group_ratios?.[group.key] === 0} onClick={() => openTemporaryRatio(group.key, group.channels[0]?.downstream_group_ratios?.[group.key] ?? 0)}>
                                 <Settings2 className="size-3.5" />
                               </Button>
                             </>
@@ -849,8 +1003,9 @@ export default function DownstreamPage() {
                               <Badge variant="outline" className="h-5 px-1.5 text-[10px]">{channelStatusLabel(channel.status)}</Badge>
                             </div>
                             <p className="mt-0.5 max-w-72 truncate text-xs text-muted-foreground">
-                              #{channel.id} · 优先级 {channel.priority}{channel.models ? ` · ${channel.models}` : ""}
+                              #{channel.id} · 优先级 {channel.priority} · 权重 {channel.weight}{channel.models ? ` · ${channel.models}` : ""}
                             </p>
+                            {invalidChannelGroups(channel).length > 0 ? <p className="text-xs text-warning">{t("Invalid references")}: {invalidChannelGroups(channel).join("、")} · {t("Not configured")}</p> : null}
                           </div>
                         </TableCell>
                         <TableCell>
@@ -871,7 +1026,28 @@ export default function DownstreamPage() {
                               ) : null}
                             </div>
                           ) : (
-                            <Badge variant="outline" className="bg-muted text-muted-foreground">未绑定</Badge>
+                            !channel.native_association_status && <Badge variant="outline" className="bg-muted text-muted-foreground">未绑定</Badge>
+                          )}
+                          {!channel.binding && channel.native_association_status && (
+                            <div className="space-y-1">
+                              <Badge variant="outline">{nativeAssociationLabel(channel.native_association_status)}</Badge>
+                              {[...new Map((channel.native_key_diagnostics ?? []).map(diagnostic => [
+                                JSON.stringify([diagnostic.upstream_channel_id, diagnostic.upstream_key_name, diagnostic.group_name ?? "", diagnostic.upstream_key_status, diagnostic.group_description ?? ""]),
+                                diagnostic,
+                              ] as const))].map(([diagnosticID, diagnostic]) => (
+                                <div key={diagnosticID} className="text-xs text-muted-foreground">
+                                  <p>{diagnostic.upstream_channel_name} · {diagnostic.upstream_key_name} · {diagnostic.group_name} · {keyStatusLabel(diagnostic.upstream_key_status)}</p>
+                                  {diagnostic.group_description && <p>{diagnostic.group_description}</p>}
+                                </div>
+                              ))}
+                              {channel.native_associations?.map((association) => (
+                                <p key={association.id} className="max-w-72 text-xs text-muted-foreground">
+                                  {association.reason === "matched" ? `${association.upstream_channel_name} · ${association.upstream_key_name} · ${association.group_name} · 倍率 ${formatRatio(association.ratio ?? null)}` : nativeAssociationLabel(association.reason)}
+                                  {!association.active && association.reason === "matched" && " · Key 已停用"}
+                                  {association.manual && " · 人工确认"}
+                                </p>
+                              ))}
+                            </div>
                           )}
                         </TableCell>
                         <TableCell>
@@ -885,31 +1061,45 @@ export default function DownstreamPage() {
                                   </p>
                                 ) : null}
                               </div>
-                              <Button type="button" variant="ghost" size="icon-sm" title="设置上游倍率覆写" onClick={() => openRatioOverride(channel)}>
+                              {!item?.native_data_enabled && item?.local_writes_ready !== false && <Button type="button" variant="ghost" size="icon-sm" title="设置上游倍率覆写" onClick={() => openRatioOverride(channel)}>
                                 <Settings2 className="size-3.5" />
-                              </Button>
+                              </Button>}
                             </div>
                           ) : (
                             <span className="text-xs text-muted-foreground">—</span>
                           )}
                         </TableCell>
                         <TableCell>
-                          {channel.binding ? (
+                          {channel.binding && (
                             <Badge variant="outline" className={cn("h-6", keyStatusClass(channel.binding.upstream_key_status))}>
                               {keyStatusLabel(channel.binding.upstream_key_status)}
                             </Badge>
-                          ) : (
+                          )}
+                          {!channel.binding && Boolean(channel.native_key_diagnostics?.length) && (
+                            <div className="flex flex-wrap gap-1">
+                              {[...new Set(channel.native_key_diagnostics?.map(diagnostic => diagnostic.upstream_key_status))].map(status => (
+                                <Badge key={status} variant="outline" className={cn("h-6", keyStatusClass(status))}>{keyStatusLabel(status)}</Badge>
+                              ))}
+                            </div>
+                          )}
+                          {!channel.binding && !channel.native_key_diagnostics?.length && (
                             <span className="text-xs text-muted-foreground">—</span>
                           )}
                         </TableCell>
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-2">
-                            <Button type="button" variant="outline" size="sm" onClick={() => openSelector(channel)}>
+                            {item?.native_association_confirmation_allowed && !channel.binding && <Button type="button" variant="outline" size="sm" onClick={() => setAssociationChannel(channel)}>确认归属</Button>}
+                            {item?.native_key_control_allowed && <Button type="button" variant="outline" size="sm" onClick={() => setRelayKeyChannel(channel)}>替换 Key</Button>}
+                            {item?.native_data_enabled && <Button type="button" variant="outline" size="sm" onClick={() => openNativeChannelEditor(channel.id)}>编辑 NewAPI 渠道</Button>}
+                            {item?.channel_controls_ready && <Button type="button" variant="outline" size="sm" disabled={channel.status !== 1} onClick={() => setControlChannel(channel)}>
+                              <SlidersHorizontal className="size-3.5" aria-hidden="true" />调度设置
+                            </Button>}
+                            <Button type="button" variant="outline" size="sm" disabled={item?.local_writes_ready === false} onClick={() => openSelector(channel)}>
                               <Link2 className="size-3.5" />
                               {channel.binding ? "更换" : "绑定"}
                             </Button>
                             {channel.binding ? (
-                              <Button type="button" variant="ghost" size="sm" className="text-danger" onClick={() => unbind(channel)}>
+                              <Button type="button" variant="ghost" size="sm" className="text-danger" disabled={item?.local_writes_ready === false} onClick={() => unbind(channel)}>
                                 <Unlink className="size-3.5" />
                                 解除
                               </Button>
@@ -927,6 +1117,12 @@ export default function DownstreamPage() {
           )}
         </CardContent>
       </Card> : null}
+
+      {nativeTemporaryGroup && <NativeGroupRatioControl temporary key={`temporary:${nativeTemporaryGroup}`} group={nativeTemporaryGroup} legacy={temporaryRatios.find(entry => entry.group === nativeTemporaryGroup)} onClose={() => setNativeTemporaryGroup(null)} onUpdated={() => void loadBindings()} />}
+      {pricingGroup && <NativeGroupRatioControl key={pricingGroup} group={pricingGroup} onClose={() => setPricingGroup(null)} onUpdated={() => void loadBindings()} />}
+      {controlChannel && <NativeChannelControl key={controlChannel.id} channel={controlChannel} onClose={() => setControlChannel(null)} onUpdated={() => void loadBindings()} />}
+      {associationChannel && <NativeAssociationControl key={associationChannel.id} channel={associationChannel} onClose={() => setAssociationChannel(null)} onUpdated={() => void loadBindings()} />}
+      {relayKeyChannel && <NativeRelayKeyControl key={relayKeyChannel.id} channel={relayKeyChannel} onClose={() => setRelayKeyChannel(null)} onUpdated={() => void loadBindings()} />}
 
       <Sheet open={statsSheetOpen} onOpenChange={setStatsSheetOpen}>
         <SheetContent className="w-full sm:max-w-md">
@@ -1044,7 +1240,7 @@ export default function DownstreamPage() {
           <SheetHeader>
             <SheetTitle>临时分组倍率</SheetTitle>
             <SheetDescription>
-              {temporaryGroup ? `${temporaryGroup} · 当前倍率 ${formatRatio(channels.find((channel) => downstreamChannelGroups(channel).includes(temporaryGroup))?.downstream_group_ratios?.[temporaryGroup] ?? 1)}` : "设置下游分组的临时倍率"}
+              {temporaryGroup ? `${temporaryGroup} · 当前倍率 ${formatRatio(channels.find((channel) => downstreamChannelGroups(channel).includes(temporaryGroup))?.downstream_group_ratios?.[temporaryGroup] ?? null)}` : "设置下游分组的临时倍率"}
             </SheetDescription>
           </SheetHeader>
           <div className="space-y-4 px-4">
@@ -1125,13 +1321,10 @@ export default function DownstreamPage() {
             </div>
 
             <div className="max-h-[52vh] overflow-y-auto rounded-md border border-border">
-              {keyOptionsLoading && keyOptions.items.length === 0 ? (
+              {groupedKeyOptions.length === 0 ? (
                 <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
-                  <Loader2 className="mr-2 size-4 animate-spin" />
-                  正在读取上游 Key
+                  {keyOptionsLoading && keyOptions.items.length === 0 ? <><Loader2 className="mr-2 size-4 animate-spin" />正在读取上游 Key</> : "没有匹配的 Key"}
                 </div>
-              ) : groupedKeyOptions.length === 0 ? (
-                <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">没有匹配的 Key</div>
               ) : groupedKeyOptions.map((group) => (
                 <div key={group.key} className="border-b border-border last:border-b-0">
                   <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-border bg-background/95 px-3 py-2 backdrop-blur">
@@ -1194,7 +1387,7 @@ export default function DownstreamPage() {
                   原绑定：{selectedChannel.binding?.upstream_key_name || "未绑定"}。其他复用原 Key 的渠道不会被修改。
                 </p>
                 <p className="mt-1 text-muted-foreground">
-                  上游倍率 {formatRatio(selectedOption.key.group_ratio)} · 下游分组 {downstreamChannelGroups(selectedChannel).map((group) => `${group} ${formatRatio(selectedChannel.downstream_group_ratios?.[group] ?? 1)}`).join("、") || "—"}
+                  上游倍率 {formatRatio(selectedOption.key.group_ratio)} · 下游分组 {downstreamChannelGroups(selectedChannel).map((group) => `${group} ${Object.hasOwn(selectedChannel.downstream_group_ratios ?? {}, group) ? formatRatio(selectedChannel.downstream_group_ratios?.[group]) : t("Not configured")}`).join("、") || "—"}
                 </p>
                 {selectedOption.key.status !== "active" ? (
                   <p className="mt-1 flex items-center gap-1 text-warning">

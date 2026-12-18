@@ -43,6 +43,7 @@ interface NotificationFormDialogProps {
   open: boolean
   onOpenChange: (v: boolean) => void
   channel?: NotificationChannel | null
+  effectiveDelegatedEvents?: NotificationEvent[]
 }
 
 interface ConfigState {
@@ -246,6 +247,7 @@ export function NotificationFormDialog({
   open,
   onOpenChange,
   channel,
+  effectiveDelegatedEvents = [],
 }: NotificationFormDialogProps) {
   const [form, setForm] = useState<FormState>(() => initialState(channel))
   const [submitting, setSubmitting] = useState(false)
@@ -481,6 +483,7 @@ export function NotificationFormDialog({
                     rowIndex={idx}
                     row={row}
                     channels={(channels.data ?? []).map((c) => ({ id: c.id, name: c.name }))}
+                    effectiveDelegatedEvents={effectiveDelegatedEvents}
                     onChange={(patch) => updateSub(idx, patch)}
                     onRemove={() => removeSub(idx)}
                     disabled={submitting}
@@ -766,12 +769,13 @@ interface SubRowEditorProps {
   rowIndex: number
   row: SubRow
   channels: Array<{ id: number; name: string }>
+  effectiveDelegatedEvents: NotificationEvent[]
   onChange: (patch: Partial<SubRow>) => void
   onRemove: () => void
   disabled: boolean
 }
 
-function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }: SubRowEditorProps) {
+function SubRowEditor({ rowIndex, row, channels, effectiveDelegatedEvents, onChange, onRemove, disabled }: SubRowEditorProps) {
   // 只有真正展开 "指定分组" 时才拉 rates，避免每行都打一次接口
   const showRateGroupFilter = hasRateEvents(row)
   const rateFetchIDs =
@@ -1013,6 +1017,9 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
               {notificationEventOptions.map((option) => {
                 const id = `event-${rowIndex}-${option.id}`
                 const checked = eventOptionChecked(option.events)
+                const delegated = option.events.every((ev) =>
+                  effectiveDelegatedEvents.includes(ev),
+                )
                 return (
                   <label
                     key={option.id}
@@ -1026,6 +1033,11 @@ function SubRowEditor({ rowIndex, row, channels, onChange, onRemove, disabled }:
                       disabled={disabled}
                     />
                     <span className="truncate">{option.label}</span>
+                    {delegated ? (
+                      <span className="shrink-0 rounded bg-sky-100 px-1 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
+                        NewAPI 接管
+                      </span>
+                    ) : null}
                   </label>
                 )
               })}

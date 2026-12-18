@@ -2,12 +2,39 @@ package egress
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestClusterLeaseRevocationStopsOutboundRequests(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	guard := &Guard{AllowPrivate: true}
+	client, err := guard.HTTPClient(time.Second, "")
+	require.NoError(t, err)
+	defer client.CloseIdleConnections()
+	var leaseErr error
+	SetClusterLeaseCheck(func(context.Context) error { return leaseErr })
+	defer SetClusterLeaseCheck(nil)
+	response, err := client.Get(server.URL)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	require.Equal(t, 1, calls)
+	leaseErr = errors.New("synthetic revoked lease")
+	_, err = client.Get(server.URL)
+	require.ErrorIs(t, err, leaseErr, "lease checks also apply to reused connections")
+	require.Equal(t, 1, calls)
+}
 
 func TestCheckTargetBlocksInternalAddresses(t *testing.T) {
 	g := NewGuard()
@@ -20,7 +47,7 @@ func TestCheckTargetBlocksInternalAddresses(t *testing.T) {
 		"172.31.255.255",
 		"::1",
 		"0.0.0.0",
-		"100.64.0.1",          // CGNAT
+		"100.64.0.1",           // CGNAT
 		"::ffff:127.0.0.1",     // IPv4-mapped 绕过
 		"::ffff:169.254.13.37", // IPv4-mapped 元数据
 		"fc00::1",              // IPv6 ULA

@@ -9,22 +9,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 type apiKeyChannelServiceStub struct {
 	*channel.Service
-	list      func(context.Context, uint, connector.APIKeyQuery) (*connector.APIKeyPage, error)
-	page      *connector.APIKeyPage
-	groups    []connector.APIKeyGroup
-	created   *connector.APIKey
-	updated   *connector.APIKey
-	found     *connector.APIKey
-	revealed  string
-	lastQuery connector.APIKeyQuery
+	list        func(context.Context, uint, connector.APIKeyQuery) (*connector.APIKeyPage, error)
+	page        *connector.APIKeyPage
+	groups      []connector.APIKeyGroup
+	created     *connector.APIKey
+	updated     *connector.APIKey
+	found       *connector.APIKey
+	revealed    string
+	lastQuery   connector.APIKeyQuery
+	updateCalls int
+	deleteCalls int
+	lastUpdate  connector.APIKeyUpdateRequest
 }
 
 func (s *apiKeyChannelServiceStub) GetRechargeInfo(ctx context.Context, channelID uint) (*connector.RechargeInfo, error) {
@@ -68,10 +74,13 @@ func (s *apiKeyChannelServiceStub) CreateAPIKey(ctx context.Context, channelID u
 }
 
 func (s *apiKeyChannelServiceStub) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error) {
+	s.updateCalls++
+	s.lastUpdate = req
 	return s.updated, nil
 }
 
 func (s *apiKeyChannelServiceStub) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error {
+	s.deleteCalls++
 	return nil
 }
 
@@ -82,6 +91,91 @@ func (s *apiKeyChannelServiceStub) RevealAPIKey(ctx context.Context, channelID u
 type bindingDownstreamServiceStub struct {
 	downstreamService
 	key connector.APIKey
+}
+
+type orphanBindingDownstreamStub struct {
+	downstreamService
+	listCalls   int
+	deleteCalls int
+	version     string
+	deleteErr   error
+}
+
+func (s *orphanBindingDownstreamStub) NativeDataEnabled() bool { return true }
+func (s *orphanBindingDownstreamStub) ListChannels(context.Context) ([]downstream.RemoteChannel, error) {
+	return []downstream.RemoteChannel{{ID: 10}}, nil
+}
+func (s *orphanBindingDownstreamStub) ListOrphanBindings(context.Context) ([]downstream.OrphanBinding, error) {
+	s.listCalls++
+	return []downstream.OrphanBinding{{DownstreamKeyBinding: storage.DownstreamKeyBinding{DownstreamChannelID: 20}, CleanupVersion: "reviewed-version"}}, nil
+}
+func (s *orphanBindingDownstreamStub) UnbindChannelWithVersion(_ context.Context, _ int64, version, _ string) (*downstream.BindingCleanupResult, error) {
+	s.deleteCalls++
+	s.version = version
+	return &downstream.BindingCleanupResult{Deleted: true, OrphanCleanup: true}, s.deleteErr
+}
+
+func TestOrphanBindingRoutesRequireFullScopeAndReviewedVersion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, scenario := range []struct {
+		name        string
+		method      string
+		path        string
+		body        string
+		full        bool
+		manage      bool
+		read        bool
+		verified    bool
+		conflict    bool
+		status      int
+		listCalls   int
+		deleteCalls int
+	}{
+		{name: "full inventory", method: http.MethodGet, path: "/api/downstream/channels?include_orphans=true", full: true, manage: true, read: true, status: 200, listCalls: 1},
+		{name: "partial inventory hides orphans", method: http.MethodGet, path: "/api/downstream/channels?include_orphans=true", manage: true, read: true, status: 200},
+		{name: "no binding permission hides orphans", method: http.MethodGet, path: "/api/downstream/channels?include_orphans=true", full: true, read: true, status: 200},
+		{name: "no channel read", method: http.MethodGet, path: "/api/downstream/channels?include_orphans=true", full: true, manage: true, status: 403},
+		{name: "default retains array", method: http.MethodGet, path: "/api/downstream/channels", full: true, manage: true, read: true, status: 200},
+		{name: "cleanup", method: http.MethodDelete, path: "/api/downstream/channels/20/binding", body: `{"expected_version":"reviewed-version"}`, full: true, manage: true, read: true, verified: true, status: 200, deleteCalls: 1},
+		{name: "partial cleanup denied", method: http.MethodDelete, path: "/api/downstream/channels/20/binding", body: `{"expected_version":"reviewed-version"}`, manage: true, read: true, verified: true, status: 403},
+		{name: "unverified cleanup denied", method: http.MethodDelete, path: "/api/downstream/channels/20/binding", body: `{"expected_version":"reviewed-version"}`, full: true, manage: true, read: true, status: 403},
+		{name: "unknown payload denied", method: http.MethodDelete, path: "/api/downstream/channels/20/binding", body: `{"expected_version":"reviewed-version","delete_supplier_key":true}`, full: true, manage: true, read: true, verified: true, status: 400},
+		{name: "changed binding conflicts", method: http.MethodDelete, path: "/api/downstream/channels/20/binding", body: `{"expected_version":"reviewed-version"}`, full: true, manage: true, read: true, verified: true, conflict: true, status: 409, deleteCalls: 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			stub := &orphanBindingDownstreamStub{}
+			if scenario.conflict {
+				stub.deleteErr = storage.ErrKeyBindingChanged
+			}
+			p := &authz.Principal{NativeProvider: "newapi", AllChannels: scenario.full, NewAPIChannelRead: scenario.read, NativeVerified: scenario.verified, NewAPIChannelIDs: []int{10}}
+			if scenario.manage {
+				p.Permissions = []string{authz.PermBindingsManage}
+			}
+			router := gin.New()
+			router.Use(func(c *gin.Context) { authz.WithPrincipal(c, p); c.Next() }, nativeScopeGuard())
+			registerDownstream(router.Group("/api"), &Deps{DownstreamSvc: stub})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(scenario.method, scenario.path, strings.NewReader(scenario.body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, scenario.status, rec.Code, rec.Body.String())
+			require.Equal(t, scenario.listCalls, stub.listCalls)
+			require.Equal(t, scenario.deleteCalls, stub.deleteCalls)
+			if scenario.deleteCalls > 0 {
+				require.Equal(t, "reviewed-version", stub.version)
+			}
+			if scenario.method == http.MethodGet && scenario.status == 200 {
+				if scenario.listCalls == 1 {
+					require.Contains(t, rec.Body.String(), `"orphan_bindings"`)
+				} else {
+					require.NotContains(t, rec.Body.String(), `"orphan_bindings"`)
+				}
+				if !strings.Contains(scenario.path, "?") {
+					require.Contains(t, rec.Body.String(), `"data":[`)
+				}
+			}
+		})
+	}
 }
 
 func (s *bindingDownstreamServiceStub) BindChannel(_ context.Context, downstreamChannelID int64, downstreamChannelName string, upstream storage.Channel, key connector.APIKey, plaintext string) (*storage.DownstreamKeyBinding, error) {

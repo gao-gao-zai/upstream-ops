@@ -3,14 +3,44 @@ package newapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestGetCostsBeijingDay(t *testing.T) {
+	at := time.Date(2026, 10, 8, 16, 5, 0, 0, time.UTC)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":500000}}`))
+	})
+	mux.HandleFunc("/api/log/self/stat", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, strconv.FormatInt(at.Add(-5*time.Minute).Unix(), 10), r.URL.Query().Get("start_timestamp"))
+		assert.Equal(t, strconv.FormatInt(at.Unix(), 10), r.URL.Query().Get("end_timestamp"))
+		_, _ = w.Write([]byte(`{"success":true,"data":{"quota":500000}}`))
+	})
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"data":{"used_quota":1000000}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c := New()
+	c.now = func() time.Time { return at }
+	res, err := c.GetCosts(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{})
+	require.NoError(t, err)
+	assert.Equal(t, 1.0, res.TodayCost)
+	assert.Equal(t, 2.0, res.TotalCost)
+	assert.Equal(t, "2026-10-09", res.SampledAt.Format("2006-01-02"))
+	assert.True(t, res.SampledAt.Equal(at))
+}
 
 func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +544,10 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"success":true,"message":""}`))
 	})
+	mux.HandleFunc("/api/token/search", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "main", r.URL.Query().Get("keyword"))
+		_, _ = w.Write([]byte(`{"success":true,"data":{"items":[{"id":9,"name":"main","status":1,"key":"sk-must-not-return"}],"total":1,"pages":1}}`))
+	})
 	mux.HandleFunc("/api/token/9/key", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want POST", r.Method)
@@ -525,13 +559,15 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 
 	c := New()
 	session := &connector.AuthSession{Cookie: "session=1", UserID: "7"}
-	_, err := c.CreateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, connector.APIKeyCreateRequest{
+	created, err := c.CreateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, connector.APIKeyCreateRequest{
 		Name:      "main",
 		CustomKey: "sk-custom",
 	})
 	if err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
+	assert.EqualValues(t, 9, created.ID)
+	assert.Empty(t, created.Key)
 	updated, err := c.UpdateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 9, connector.APIKeyUpdateRequest{
 		Status: strPtr("disabled"),
 	})
@@ -550,6 +586,70 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	}
 	if key != "sk-full" {
 		t.Fatalf("key = %q", key)
+	}
+}
+
+func TestCreateAPIKeyRequiresCertainIdentityWithoutRetryingCreation(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		response string
+		items    string
+		wantID   int64
+	}{
+		{name: "direct id", response: `{"success":true,"data":{"id":12,"name":"健康探测 · 001","key":"sk-do-not-return"}}`, wantID: 12},
+		{name: "missing result", response: `{"success":true}`, items: `[]`},
+		{name: "ambiguous names", response: `{"success":true}`, items: `[{"id":12,"name":"健康探测 · 001"},{"id":13,"name":"健康探测 · 001"}]`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			creates := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/token/":
+					require.Equal(t, http.MethodPost, r.Method)
+					creates++
+					_, _ = w.Write([]byte(test.response))
+				case "/api/token/search":
+					assert.Equal(t, "健康探测 · 001", r.URL.Query().Get("keyword"))
+					_, _ = w.Write([]byte(`{"success":true,"data":{"items":` + test.items + `,"total":2,"pages":1}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			created, err := New().CreateAPIKey(context.Background(), &connector.Channel{SiteURL: server.URL}, &connector.AuthSession{}, connector.APIKeyCreateRequest{Name: "健康探测 · 001"})
+			assert.Equal(t, 1, creates)
+			if test.wantID == 0 {
+				assert.True(t, errors.Is(err, connector.ErrAPIKeyCreateUncertain))
+				assert.Nil(t, created)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, created)
+				assert.Equal(t, test.wantID, created.ID)
+				assert.Empty(t, created.Key)
+			}
+		})
+	}
+}
+
+func TestAPIKeyQuotaUnitRejectsMissingScaleAndSendsNoCredentials(t *testing.T) {
+	for _, scale := range []string{"500000", "0", "-1", "null"} {
+		t.Run(scale, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/status", r.URL.Path)
+				assert.Empty(t, r.Header.Get("Authorization"))
+				assert.Empty(t, r.Header.Get("Cookie"))
+				_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":` + scale + `}}`))
+			}))
+			defer server.Close()
+			unit, err := New().APIKeyQuotaUnit(context.Background(), &connector.Channel{SiteURL: server.URL})
+			if scale == "500000" {
+				require.NoError(t, err)
+				assert.Equal(t, 500000.0, unit)
+			} else {
+				assert.Error(t, err)
+				assert.Zero(t, unit)
+			}
+		})
 	}
 }
 

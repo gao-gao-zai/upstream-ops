@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,13 +16,14 @@ import (
 
 // Dispatcher 把单条事件 fan-out 到所有启用的通知渠道，并按 Policy 做去抖。
 type Dispatcher struct {
-	repo     *storage.Notifications
-	cipher   *crypto.Cipher
-	log      *slog.Logger
-	mu       sync.RWMutex
-	policy   Policy
-	proxy    config.ProxyConfig
-	cooldown CooldownStore
+	repo           *storage.Notifications
+	cipher         *crypto.Cipher
+	log            *slog.Logger
+	mu             sync.RWMutex
+	policy         Policy
+	proxy          config.ProxyConfig
+	cooldown       CooldownStore
+	bridgeStatusFn func() NativeBridgeStatus
 }
 
 // NewDispatcher 用 *storage.Notifications 作为 CooldownStore 的具体实现，
@@ -36,6 +38,7 @@ func NewDispatcherWithCooldown(repo *storage.Notifications, cipher *crypto.Ciphe
 	if policy.SendMaxAttempts <= 0 {
 		policy.SendMaxAttempts = 1
 	}
+	policy.DelegatedEvents = normalizeDelegatedEvents(policy.DelegatedEvents)
 	return &Dispatcher{
 		repo:     repo,
 		cipher:   cipher,
@@ -48,17 +51,58 @@ func NewDispatcherWithCooldown(repo *storage.Notifications, cipher *crypto.Ciphe
 // Policy 返回当前策略，便于调用方做条件分支（如是否走批量路径）。
 func (d *Dispatcher) Policy() Policy {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.policy
+	p := d.policy
+	p.DelegatedEvents = slices.Clone(d.policy.DelegatedEvents)
+	d.mu.RUnlock()
+	return p
 }
 
 func (d *Dispatcher) UpdatePolicy(policy Policy) {
 	if policy.SendMaxAttempts <= 0 {
 		policy.SendMaxAttempts = 1
 	}
+	policy.DelegatedEvents = normalizeDelegatedEvents(policy.DelegatedEvents)
 	d.mu.Lock()
 	d.policy = policy
 	d.mu.Unlock()
+}
+
+// SetNativeBridgeStatusProvider 注入 NewAPI 通知桥运行态探针。
+// 仅当桥实际启用（Enabled=true）时，DelegatedEvents 才会抑制 Ops 自带通知。
+func (d *Dispatcher) SetNativeBridgeStatusProvider(fn func() NativeBridgeStatus) {
+	d.mu.Lock()
+	d.bridgeStatusFn = fn
+	d.mu.Unlock()
+}
+
+// CoordinationState 返回当前生效的通知协调快照（桥状态、已配置委托事件与实际生效委托事件）。
+func (d *Dispatcher) CoordinationState() CoordinationState {
+	d.mu.RLock()
+	configured := slices.Clone(d.policy.DelegatedEvents)
+	statusFn := d.bridgeStatusFn
+	d.mu.RUnlock()
+
+	var bridge NativeBridgeStatus
+	if statusFn != nil {
+		bridge = statusFn()
+	}
+	effective := []storage.NotificationEvent{}
+	if bridge.Enabled {
+		effective = slices.Clone(configured)
+	}
+	return CoordinationState{
+		Bridge:           bridge,
+		ConfiguredEvents: configured,
+		EffectiveEvents:  effective,
+	}
+}
+
+func (d *Dispatcher) isDelegated(event storage.NotificationEvent) bool {
+	if event == "" {
+		return false
+	}
+	state := d.CoordinationState()
+	return slices.Contains(state.EffectiveEvents, event)
 }
 
 func (d *Dispatcher) UpdateProxyConfig(cfg config.ProxyConfig) {
@@ -102,6 +146,15 @@ func (d *Dispatcher) Send(ctx context.Context, ch *storage.NotificationChannel, 
 // 去抖：balance_low 同渠道在 BalanceLowCooldown 内不重复推送，状态在数据库里持久化。
 // 失败：按 SendMaxAttempts 进行指数退避重试。
 func (d *Dispatcher) Dispatch(ctx context.Context, msg Message) error {
+	if d.isDelegated(msg.Event) {
+		if d.log != nil {
+			d.log.Debug("notification delegated to NewAPI bridge",
+				"event", msg.Event,
+				"channel_id", msg.ChannelID,
+			)
+		}
+		return nil
+	}
 	if d.suppress(msg) {
 		return nil
 	}

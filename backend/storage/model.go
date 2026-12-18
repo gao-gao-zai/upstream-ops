@@ -38,15 +38,19 @@ type Channel struct {
 	Name                   string         `gorm:"size:128;not null;uniqueIndex" json:"name"`
 	Type                   ChannelType    `gorm:"size:32;not null;index" json:"type"`
 	SiteURL                string         `gorm:"size:512;not null" json:"site_url"`
+	RelayURLs              []string       `gorm:"type:text;serializer:json" json:"relay_urls"`
 	Username               string         `gorm:"size:256;not null" json:"username"`
 	SortOrder              int            `gorm:"not null;default:1" json:"sort_order"`
 	PasswordCipher         string         `gorm:"size:4096;not null" json:"-"`
 	CredentialMode         CredentialMode `gorm:"size:16;not null;default:'password'" json:"credential_mode"`
+	ProbeIdentityEpoch     uint           `gorm:"not null;default:0" json:"-"`
 	LoginExtraParams       string         `gorm:"type:text" json:"login_extra_params"`
 	CaptchaType            string         `gorm:"size:32;not null;default:'turnstile'" json:"captcha_type"`
 	TurnstileEnabled       bool           `gorm:"default:false" json:"turnstile_enabled"`
 	IgnoreAnnouncements    bool           `gorm:"default:false" json:"ignore_announcements"`
 	SubscriptionEnabled    bool           `gorm:"default:false" json:"subscription_enabled"`
+	CatfkURL               string         `gorm:"size:512" json:"catfk_url"`
+	CatfkContact           string         `gorm:"size:256" json:"catfk_contact"`
 	ProxyEnabled           bool           `gorm:"default:false" json:"proxy_enabled"`
 	CaptchaConfigID        *uint          `json:"captcha_config_id,omitempty"`
 	BalanceThreshold       float64        `gorm:"default:0" json:"balance_threshold"`
@@ -231,9 +235,11 @@ func (Downstream) TableName() string { return "downstreams" }
 // One row is retained per downstream group so the latest terminal state remains
 // inspectable while only status=active rows are evaluated by the monitor.
 type TemporaryGroupRatio struct {
-	ID           uint   `gorm:"primaryKey" json:"id"`
-	DownstreamID uint   `gorm:"not null;uniqueIndex:idx_temporary_group_ratio" json:"downstream_id"`
-	GroupName    string `gorm:"size:191;not null;uniqueIndex:idx_temporary_group_ratio" json:"group"`
+	NativeLeaseID         string     `gorm:"-" json:"native_lease_id,omitempty"`
+	NativeAuthorizedUntil *time.Time `gorm:"-" json:"native_authorized_until,omitempty"`
+	ID                    uint       `gorm:"primaryKey" json:"id"`
+	DownstreamID          uint       `gorm:"not null;uniqueIndex:idx_temporary_group_ratio" json:"downstream_id"`
+	GroupName             string     `gorm:"size:191;not null;uniqueIndex:idx_temporary_group_ratio" json:"group"`
 
 	OriginalRatio   float64    `gorm:"not null" json:"original_ratio"`
 	TemporaryRatio  float64    `gorm:"not null" json:"temporary_ratio"`
@@ -390,7 +396,7 @@ type HealthSettings struct {
 	BackfillIntervalUnknownSeconds  int                   `gorm:"not null;default:30" json:"backfill_interval_unknown_seconds"`
 	StaleAfterSeconds               int                   `gorm:"not null;default:300" json:"stale_after_seconds"`
 	AvailabilityDegraded            float64               `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen                float64               `gorm:"not null;default:0.80" json:"availability_open"`
+	AvailabilityOpen                float64               `gorm:"not null;default:0.8" json:"availability_open"`
 	TTFTDegradedMS                  int64                 `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
 	PollIntervalSeconds             int                   `gorm:"not null;default:30" json:"poll_interval_seconds"`
 	ProbeConcurrency                int                   `gorm:"not null;default:3" json:"probe_concurrency"`
@@ -413,6 +419,8 @@ type HealthTargetOverrides struct {
 }
 
 type HealthProbePlan struct {
+	MaxOutputTokens     int       `gorm:"not null;default:64" json:"max_output_tokens"`
+	ReasoningEffort     string    `gorm:"size:16;not null;default:auto" json:"reasoning_effort"`
 	ID                  uint      `gorm:"primaryKey" json:"id"`
 	Name                string    `gorm:"size:128;not null" json:"name"`
 	Enabled             bool      `gorm:"not null;index" json:"enabled"`
@@ -425,13 +433,55 @@ type HealthProbePlan struct {
 	APIFormat           string    `gorm:"size:32;not null" json:"api_format"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+	RestoreValidated    bool      `gorm:"-" json:"-"`
+	ValidatedGroupKey   string    `gorm:"-" json:"-"`
+	ValidatedGroupName  string    `gorm:"-" json:"-"`
 }
 
 func (HealthProbePlan) TableName() string { return "health_probe_plans" }
 
+// HealthProbeKey retains a probe key's identity independently of its plan.
+// It deliberately never stores plaintext credentials or provider responses.
+type HealthProbeKey struct {
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	OperationID       *string    `gorm:"size:64;uniqueIndex" json:"operation_id,omitempty"`
+	RequestVersion    string     `gorm:"size:64" json:"-"`
+	AccountVersion    string     `gorm:"size:64" json:"-"`
+	KeyRef            *string    `gorm:"size:96;uniqueIndex" json:"-"`
+	UpstreamChannelID uint       `gorm:"not null;index" json:"upstream_channel_id"`
+	UpstreamKeyID     int64      `gorm:"not null;index" json:"upstream_key_id"`
+	Name              string     `gorm:"size:256;not null" json:"name"`
+	GroupKey          string     `gorm:"size:256" json:"group_key"`
+	GroupName         string     `gorm:"size:256" json:"group_name"`
+	Source            string     `gorm:"size:16;not null" json:"source"`
+	State             string     `gorm:"size:32;not null;index" json:"state"`
+	Budget            float64    `gorm:"not null" json:"budget"`
+	QuotaPerUnit      float64    `gorm:"not null" json:"quota_per_unit"`
+	ProbePlanID       *uint      `gorm:"index" json:"probe_plan_id,omitempty"`
+	ReleasedAt        *time.Time `json:"released_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+func (HealthProbeKey) TableName() string { return "health_probe_keys" }
+
+// Assignment intervals preserve ownership when a plan replaces or releases a key.
+type HealthProbeKeyAssignment struct {
+	ID         uint       `gorm:"primaryKey"`
+	ProbeKeyID uint       `gorm:"not null;index"`
+	PlanID     uint       `gorm:"not null;index"`
+	ValidFrom  time.Time  `gorm:"not null;index"`
+	ValidUntil *time.Time `gorm:"index"`
+}
+
+func (HealthProbeKeyAssignment) TableName() string { return "health_probe_key_assignments" }
+
 // HealthTarget is the durable monitoring identity for a downstream channel.
 // Snapshot fields preserve history after a binding or remote channel is removed.
 type HealthTarget struct {
+	// Populated from the assigned plan for this collection only.
+	ProbeMaxOutputTokens         int                    `gorm:"-" json:"-"`
+	ProbeReasoningEffort         string                 `gorm:"-" json:"-"`
 	ID                           uint                   `gorm:"primaryKey" json:"id"`
 	DownstreamID                 uint                   `gorm:"not null;uniqueIndex:idx_health_target_remote" json:"downstream_id"`
 	DownstreamChannelID          int64                  `gorm:"not null;uniqueIndex:idx_health_target_remote;index" json:"downstream_channel_id"`
@@ -442,7 +492,7 @@ type HealthTarget struct {
 	BackfillDelaySeconds         int                    `gorm:"not null;default:90" json:"backfill_delay_seconds"`
 	StaleAfterSeconds            int                    `gorm:"not null;default:300" json:"stale_after_seconds"`
 	AvailabilityDegraded         float64                `gorm:"not null;default:0.95" json:"availability_degraded"`
-	AvailabilityOpen             float64                `gorm:"not null;default:0.80" json:"availability_open"`
+	AvailabilityOpen             float64                `gorm:"not null;default:0.8" json:"availability_open"`
 	TTFTDegradedMS               int64                  `gorm:"not null;default:8000" json:"ttft_degraded_ms"`
 	PollIntervalSeconds          int                    `gorm:"not null;default:30" json:"poll_interval_seconds"`
 	BackfillDelaySecondsOverride *int                   `gorm:"default:null" json:"backfill_delay_seconds_override,omitempty"`
@@ -518,7 +568,7 @@ func (HealthObservation) TableName() string { return "health_observations" }
 type HealthProbeUsageRecord struct {
 	ID                uint      `gorm:"primaryKey" json:"id"`
 	UsageKey          string    `gorm:"size:192;not null;uniqueIndex" json:"usage_key"`
-	ProbePlanID       *uint     `gorm:"default:null;index;index:idx_health_probe_usage_used_plan,priority:2" json:"probe_plan_id,omitempty"`
+	ProbePlanID       *uint     `gorm:"index;index:idx_health_probe_usage_used_plan,priority:2" json:"probe_plan_id,omitempty"`
 	UpstreamChannelID uint      `gorm:"not null;index" json:"upstream_channel_id"`
 	UpstreamKeyID     int64     `gorm:"not null;index" json:"upstream_key_id"`
 	UpstreamRecordID  int64     `gorm:"not null;index" json:"upstream_record_id"`
@@ -600,7 +650,7 @@ type StrategyPolicy struct {
 	TargetMargin             float64                              `gorm:"not null;default:0.15" json:"target_margin"`
 	BandLow                  float64                              `gorm:"not null;default:0.13" json:"band_low"`
 	BandHigh                 float64                              `gorm:"not null;default:0.17" json:"band_high"`
-	HardFloor                float64                              `gorm:"not null;default:0.10" json:"hard_floor"`
+	HardFloor                float64                              `gorm:"not null;default:0.1" json:"hard_floor"`
 	PriceControlMode         string                               `gorm:"size:16;not null;default:'band'" json:"price_control_mode"`
 	TargetDeadband           float64                              `gorm:"not null;default:0.01" json:"target_deadband"`
 	RaiseWindowMinutes       int                                  `gorm:"not null;default:1440" json:"raise_window_minutes"`
@@ -617,16 +667,17 @@ type StrategyPolicy struct {
 	DailyMaxLowerPct         float64                              `gorm:"not null;default:0" json:"daily_max_lower_pct"`
 	MaxConsecutiveRaises     int                                  `gorm:"not null;default:0" json:"max_consecutive_raises"`
 	MaxConsecutiveLowers     int                                  `gorm:"not null;default:0" json:"max_consecutive_lowers"`
+	ConsecutiveResetMinutes  int                                  `gorm:"not null;default:1440" json:"consecutive_reset_minutes"`
 	RaiseToLowerLockMinutes  int                                  `gorm:"not null;default:0" json:"raise_to_lower_lock_minutes"`
 	LowerToRaiseLockMinutes  int                                  `gorm:"not null;default:0" json:"lower_to_raise_lock_minutes"`
 	EmergencyRaiseEnabled    bool                                 `gorm:"not null;default:false" json:"emergency_raise_enabled"`
 	EmergencyMargin          float64                              `gorm:"not null;default:0.08" json:"emergency_margin"`
 	EmergencyMaxRaisePct     float64                              `gorm:"not null;default:0.05" json:"emergency_max_raise_pct"`
-	MaxPrimaryShare          float64                              `gorm:"not null;default:0.70" json:"max_primary_share"`
+	MaxPrimaryShare          float64                              `gorm:"not null;default:0.7" json:"max_primary_share"`
 	MinPrimaryChannels       int                                  `gorm:"not null;default:2" json:"min_primary_channels"`
 	MaxRaisePct              float64                              `gorm:"not null;default:0.05" json:"max_raise_pct"`
 	MaxLowerPct              float64                              `gorm:"not null;default:0.02" json:"max_lower_pct"`
-	PriceGain                float64                              `gorm:"not null;default:0.40" json:"price_gain"`
+	PriceGain                float64                              `gorm:"not null;default:0.4" json:"price_gain"`
 	RatioPrecision           int                                  `gorm:"not null;default:4" json:"ratio_precision"`
 	AutoWeight               bool                                 `gorm:"not null;default:true" json:"auto_weight"`
 	AutoPriority             bool                                 `gorm:"not null;default:false" json:"auto_priority"`

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,8 @@ import (
 	_ "github.com/bejix/upstream-ops/backend/connector/newapi"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestMain 放行内网出站：本包测试全部依赖 httptest 服务器（绑定 127.0.0.1）。
@@ -126,6 +129,193 @@ func TestRunHealthProbeReturnsHTTPFailureAsObservation(t *testing.T) {
 	if result.Success || result.StatusCode != http.StatusTooManyRequests || result.ErrorMessage != "rate limited" {
 		t.Fatalf("result = %#v", result)
 	}
+}
+
+func TestRunHealthProbeRedactsProviderDiagnosticsBeforeTruncation(t *testing.T) {
+	key := strings.Repeat("sensitive-current-", 20)
+	for _, streaming := range []bool{false, true} {
+		t.Run(map[bool]string{false: "http", true: "sse"}[streaming], func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				message := "invalid key " + key + " sk-partial...tail Bearer unrelated-bearer password=unrelated-password https://user:pass@example.invalid/?token=url-token " + strings.Repeat("额", 240)
+				body, err := json.Marshal(map[string]any{"error": map[string]string{"message": message}})
+				require.NoError(t, err)
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write(append(append([]byte("data: "), body...), '\n', '\n'))
+				} else {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write(body)
+				}
+			}))
+			defer server.Close()
+			result, err := runHealthProbe(context.Background(), server.URL, "", key, testHealthProbeRequest(), config.UpstreamConfig{TimeoutSeconds: 5})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.Success)
+			assert.Contains(t, result.ErrorMessage, "invalid key")
+			for _, forbidden := range []string{"sensitive-current", "sk-partial", "unrelated-bearer", "unrelated-password", "url-token", "example.invalid"} {
+				assert.NotContains(t, result.ErrorMessage, forbidden)
+			}
+			assert.LessOrEqual(t, len([]rune(result.ErrorMessage)), 203)
+		})
+	}
+}
+
+func TestProbeDiagnosticsRedactQuotedJSONAndWholeCredentialHeaders(t *testing.T) {
+	message := "HTTP 401 rejected\n{\"token\":\"opaque-json-secret\",\"api_key\":\"opaque-json-key\"}\nCookie: session=first-cookie; auth=second-cookie\nAuthorization: Basic basic-secret\nprovider unavailable"
+	safe := connector.SanitizeHealthProbeError(message)
+	assert.Contains(t, safe, "HTTP 401 rejected")
+	assert.Contains(t, safe, "provider unavailable")
+	for _, forbidden := range []string{"opaque-json-secret", "opaque-json-key", "first-cookie", "second-cookie", "basic-secret"} {
+		assert.NotContains(t, safe, forbidden)
+	}
+}
+
+func TestProbeAPIKeyStopsRepeatedInvalidKeyRequestsUntilInvalidated(t *testing.T) {
+	svc, cipher := testService(t)
+	var reveals, probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/user/self":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"id":7}}`))
+		case "/api/token/9/key":
+			reveals.Add(1)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"key":"sk-invalid-secret"}}`))
+		case "/v1/chat/completions":
+			probes.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid sk-invalid-secret"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	account := createProbeTestChannel(t, svc, cipher, server.URL)
+	result, err := svc.ProbeAPIKey(context.Background(), account.ID, 9, testHealthProbeRequest())
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "probe_key_invalid", result.FailureOrigin)
+	assert.NotContains(t, result.ErrorMessage, "sk-invalid-secret")
+	_, err = svc.ProbeAPIKey(context.Background(), account.ID, 9, testHealthProbeRequest())
+	assert.ErrorIs(t, err, connector.ErrHealthProbeUnavailable)
+	assert.EqualValues(t, 2, reveals.Load())
+	assert.EqualValues(t, 1, probes.Load())
+	require.NoError(t, svc.InvalidateAPIKey(account.ID, 9))
+	_, err = svc.ProbeAPIKey(context.Background(), account.ID, 9, testHealthProbeRequest())
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, probes.Load())
+}
+
+func TestProbeAPIKeyRejectsKnownUnusableMetadataWithoutRequests(t *testing.T) {
+	svc, cipher := testService(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	account := createProbeTestChannel(t, svc, cipher, server.URL)
+	for _, status := range []string{"disabled", "expired", "quota_exhausted"} {
+		svc.storeNativeMetadata(apiKeyCacheID{ChannelID: account.ID, KeyID: 9}, &nativeKeyMetadata{
+			Metadata:       connector.APIKey{ID: 9, Status: status},
+			AccountVersion: storage.NativeAccountVersion(account), ExpiresAt: time.Now().Add(time.Hour),
+		})
+		_, err := svc.ProbeAPIKey(context.Background(), account.ID, 9, testHealthProbeRequest())
+		assert.ErrorIs(t, err, connector.ErrHealthProbeUnavailable)
+	}
+	assert.Zero(t, requests.Load())
+}
+
+func TestProbeAPIKeySessionFailureIsUnavailableAndCooledDown(t *testing.T) {
+	svc, cipher := testService(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"message":"token=management-secret"}`))
+	}))
+	defer server.Close()
+	account := createProbeTestChannel(t, svc, cipher, server.URL)
+	for range 2 {
+		_, err := svc.ProbeAPIKey(context.Background(), account.ID, 9, testHealthProbeRequest())
+		assert.ErrorIs(t, err, connector.ErrHealthProbeUnavailable)
+		assert.NotContains(t, err.Error(), "management-secret")
+	}
+	assert.EqualValues(t, 1, requests.Load())
+}
+
+func TestExplicitKeyMutationsRespectProbeLifecycle(t *testing.T) {
+	svc, cipher := testService(t)
+	var deletes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/user/self":
+			_, _ = w.Write([]byte(`{"success":true,"data":{"id":7}}`))
+		case "/api/token/":
+			assert.Equal(t, http.MethodPut, r.Method)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"id":9,"name":"probe","status":2,"group":"default"}}`))
+		case "/api/token/9":
+			assert.Equal(t, http.MethodDelete, r.Method)
+			deletes.Add(1)
+			_, _ = w.Write([]byte(`{"success":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	account := createProbeTestChannel(t, svc, cipher, server.URL)
+	lifecycle := svc.Channels.ProbeKeyLifecycle()
+	plan, err := lifecycle.CreateProbePlan(storage.HealthProbePlan{
+		Name: "probe", Enabled: true, ProbeOnly: true,
+		UpstreamChannelID: account.ID, UpstreamKeyID: 9, UpstreamKeyName: "probe",
+		Model: "fixture", APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	})
+	require.NoError(t, err)
+	err = svc.DeleteAPIKey(context.Background(), account.ID, 9)
+	require.Error(t, err)
+	assert.Zero(t, deletes.Load())
+	disabled := "disabled"
+	_, err = svc.UpdateAPIKey(context.Background(), account.ID, 9, connector.APIKeyUpdateRequest{Status: &disabled})
+	require.NoError(t, err)
+	plans, err := lifecycle.ListProbePlans()
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	assert.False(t, plans[0].Enabled)
+	keys, err := lifecycle.ListProbeKeys()
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Equal(t, "invalid", keys[0].State)
+	require.NoError(t, lifecycle.DeleteProbePlan(plan.ID))
+	assert.Zero(t, deletes.Load(), "deleting a plan must never delete its supplier key")
+	require.NoError(t, svc.DeleteAPIKey(context.Background(), account.ID, 9))
+	assert.EqualValues(t, 1, deletes.Load())
+	keys, err = lifecycle.ListProbeKeys()
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	assert.Equal(t, "deleted", keys[0].State)
+}
+
+func TestHealthProbeNeverRedirectsCredentialsToAnotherOrigin(t *testing.T) {
+	var leakedRequests atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		leakedRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL+"/capture", http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	result, err := runHealthProbe(context.Background(), source.URL, "", "synthetic-secret", connector.HealthProbeRequest{
+		Model: "fixture", APIFormat: connector.HealthProbeAPIFormatAnthropicMessages,
+	}, config.UpstreamConfig{TimeoutSeconds: 5})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.False(t, result.Success)
+	assert.Equal(t, http.StatusTemporaryRedirect, result.StatusCode)
+	assert.Zero(t, leakedRequests.Load())
 }
 
 func TestProbeAPIKeyCachesRevealedKey(t *testing.T) {
@@ -489,5 +679,63 @@ func testHealthProbeRequest() connector.HealthProbeRequest {
 	return connector.HealthProbeRequest{
 		Model:     "probe-model",
 		APIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}
+}
+
+func TestProbeGenerationPayload(t *testing.T) {
+	const responses = connector.HealthProbeAPIFormatOpenAIResponses
+	const chat = connector.HealthProbeAPIFormatOpenAIChat
+	const messages = connector.HealthProbeAPIFormatAnthropicMessages
+	for _, tc := range []struct {
+		model, format, effort string
+		tokens                int
+		field, wantEffort     string
+	}{
+		{"gpt-6.1-sol", responses, "", 0, "max_output_tokens", "low"},
+		{"gpt-6.1-terra", responses, "auto", 0, "max_output_tokens", "none"},
+		{"gpt-6.1-terra", responses, "high", 16, "max_output_tokens", "high"},
+		{"gpt-6.1-sol", responses, "default", 96, "max_output_tokens", ""},
+		{"unknown", responses, "auto", 0, "max_output_tokens", ""},
+		{"unknown", chat, "", 8, "max_tokens", ""},
+		{"gpt-6.1-sol", chat, "auto", 32, "max_completion_tokens", "low"},
+		{"gpt-6.1-terra", messages, "auto", 8, "max_tokens", ""},
+		{"gpt-6.1-sol", responses, "none", 64, "", ""},
+		{"gpt-6.1-terra", responses, "minimal", 64, "", ""},
+		{"unknown", responses, "", 15, "", ""},
+		{"unknown", chat, "bad", 32, "", ""},
+		{"unknown", messages, "low", 32, "", ""},
+	} {
+		t.Run(tc.model+"/"+tc.format+"/"+tc.effort, func(t *testing.T) {
+			_, body, _, err := healthProbePayload("https://example.invalid", "fixture", connector.HealthProbeRequest{
+				Model: tc.model, APIFormat: tc.format, MaxOutputTokens: tc.tokens, ReasoningEffort: tc.effort,
+			})
+			if tc.field == "" {
+				require.ErrorIs(t, err, connector.ErrProbeOptions)
+				return
+			}
+			require.NoError(t, err)
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(body, &payload))
+			tokens := tc.tokens
+			if tokens == 0 {
+				tokens = 64
+			}
+			require.EqualValues(t, tokens, payload[tc.field])
+			for _, field := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+				if field != tc.field {
+					require.NotContains(t, payload, field)
+				}
+			}
+			if tc.wantEffort == "" {
+				require.NotContains(t, payload, "reasoning")
+				require.NotContains(t, payload, "reasoning_effort")
+			} else if tc.format == responses {
+				require.Equal(t, map[string]any{"effort": tc.wantEffort}, payload["reasoning"])
+				require.NotContains(t, payload, "reasoning_effort")
+			} else {
+				require.Equal(t, tc.wantEffort, payload["reasoning_effort"])
+				require.NotContains(t, payload, "reasoning")
+			}
+		})
 	}
 }

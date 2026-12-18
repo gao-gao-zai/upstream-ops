@@ -39,6 +39,9 @@
   ],
   "exclude": [
     "node_modules",
-    "dist"
+    "dist",
+    "lib/__tests__",
+    "app/**/__tests__",
+    "components/**/__tests__"
   ]
 }

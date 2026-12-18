@@ -97,6 +97,9 @@ func (s *Service) ConfirmAndExecuteAction(ctx context.Context, planID, actionID 
 }
 
 func (s *Service) execute(ctx context.Context, planID, actionID uint, actor string, confirmBlocked bool, confirmationReason string, automatic bool) (*ExecutionDetail, error) {
+	if source, ok := s.control.(interface{ NativeDataEnabled() bool }); ok && source.NativeDataEnabled() {
+		return nil, downstream.ErrNativeWriteNotReady
+	}
 	s.executeMu.Lock()
 	defer s.executeMu.Unlock()
 
@@ -312,6 +315,12 @@ func (s *Service) validateAutomaticRatioActions(actions []storage.Recommendation
 		// 计划阶段放行、执行阶段又按证据门禁拒绝，缺口依然无法恢复。
 		costFloorBreach, _ := impact["cost_floor_breach"].(bool)
 		control := storage.EffectiveStrategyPriceControlForGroup(policy, action.ScopeID)
+		if (direction == "raise" && !control.AutoRaisePrice) || (direction == "lower" && !control.AutoLowerPrice) {
+			return fmt.Errorf("分组 %s 未明确允许该方向的自动调价", action.ScopeID)
+		}
+		if impact["pricing_evidence_source"] == "contract" {
+			control = contractPricingControl(control)
+		}
 		control.LowerConfirmations = 1
 		if costFloorBreach && direction == "raise" {
 			control = costFloorRepairControl(control)

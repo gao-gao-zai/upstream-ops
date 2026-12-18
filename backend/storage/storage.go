@@ -135,6 +135,7 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	if err := db.AutoMigrate(
 		&Channel{},
+		&CatfkOrder{},
 		&AuthSession{},
 		&CaptchaConfig{},
 		&RateSnapshot{},
@@ -143,6 +144,12 @@ func AutoMigrate(db *gorm.DB) error {
 		&TemporaryGroupRatio{},
 		&DownstreamChannelBinding{},
 		&DownstreamKeyBinding{},
+		&NativeKeyInventory{},
+		&NativeKeyAssociation{},
+		&NativeLogInbox{},
+		&NativeLogFeedState{},
+		&NativeNotifyState{},
+		&AgentBalanceJournal{},
 		&UpstreamAnnouncement{},
 		&BalanceSnapshot{},
 		&CostSnapshot{},
@@ -153,6 +160,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&MarginJobState{},
 		&HealthSettings{},
 		&HealthProbePlan{},
+		&HealthProbeKey{},
+		&HealthProbeKeyAssignment{},
 		&HealthTarget{},
 		&HealthObservation{},
 		&HealthProbeUsageRecord{},
@@ -174,6 +183,11 @@ func AutoMigrate(db *gorm.DB) error {
 		&EventRecord{},
 		&EventConsumerOffset{},
 		&StrategyTriggerInbox{},
+		&User{},
+		&Role{},
+		&UserRole{},
+		&UserChannelGrant{},
+		&AuthAuditLog{},
 	); err != nil {
 		return err
 	}
@@ -182,6 +196,9 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	if err := migrateHealthProbePlans(db); err != nil {
 		return err
+	}
+	if err := NewHealth(db).BackfillProbeKeys(); err != nil {
+		return fmt.Errorf("backfill probe key lifecycle: %w", err)
 	}
 	if err := backfillExternalAPIIdempotencyKeyHashes(db); err != nil {
 		return fmt.Errorf("backfill external API idempotency key hashes: %w", err)

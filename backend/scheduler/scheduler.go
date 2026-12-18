@@ -4,6 +4,7 @@ package scheduler
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,15 @@ import (
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/robfig/cron/v3"
+)
+
+// Stop first lets running jobs finish for stopGrace, then cancels their shared
+// context and waits up to stopCancelWait before giving up. Without this bound a
+// job looping over unreachable upstreams (each request timing out) kept the
+// process alive after shutdown until docker stop sent SIGKILL.
+const (
+	defaultStopGrace      = 10 * time.Second
+	defaultStopCancelWait = 5 * time.Second
 )
 
 type Scheduler struct {
@@ -37,6 +47,17 @@ type Scheduler struct {
 	healthRunning         atomic.Bool
 	probeUsageRunning     atomic.Bool
 	temporaryRatioRunning atomic.Bool
+	// temporaryRatioOutcome is 0 before the first run, then 1 after a failure
+	// and 2 after a success. The job runs every few seconds, so only a success
+	// that follows a failure (or the first one) is published.
+	temporaryRatioOutcome atomic.Int32
+
+	// ctx is the parent of every job context; Stop cancels it.
+	ctx            context.Context
+	cancel         context.CancelFunc
+	stopGrace      time.Duration
+	stopCancelWait time.Duration
+	stopOnce       sync.Once
 }
 
 func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
@@ -96,21 +117,26 @@ func New(
 	strategy strategyService,
 	log *slog.Logger,
 ) *Scheduler {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
-		cfg:           cfg,
-		log:           log,
-		cron:          cron.New(cron.WithSeconds()),
-		monitor:       m,
-		monLogs:       monLogs,
-		rates:         rates,
-		notifies:      notifies,
-		announcements: announcements,
-		captchas:      captchas,
-		cipher:        cipher,
-		proxy:         proxy,
-		margin:        margin,
-		health:        health,
-		strategy:      strategy,
+		ctx:            ctx,
+		cancel:         cancel,
+		stopGrace:      defaultStopGrace,
+		stopCancelWait: defaultStopCancelWait,
+		cfg:            cfg,
+		log:            log,
+		cron:           cron.New(cron.WithSeconds()),
+		monitor:        m,
+		monLogs:        monLogs,
+		rates:          rates,
+		notifies:       notifies,
+		announcements:  announcements,
+		captchas:       captchas,
+		cipher:         cipher,
+		proxy:          proxy,
+		margin:         margin,
+		health:         health,
+		strategy:       strategy,
 	}
 }
 
@@ -191,22 +217,64 @@ func (s *Scheduler) runTemporaryGroupRatios() {
 	}
 	defer s.temporaryRatioRunning.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
 	defer cancel()
 	if err := s.temporaryRatios.EvaluateTemporaryGroupRatios(ctx); err != nil {
+		if s.interrupted("temporary_group_ratios", err) {
+			return
+		}
 		s.log.Warn("temporary group ratio evaluation failed", "err", err)
+		s.temporaryRatioOutcome.Store(1)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "临时分组倍率检查失败", Data: map[string]any{"job": "temporary_group_ratios", "error": err.Error()}})
+		return
+	}
+	if s.temporaryRatioOutcome.Swap(2) != 2 {
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "临时分组倍率检查完成", Data: map[string]any{"job": "temporary_group_ratios"}})
 	}
 }
 
+// Stop prevents new runs and waits a bounded time for running jobs. Jobs still
+// running after the grace period have their context cancelled; if they ignore
+// cancellation Stop returns anyway so process shutdown cannot hang on them.
 func (s *Scheduler) Stop() {
-	if s.cron != nil {
-		<-s.cron.Stop().Done()
+	if s.cron == nil {
+		return
 	}
+	s.stopOnce.Do(func() {
+		defer s.cancel()
+		done := s.cron.Stop().Done()
+		grace := time.NewTimer(s.stopGrace)
+		defer grace.Stop()
+		select {
+		case <-done:
+			return
+		case <-grace.C:
+		}
+		s.log.Warn("scheduler jobs still running after grace period; cancelling", "grace", s.stopGrace)
+		s.cancel()
+		wait := time.NewTimer(s.stopCancelWait)
+		defer wait.Stop()
+		select {
+		case <-done:
+			s.log.Info("scheduler jobs exited after cancellation")
+		case <-wait.C:
+			s.log.Error("scheduler jobs ignored cancellation; abandoning them", "wait", s.stopCancelWait)
+		}
+	})
+}
+
+// interrupted reports whether a job error was caused by Stop cancelling the
+// shared context. Such runs are logged once and not published as failures.
+func (s *Scheduler) interrupted(job string, err error) bool {
+	if s.ctx.Err() == nil {
+		return false
+	}
+	s.log.Info("scheduler job interrupted by stop", "job", job, "err", err)
+	return true
 }
 
 func (s *Scheduler) runBalance() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
 	defer cancel()
 	started := time.Now()
 	s.monitor.ScanAllBalancesWithConcurrency(ctx, s.cfg.Concurrency)
@@ -219,7 +287,7 @@ func (s *Scheduler) runBalance() {
 }
 
 func (s *Scheduler) runRates() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
 	defer cancel()
 	started := time.Now()
 	s.monitor.ScanAllRatesWithConcurrency(ctx, s.cfg.Concurrency)
@@ -233,8 +301,11 @@ func (s *Scheduler) runHealthCollect() {
 	}
 	defer s.healthRunning.Store(false)
 
-	ctx := context.Background()
+	ctx := s.ctx
 	if err := s.health.Collect(ctx); err != nil {
+		if s.interrupted("health_collect", err) {
+			return
+		}
 		s.log.Warn("health collect failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "渠道健康采集任务失败", Data: map[string]any{"job": "health_collect", "error": err.Error()}})
 		return
@@ -249,9 +320,12 @@ func (s *Scheduler) runHealthProbeUsageCollect() {
 	}
 	defer s.probeUsageRunning.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 	defer cancel()
 	if err := s.health.CollectProbeUsage(ctx); err != nil {
+		if s.interrupted("health_probe_usage_collect", err) {
+			return
+		}
 		s.log.Warn("health probe usage collect failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "探测消费采集任务失败", Data: map[string]any{"job": "health_probe_usage_collect", "error": err.Error()}})
 		return
@@ -260,9 +334,12 @@ func (s *Scheduler) runHealthProbeUsageCollect() {
 }
 
 func (s *Scheduler) runMarginCollect() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 	defer cancel()
 	if err := s.margin.Collect(ctx); err != nil {
+		if s.interrupted("margin_collect", err) {
+			return
+		}
 		s.log.Warn("margin collect failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润采集任务失败", Data: map[string]any{"job": "margin_collect", "error": err.Error()}})
 		return
@@ -271,10 +348,13 @@ func (s *Scheduler) runMarginCollect() {
 }
 
 func (s *Scheduler) runMarginSettle() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
 	defer cancel()
 	end := time.Now().Truncate(time.Hour)
 	if err := s.margin.Settle(ctx, end.Add(-time.Hour), end, false); err != nil {
+		if s.interrupted("margin_settle", err) {
+			return
+		}
 		s.log.Warn("margin settle failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润结算任务失败", Data: map[string]any{"job": "margin_settle", "error": err.Error()}})
 		return
@@ -283,9 +363,12 @@ func (s *Scheduler) runMarginSettle() {
 }
 
 func (s *Scheduler) runStrategy() {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
 	defer cancel()
 	if err := s.strategy.EvaluateScheduled(ctx); err != nil {
+		if s.interrupted("strategy", err) {
+			return
+		}
 		s.log.Warn("strategy evaluation failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "策略评估任务失败", Data: map[string]any{"job": "strategy", "error": err.Error()}})
 		return
@@ -294,9 +377,12 @@ func (s *Scheduler) runStrategy() {
 }
 
 func (s *Scheduler) runMarginReconcile() {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Minute)
 	defer cancel()
 	if err := s.margin.Reconcile(ctx); err != nil {
+		if s.interrupted("margin_reconcile", err) {
+			return
+		}
 		s.log.Warn("margin reconcile failed", "err", err)
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润对账任务失败", Data: map[string]any{"job": "margin_reconcile", "error": err.Error()}})
 		return

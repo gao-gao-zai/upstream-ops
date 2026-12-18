@@ -24,6 +24,9 @@ try {
     Push-Location $repoRoot
 
     if (-not $NoBuild) {
+        if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'host-dist/linux/amd64/upstream-ops'))) {
+            throw 'Missing host artifact. Build on SSH tyy2 with scripts/build-host.ps1 and copy host-dist back before packaging.'
+        }
         $buildArgs = @("build", "-t", $image)
         if ($ProxyPort -gt 0) {
             $proxyUrl = "http://host.docker.internal:$ProxyPort"

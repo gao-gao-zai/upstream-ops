@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -16,6 +17,7 @@ type Metrics struct {
 	RequestCount             int      `json:"request_count"`
 	SuccessCount             int      `json:"success_count"`
 	FailureCount             int      `json:"failure_count"`
+	UnknownCount             int      `json:"unknown_count"`
 	ClientErrorCount         int      `json:"client_error_count"`
 	IgnoredErrorCount        int      `json:"ignored_error_count"`
 	Availability             *float64 `json:"availability,omitempty"`
@@ -52,9 +54,14 @@ func summarizeRelevant(observations []storage.HealthObservation) Metrics {
 	outputTPS := make([]float64, 0, len(observations))
 	for _, observation := range observations {
 		metrics.RequestCount++
-		if observation.Success {
+		switch {
+		case observation.FailureOrigin == "unknown_outcome":
+			metrics.UnknownCount++
+		case observation.FailureOrigin == "ignored_outcome":
+			metrics.IgnoredErrorCount++
+		case observation.Success:
 			metrics.SuccessCount++
-		} else {
+		default:
 			metrics.FailureCount++
 		}
 		if observation.Source == "downstream" {
@@ -81,10 +88,11 @@ func summarizeRelevant(observations []storage.HealthObservation) Metrics {
 			metrics.CacheTokens += *observation.CacheTokens
 		}
 	}
-	if metrics.RequestCount > 0 {
-		value := float64(metrics.SuccessCount) / float64(metrics.RequestCount)
+	known := metrics.SuccessCount + metrics.FailureCount
+	if known > 0 {
+		value := float64(metrics.SuccessCount) / float64(known)
 		metrics.Availability = &value
-		metrics.ConservativeAvailability = wilsonLower(metrics.SuccessCount, metrics.RequestCount)
+		metrics.ConservativeAvailability = wilsonLower(metrics.SuccessCount, known)
 	}
 	metrics.TTFTP50MS = percentileInt64(ttft, 0.50)
 	metrics.TTFTP95MS = percentileInt64(ttft, 0.95)
@@ -168,16 +176,19 @@ type TrendPoint struct {
 }
 
 type ChannelOverview struct {
+	MissingFromInventory     bool                 `json:"missing_from_inventory,omitempty"`
 	Target                   storage.HealthTarget `json:"target"`
 	DownstreamGroups         []string             `json:"downstream_groups"`
 	State                    storage.HealthState  `json:"state"`
 	Reason                   string               `json:"reason,omitempty"`
 	ObservedAt               *time.Time           `json:"observed_at,omitempty"`
 	Metrics                  Metrics              `json:"metrics"`
+	RequestMetrics           Metrics              `json:"request_metrics"`
 	DownstreamFailureMatched int                  `json:"downstream_failure_matched"`
 }
 
 type GroupOverview struct {
+	MissingConfiguration   bool                `json:"missing_configuration,omitempty"`
 	Key                    string              `json:"key"`
 	Name                   string              `json:"name"`
 	State                  storage.HealthState `json:"state"`
@@ -194,6 +205,7 @@ type GroupOverview struct {
 	PollIntervalMinSeconds int                 `json:"poll_interval_min_seconds"`
 	PollIntervalMaxSeconds int                 `json:"poll_interval_max_seconds"`
 	Metrics                Metrics             `json:"metrics"`
+	RequestMetrics         Metrics             `json:"request_metrics"`
 	Trend                  []TrendPoint        `json:"trend"`
 }
 
@@ -201,6 +213,7 @@ type SettingsView struct {
 	Defaults   storage.HealthSettings    `json:"defaults"`
 	Targets    []SettingsTarget          `json:"targets"`
 	ProbePlans []storage.HealthProbePlan `json:"probe_plans"`
+	ProbeKeys  []storage.HealthProbeKey  `json:"probe_keys"`
 }
 
 type SettingsTarget struct {
@@ -238,10 +251,13 @@ type OverviewSummary struct {
 	Unknown      int      `json:"unknown"`
 	ManualOff    int      `json:"manual_off"`
 	RequestCount int      `json:"request_count"`
+	UnknownCount int      `json:"unknown_count"`
+	IgnoredCount int      `json:"ignored_count"`
 	Availability *float64 `json:"availability,omitempty"`
 }
 
 type Overview struct {
+	InvalidGroups          []GroupOverview          `json:"invalid_groups,omitempty"`
 	Start                  time.Time                `json:"start"`
 	End                    time.Time                `json:"end"`
 	Summary                OverviewSummary          `json:"summary"`
@@ -279,6 +295,76 @@ func (s *Service) Overview(start, end time.Time) (*Overview, error) {
 	return s.OverviewContext(context.Background(), start, end)
 }
 
+// ReadScoped creates a request-only reader. Collection/scheduling continues to
+// use the original service and repository, with no mutable scope on either.
+func (s *Service) ReadScoped(scope storage.NativeReadScope) *Service {
+	return &Service{repo: s.repo.WithNativeReadScope(scope), log: s.log}
+}
+
+type OpsChannelsOverview struct {
+	Channels   []ChannelOverview
+	ScanCapped bool
+}
+
+// OpsChannels reads only the requested native namespace. It performs no
+// collection, association reconciliation, settings writes or global aggregation.
+func (s *Service) OpsChannels(ctx context.Context, scope storage.NativeReadScope, start, end time.Time) (*OpsChannelsOverview, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	repo := s.repo.WithContext(ctx).WithNativeReadScope(scope).ReadOnly()
+	const targetLimit = 2000
+	targets, err := repo.ListTargetsBounded(true, targetLimit+1)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) > targetLimit {
+		return &OpsChannelsOverview{Channels: []ChannelOverview{}, ScanCapped: true}, nil
+	}
+	const observationLimit = 10000
+	observations, err := repo.OverviewObservationsBounded(storage.SortedTargetIDs(targets), start, end, observationLimit+1)
+	if err != nil {
+		return nil, err
+	}
+	scanCapped := len(observations) > observationLimit
+	if scanCapped {
+		observations = nil
+	}
+	snapshots, err := repo.ListSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	snapshotByTarget := make(map[uint]storage.HealthSnapshot, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotByTarget[snapshot.TargetID] = snapshot
+	}
+	byTarget := make(map[uint][]storage.HealthObservation, len(targets))
+	for _, observation := range observations {
+		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
+	}
+	channels := make([]ChannelOverview, 0, len(targets))
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rows := byTarget[target.ID]
+		// This private projection uses Metrics only for the window's raw source
+		// counts, never policy-filtered health availability. RequestMetrics keeps
+		// the same unfiltered downstream request semantics as OverviewContext.
+		channel := ChannelOverview{
+			Target: target, State: storage.HealthStateUnknown,
+			Metrics: summarizeRelevant(rows), RequestMetrics: summarizeRelevant(filterSource(rows, "downstream")),
+		}
+		// Persisted health snapshots do not retain the complete account ownership
+		// history of their evidence. Only unrestricted account scope can read them.
+		if snapshot, ok := snapshotByTarget[target.ID]; ok && scope.AllUpstreams {
+			channel.State, channel.ObservedAt = snapshot.State, snapshot.ObservedAt
+		}
+		channels = append(channels, channel)
+	}
+	return &OpsChannelsOverview{Channels: channels, ScanCapped: scanCapped}, nil
+}
+
 func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*Overview, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -302,6 +388,10 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 		return nil, err
 	}
 	plans, err := repo.ListProbePlans()
+	if err != nil {
+		return nil, err
+	}
+	settings, err := repo.Settings()
 	if err != nil {
 		return nil, err
 	}
@@ -329,6 +419,7 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 	}
 	groupRows := make(map[string]*GroupOverview)
 	groupObservations := make(map[string][]storage.HealthObservation)
+	groupRequests := make(map[string][]storage.HealthObservation)
 	groupIgnoredErrors := make(map[string]int)
 	groupClientErrors := make(map[string]int)
 	overall := make([]storage.HealthObservation, 0, len(observations))
@@ -347,6 +438,7 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 		channel := ChannelOverview{
 			Target: target, DownstreamGroups: healthGroupNames(target),
 			Metrics: metrics, State: storage.HealthStateUnknown,
+			RequestMetrics: summarizeRelevant(filterSource(byTarget[target.ID], "downstream")),
 		}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
 			channel.State = snapshot.State
@@ -359,6 +451,22 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 			}
 		}
 		result.Channels = append(result.Channels, channel)
+		// Business traffic remains visible when monitoring/probes are manually
+		// off. Health participation and filtered health metrics are unchanged.
+		if target.RetiredAt == nil {
+			downstreamRows := filterSource(byTarget[target.ID], "downstream")
+			actualRequests = append(actualRequests, downstreamRows...)
+			for _, row := range downstreamRows {
+				names := []string{strings.TrimSpace(row.DownstreamGroup)}
+				if names[0] == "" {
+					names = healthGroupNames(target)
+				}
+				for _, name := range names {
+					key := healthGroupKey(name)
+					groupRequests[key] = append(groupRequests[key], row)
+				}
+			}
+		}
 		if target.RetiredAt == nil {
 			for _, groupName := range channel.DownstreamGroups {
 				key := healthGroupKey(groupName)
@@ -425,9 +533,6 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 				}
 			}
 			overall = append(overall, relevantRows...)
-			downstreamRows := filterSource(byTarget[target.ID], "downstream")
-			relevantRequests, _, _ := partitionHealthObservations(downstreamRows, policy)
-			actualRequests = append(actualRequests, relevantRequests...)
 			switch channel.State {
 			case storage.HealthStateHealthy:
 				result.Summary.Healthy++
@@ -450,32 +555,27 @@ func (s *Service) OverviewContext(ctx context.Context, start, end time.Time) (*O
 		}
 		rows := groupObservations[key]
 		group.Metrics = summarizeRelevant(rows)
+		group.RequestMetrics = summarizeRelevant(groupRequests[key])
 		group.Metrics.IgnoredErrorCount = groupIgnoredErrors[key]
 		group.Metrics.ClientErrorCount = groupClientErrors[key]
-		group.Trend = buildTrend(rows, start, end)
+		group.Trend = buildTrend(groupRequests[key], start, end)
 		for _, row := range rows {
 			if group.ObservedAt == nil || group.ObservedAt.Before(row.StartedAt) {
 				observedAt := row.StartedAt
 				group.ObservedAt = &observedAt
 			}
 		}
-		group.State, group.Reason = aggregateGroupState(group)
+		group.State, group.Reason = aggregateGroupState(group, rows, end, settings.Thresholds)
 		result.Groups = append(result.Groups, *group)
 	}
 	sort.Slice(result.Groups, func(i, j int) bool {
 		return result.Groups[i].Name < result.Groups[j].Name
 	})
-	result.Summary.RequestCount = len(actualRequests)
-	if len(actualRequests) > 0 {
-		successCount := 0
-		for i := range actualRequests {
-			if actualRequests[i].Success {
-				successCount++
-			}
-		}
-		availability := float64(successCount) / float64(len(actualRequests))
-		result.Summary.Availability = &availability
-	}
+	actual := summarizeRelevant(actualRequests)
+	result.Summary.RequestCount = actual.RequestCount
+	result.Summary.UnknownCount = actual.UnknownCount
+	result.Summary.IgnoredCount = actual.IgnoredErrorCount
+	result.Summary.Availability = actual.Availability
 	result.Trend = buildTrend(overall, start, end)
 	result.TotalAvailabilityTrend = buildTrend(actualRequests, start, end)
 	if err := ctx.Err(); err != nil {
@@ -675,20 +775,45 @@ func healthGroupNames(target storage.HealthTarget) []string {
 	return []string{"未分组"}
 }
 
-func aggregateGroupState(group *GroupOverview) (storage.HealthState, string) {
+func aggregateGroupState(
+	group *GroupOverview,
+	rows []storage.HealthObservation,
+	evaluatedAt time.Time,
+	policy storage.HealthThresholdPolicy,
+) (storage.HealthState, string) {
 	if group.EnabledChannelCount == 0 {
 		return storage.HealthStateManualOff, "组内没有启用监控的渠道"
 	}
-	if group.Open > 0 {
-		return storage.HealthStateOpen, "组内存在故障渠道"
+	storage.NormalizeHealthThresholdPolicy(&policy)
+	sorted := append([]storage.HealthObservation(nil), rows...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].StartedAt.Before(sorted[j].StartedAt) })
+	evalStart := evaluatedAt.Add(-time.Duration(policy.EvaluationWindowSeconds) * time.Second)
+	evalRows := observationsSince(sorted, evalStart)
+	metrics := summarizeRelevant(evalRows)
+	var observedAt *time.Time
+	if len(evalRows) > 0 {
+		latest := evalRows[len(evalRows)-1].StartedAt
+		observedAt = &latest
 	}
-	if group.Degraded > 0 || group.HalfOpen > 0 {
-		return storage.HealthStateDegraded, "组内存在降级或恢复观察渠道"
+	decision := rawHealthDecision(evalRows, metrics, observedAt, evaluatedAt, policy)
+	if decision.state == storage.HealthStateUnknown && len(evalRows) > 0 && metrics.FailureCount > 0 && metrics.SuccessCount == 0 &&
+		group.Healthy+group.Degraded+group.Open+group.HalfOpen > 0 {
+		return storage.HealthStateDegraded, "出现失败样本，等待分组故障阈值确认"
 	}
-	if group.Unknown > 0 {
-		return storage.HealthStateUnknown, "组内存在状态未知渠道"
+	return decision.state, groupStateReason(decision.reason)
+}
+
+func groupStateReason(reason string) string {
+	switch reason {
+	case "暂无下游请求或主动探测数据", "仅有未验证上游数据，缺少主动探测":
+		return "暂无该分组的实际请求数据"
+	case "仅有失败样本，尚不足以判定渠道健康":
+		return "仅有失败样本，尚不足以判定分组健康"
+	case "近期请求表现正常":
+		return "该分组近期实际请求表现正常"
+	default:
+		return reason
 	}
-	return storage.HealthStateHealthy, "组内渠道均健康"
 }
 
 func preferredObservations(
@@ -726,6 +851,7 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 	}
 	type trendBucket struct {
 		requestCount int
+		knownCount   int
 		successCount int
 		ttft         []int64
 		outputTPS    []float64
@@ -740,6 +866,9 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 			buckets[key] = bucket
 		}
 		bucket.requestCount++
+		if row.FailureOrigin != "unknown_outcome" && row.FailureOrigin != "ignored_outcome" {
+			bucket.knownCount++
+		}
 		if row.Success {
 			bucket.successCount++
 		}
@@ -758,9 +887,13 @@ func buildTrend(rows []storage.HealthObservation, start, end time.Time) []TrendP
 	out := make([]TrendPoint, 0, len(keys))
 	for _, key := range keys {
 		bucket := buckets[key]
-		availability := float64(bucket.successCount) / float64(bucket.requestCount)
+		var availability *float64
+		if bucket.knownCount > 0 {
+			value := float64(bucket.successCount) / float64(bucket.knownCount)
+			availability = &value
+		}
 		out = append(out, TrendPoint{
-			Time: key, Availability: &availability, TTFTP95MS: percentileInt64(bucket.ttft, 0.95),
+			Time: key, Availability: availability, TTFTP95MS: percentileInt64(bucket.ttft, 0.95),
 			OutputTPSP50: percentileFloat64(bucket.outputTPS, 0.50), RequestCount: bucket.requestCount,
 		})
 	}
@@ -798,6 +931,10 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 	if err != nil {
 		return nil, err
 	}
+	keys, err := s.repo.ListProbeKeys()
+	if err != nil {
+		return nil, err
+	}
 	items := make([]SettingsTarget, 0, len(targets))
 	for _, target := range targets {
 		items = append(items, SettingsTarget{
@@ -805,11 +942,21 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 			DownstreamGroups: healthGroupNames(target),
 		})
 	}
-	return &SettingsView{Defaults: *defaults, Targets: items, ProbePlans: plans}, nil
+	return &SettingsView{Defaults: *defaults, Targets: items, ProbePlans: plans, ProbeKeys: keys}, nil
 }
 
 func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
-	return s.repo.UpdateSettings(settings, updates)
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	if err := s.repo.UpdateSettings(settings, updates); err != nil {
+		return err
+	}
+	for _, update := range updates {
+		if gap, ok := s.missingProbes[update.ID]; ok && (!update.Enabled || update.ProbePlanID == nil || gap.planID != *update.ProbePlanID) {
+			s.cancelProbeGap(update.ID, gap)
+		}
+	}
+	return nil
 }
 
 func (s *Service) CreateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error) {
@@ -817,11 +964,27 @@ func (s *Service) CreateProbePlan(plan storage.HealthProbePlan) (*storage.Health
 }
 
 func (s *Service) UpdateProbePlan(plan storage.HealthProbePlan) (*storage.HealthProbePlan, error) {
-	return s.repo.UpdateProbePlan(plan)
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	updated, err := s.repo.UpdateProbePlan(plan)
+	if err == nil && !updated.Enabled {
+		s.cancelPlanGaps(plan.ID)
+	}
+	return updated, err
+}
+
+func (s *Service) UpdateProbePlanModel(id uint, model string) (*storage.HealthProbePlan, error) {
+	return s.repo.UpdateProbePlanModel(id, model)
 }
 
 func (s *Service) DeleteProbePlan(id uint) error {
-	return s.repo.DeleteProbePlan(id)
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	if err := s.repo.DeleteProbePlan(id); err != nil {
+		return err
+	}
+	s.cancelPlanGaps(id)
+	return nil
 }
 
 func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*ThresholdPreview, error) {
@@ -837,7 +1000,7 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	for _, update := range updates {
 		updatesByID[update.ID] = update
 	}
-	maxWindow := int(healthEvidenceWindow(settings.Thresholds) / time.Second)
+	maxWindow := max(int(healthEvidenceWindow(settings.Thresholds)/time.Second), passiveGraceSeconds)
 	for _, target := range targets {
 		policy := settings.Thresholds
 		if update, ok := updatesByID[target.ID]; ok {
@@ -873,12 +1036,19 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	if err := s.supplementRecoveryHistory(targets, previousByTarget, byTarget, queryStart); err != nil {
 		return nil, err
 	}
+	enabledPlans, err := s.enabledProbePlans()
+	if err != nil {
+		return nil, err
+	}
 	result := &ThresholdPreview{}
 	for _, current := range targets {
 		proposed := current
 		policy := settings.Thresholds
 		if update, ok := updatesByID[current.ID]; ok {
 			proposed.Enabled = update.Enabled
+			proposed.ProbePlanID, proposed.AutoBackfillEnabled = update.ProbePlanID, update.AutoBackfillEnabled
+			proposed.ThresholdOverrides = update.ThresholdOverrides
+			proposed.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
 			if update.ThresholdOverrides != nil {
 				policy = *update.ThresholdOverrides
 			}
@@ -893,12 +1063,14 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 		if previous != nil {
 			before = previous.State
 			copy := *previous
-			copy.PendingState = ""
-			copy.PendingSince = nil
-			copy.PendingReason = ""
+			if copy.PendingReason != staleRecoveryReason {
+				copy.PendingState = ""
+				copy.PendingSince = nil
+				copy.PendingReason = ""
+			}
 			previous = &copy
 		}
-		after := evaluateTargetWithPolicy(proposed, byTarget[current.ID], previous, start, now, policy)
+		after, _ := evaluateTargetWithEvidence(proposed, byTarget[current.ID], previous, start, now, policy, enabledPlans.active(proposed))
 		if after.State != before {
 			result.Changed++
 		}
@@ -928,11 +1100,28 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 }
 
 func (s *Service) UpdateTargets(updates []storage.HealthTargetUpdate) error {
-	return s.repo.UpdateTargets(updates)
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	if err := s.repo.UpdateTargets(updates); err != nil {
+		return err
+	}
+	for _, update := range updates {
+		if gap, ok := s.missingProbes[update.ID]; ok && !update.Enabled {
+			s.cancelProbeGap(update.ID, gap)
+		}
+	}
+	return nil
 }
 
 func (s *Service) Observations(targetID uint, start, end time.Time, page, pageSize int) ([]storage.HealthObservation, int64, error) {
-	return s.repo.ObservationsPage(targetID, start, end, page, pageSize)
+	items, total, err := s.repo.ObservationsPage(targetID, start, end, page, pageSize)
+	if err != nil {
+		return nil, total, err
+	}
+	for i := range items {
+		items[i].ErrorMessage = connector.SanitizeHealthProbeError(items[i].ErrorMessage)
+	}
+	return items, total, nil
 }
 
 func (s *Service) Transitions(targetID uint, limit int) ([]storage.HealthStateTransition, error) {

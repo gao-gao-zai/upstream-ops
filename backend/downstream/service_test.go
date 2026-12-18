@@ -3,6 +3,7 @@ package downstream
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,7 +14,83 @@ import (
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/require"
 )
+
+func TestRemoteOrphanBindingCleanupRequiresCompleteInventory(t *testing.T) {
+	for _, scenario := range []string{"deleted", "existing", "unauthorized", "truncated", "malformed", "nil-data", "changed-total"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "cleanup.db")})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.AutoMigrate(&storage.Downstream{}, &storage.DownstreamKeyBinding{}, &storage.AuthAuditLog{}))
+			cipher, err := crypto.NewCipher("synthetic-cleanup-master")
+			require.NoError(t, err)
+			writes := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/api/channel/", r.URL.Path)
+				if r.Method == http.MethodPut {
+					writes++
+					require.Equal(t, "existing", scenario)
+					_, _ = w.Write([]byte(`{"success":true}`))
+					return
+				}
+				require.Equal(t, http.MethodGet, r.Method)
+				switch scenario {
+				case "unauthorized":
+					w.WriteHeader(http.StatusForbidden)
+				case "truncated":
+					_, _ = w.Write([]byte(`{"success":true,"data":{"items":[],"total":1}}`))
+				case "malformed":
+					_, _ = w.Write([]byte(`{"success":true`))
+				case "nil-data":
+					_, _ = w.Write([]byte(`{"success":true,"data":null}`))
+				case "changed-total":
+					if r.URL.Query().Get("p") == "1" {
+						_, _ = w.Write([]byte(`{"data":{"items":[{"id":10}],"total":2}}`))
+					} else {
+						_, _ = w.Write([]byte(`{"data":{"items":[],"total":1}}`))
+					}
+				case "existing":
+					_, _ = w.Write([]byte(`{"success":true,"data":{"items":[{"id":20}],"total":1}}`))
+				default:
+					_, _ = w.Write([]byte(`{"success":true,"data":{"items":[],"total":0}}`))
+				}
+			}))
+			defer server.Close()
+			token, err := cipher.Encrypt("synthetic-management-token")
+			require.NoError(t, err)
+			repo := storage.NewDownstreams(db)
+			item := storage.Downstream{Name: "remote", SiteURL: server.URL, UserID: "1", AccessTokenCipher: token, Enabled: true}
+			require.NoError(t, repo.Create(&item))
+			binding := storage.DownstreamKeyBinding{DownstreamID: item.ID, DownstreamChannelID: 20, DownstreamChannelName: "previous channel", UpstreamChannelID: 7, UpstreamKeyID: 9}
+			require.NoError(t, repo.UpsertKeyBinding(&binding))
+			service := NewService(repo, cipher)
+			result, err := service.UnbindChannelWithVersion(t.Context(), 20, storage.NativeRelayBindingVersion(binding), "operator")
+			if scenario != "deleted" && scenario != "existing" {
+				require.Error(t, err)
+				require.Zero(t, writes)
+				_, err = repo.KeyBinding(t.Context(), item.ID, 20)
+				require.NoError(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, result.Deleted)
+			require.Equal(t, scenario == "deleted", result.OrphanCleanup)
+			expectedWrites := 0
+			if scenario == "existing" {
+				expectedWrites = 1
+			}
+			require.Equal(t, expectedWrites, writes)
+			var audit storage.AuthAuditLog
+			require.NoError(t, db.Where("action = ?", "downstream.binding.unbound").First(&audit).Error)
+			require.Contains(t, audit.DetailJSON, fmt.Sprintf(`"orphan_cleanup":%t`, scenario == "deleted"))
+			require.Contains(t, audit.DetailJSON, `"supplier_key_deleted":false`)
+		})
+	}
+}
 
 type recordingEventPublisher struct {
 	events []eventbus.Event
@@ -340,8 +417,13 @@ func TestListChannelsParsesRemoteGroups(t *testing.T) {
 	}
 	assertGroups(1, []string{"gold"})
 	assertGroups(2, []string{"free", "trial"})
+	// A configured zero must survive the response projection unchanged.
+	attachDownstreamGroupRatios(channels, map[string]float64{"free": 0})
+	require.Contains(t, channels[2].DownstreamGroupRatios, "free")
+	require.Zero(t, channels[2].DownstreamGroupRatios["free"])
+	require.False(t, controlStateHasGroup(&ControlState{Channels: channels, GroupRatios: map[string]float64{"free": 0}}, "default"))
+	require.Zero(t, controlStateGroupRatio(&ControlState{GroupRatios: map[string]float64{"free": 0}}, "free"))
 	assertGroups(3, []string{"default"})
-	if channels[3].DownstreamGroupRatios["default"] != 1 {
-		t.Fatalf("default downstream ratio = %v", channels[3].DownstreamGroupRatios["default"])
-	}
+	require.NotContains(t, channels[3].DownstreamGroupRatios, "default")
+	require.Equal(t, []string{"default"}, channels[3].InvalidGroups)
 }

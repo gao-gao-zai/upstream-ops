@@ -1,5 +1,9 @@
 # UpstreamOps
 
+本仓库同时维护独立版与 NewAPI 集成版。使用 `pwsh -File scripts/build-host.ps1` 在宿主机构建独立版，集成版增加 `-BasePath /upstreamops-app/`。切换模式时重新构建前端。NewAPI 通过 Git 子模块固定本仓库的提交。两种模式使用本地翻译资源，无需 NewAPI 源码。
+
+在根目录运行 `go test ./...` 验证后端。在 `frontend` 执行 `npm ci`、`npm run typecheck` 和 `npm test` 验证前端。
+
 [English](README.md) | [简体中文](README.zh.md)
 
 > 本项目基于 [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub) 二次开发，感谢原作者 [@worryzyy](https://github.com/worryzyy) 的开源工作。
@@ -244,6 +248,14 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=请替换为强密码
 ```
 
+**多用户与权限（RBAC）**：管理后台支持多用户、按用户分配权限。
+
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD` 现在是**引导凭据**：仅在用户表为空时用于创建首个超级管理员。密码留空时服务端会生成随机口令（打印在服务端日志，首次登录强制改密）。之后所有登录都走用户表。
+- 内置 5 个角色（超级管理员、运维主管、运维值班、财务、只读），支持自定义角色；34 个权限点、16 个功能组。角色与权限变更即时生效，无需重新登录。
+- 高危操作（用户/角色/设置管理、凭据写入、策略执行）需要 step-up 再认证（重新输入口令，5 分钟窗口）。
+- 全部安全操作（登录、改密、用户/角色管理、step-up）写入只追加的审计日志，在「设置 → 审计日志」可查。
+- 逃生口：`./upstream-ops --reset-admin --username admin` 重置（或创建）超级管理员并生成随机口令后退出。
+
 Docker 默认拉取 `ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}`，不会在本机编译镜像。配置和数据都会写入宿主机项目目录下的 `data/`。
 
 启动：
@@ -365,11 +377,12 @@ AUTH_TOKEN_SECRET=
 
 - `APP_SECRET`：主密钥，必填。
 - `AUTH_ENABLED`：是否启用后台登录，默认启用；仅在可信上游网关已经完成鉴权时才应关闭。
-- `ADMIN_USERNAME`：后台管理员账号。
-- `ADMIN_PASSWORD`：后台管理员密码，至少 12 个字符；Docker Compose 启动时必须提供。
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD`：首个超级管理员的引导凭据（仅用户表为空时使用一次）；密码留空时自动生成随机口令并打印在服务端日志。
 - `AUTH_TOKEN_SECRET`：登录 Token 签名密钥；留空时使用 `APP_SECRET`。
 
 浏览器会话保存在 `HttpOnly`、`SameSite=Lax` Cookie 中，不会写入 `localStorage`。已签发的 Bearer Token 仍可通过 `Authorization` 请求头使用到过期为止；不支持把 token 放进 URL 查询参数。公网部署应使用 HTTPS。
+
+口令以 bcrypt（cost 12）摘要存储。口令策略：至少 12 位、不得与用户名相同、弱口令黑名单校验。连续 5 次登录失败锁定 5 分钟（状态落库）。改密或停用用户会立即让其所有会话失效（token_version 机制）。
 
 ## 本地开发
 
@@ -1082,3 +1095,47 @@ http://127.0.0.1:8418
 ## License
 
 MIT
+
+
+## 网络分离版源码同步（2026-10-24）
+
+本仓库同步 NewAPI `115eb91fb` 中的 UpstreamOps 代码，保留本地多用户、权限、事件和文档改动。
+包括 HTTPS/WSS 双向 TLS 网络原生接入、真实请求和成本统计修复、分组有效性及探测调度修复、
+自动涨/降价必须逐组选择，以及可选长期授权。长期授权仍绑定策略摘要、版本和分组/方向/幅度，
+修改范围需重新授权；NewAPI 权限、一次性安全验证、撤销和临时倍率恢复机制不变。
+这是源码同步，不自动修改业务渠道、倍率、探测计划、数据库或生产部署。
+
+独立仓库前端语言工具、所用七语言文案及测试环境已放入本仓库，不依赖旁边的 NewAPI 源码。
+这些 NewAPI 来源文件保留原作者与许可标识，许可副本见 `licenses/newapi-AGPL-3.0.txt`。
+
+宿主机使用 PowerShell 7、Go 1.25+、Node.js 24 和 npm 锁文件构建：
+
+```powershell
+# 独立页面使用 /；经 NewAPI 嵌入页面访问的网络分离部署使用 /upstreamops-app/
+pwsh -NoProfile -File scripts/build-host.ps1 -BasePath /upstreamops-app/
+# Docker 只打包 host-dist/linux/amd64/upstream-ops，绝不在容器里编译
+docker build --build-arg TARGETARCH=amd64 -t upstream-ops:local .
+```
+
+启动网络模式仍用现有配置/数据卷，并由运维系统独立注入原 APP_SECRET、数据库配置和证书。
+需要 `NEWAPI_BRIDGE_ENABLED=true`、`NEWAPI_BRIDGE_LISTEN`、默认 `NEWAPI_BRIDGE_ORIGIN`、
+HTTPS 网关白名单 `NEWAPI_BRIDGE_GATEWAYS`、`NEWAPI_BRIDGE_TLS_CERT/TLS_KEY/TLS_CA`、
+`NEWAPI_BRIDGE_PEER_NAME`、NewAPI 签名种子的公钥 `NEWAPI_BRIDGE_PUBLIC_KEY`，以及匹配的
+`NEWAPI_BRIDGE_READ_CAPABILITY/MATCH_CAPABILITY/EVENT_CAPABILITY/AUTOMATION_CAPABILITY`。
+这些值只通过部署环境注入，不写入 Git。NewAPI 必须升级至匹配版本并配置远程 Ops URL 和 mTLS。
+网络模式只启动受 mTLS 保护的桥接监听，不启动旧的明文管理/外部端口；不允许与 Unix 模式混用。
+未启用 `NEWAPI_BRIDGE_ENABLED` 时保留原独立账号模式，前端按 `-BasePath /` 构建。
+
+测试：`cd frontend && npm ci && npm test && npm run typecheck`；后端 `go test -p=1 ./backend/... ./cmd/server`。
+本工作区实际编译、依赖安装和测试仍必须在 SSH tdog 的隔离目录执行，不能本机运行。
+
+本次验证目录为 `/srv/build-server/sources/upstreamops/sync-20261024-001/src`，日志在对应
+`/srv/build-server/logs/upstreamops/sync-20261024-001/`。后端全包与 server 测试、go vet、
+前端 85 项测试、TypeScript、oxlint（0 error）以及宿主 PowerShell 完整构建通过。
+三库实测为 SQLite 3.41.2、MySQL 8.0.46、PostgreSQL 16.15；覆盖原生账号/读取、
+健康、成本、密钥同步、策略执行、关联与旧库迁移、重复迁移、下游接管和渠道上下文。
+命令为 `go test -p=1 ./backend/api ./backend/channel ./backend/health ./backend/storage ./backend/strategy -count=1 -timeout=600s -v`，
+以及 downstream 的 `TestNativeKeyAssociationInventoryAndMigration`、`TestNativeManualAssociationDatabaseMatrix`、
+`TestNativeDownstreamAdoptionAndReads`、`TestNativeChannelContextDatabaseMatrix` 各自三库矩阵。
+各矩阵使用新建的隔离测试库，测试后删除容器；未连接业务库或发起真实商户/供应商请求。
+宿主构建产物为 `host-dist/linux/amd64/upstream-ops`，网络代理资源基路径为 `/upstreamops-app/`。

@@ -82,6 +82,16 @@ type pendingAction struct {
 func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, healthSignals map[int64]channelHealth, health healthSummary, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
 	groups24 := groupFacts(facts24)
 	groups1 := groupFacts(facts1)
+	// Configured groups must be priced even before their first request.
+	for _, channel := range state.Channels {
+		if channel.Status == 1 {
+			for _, group := range channel.Groups {
+				if _, exists := groups24[group]; !exists {
+					groups24[group] = nil
+				}
+			}
+		}
+	}
 	channelsByID := make(map[int64]downstream.RemoteChannel, len(state.Channels))
 	for _, channel := range state.Channels {
 		channelsByID[channel.ID] = channel
@@ -128,10 +138,70 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if aggregate24.GrossMarginRate != nil {
 			currentMargin = aggregate24.GrossMarginRate
 		}
-		if currentMargin == nil || aggregate24.Revenue <= 0 {
+		// Retired groups have no current routing state to diagnose or change.
+		if !hasCurrentChannelForGroup(state.Channels, group) {
+			continue
+		}
+		totalRevenue += aggregate24.Revenue
+		currentRatio, configured := state.GroupRatios[group]
+		if !configured || currentRatio <= 0 || math.IsNaN(currentRatio) || math.IsInf(currentRatio, 0) {
+			// Channel membership is not a pricing configuration. Never invent a
+			// ratio of 1 for missing groups or convert an explicitly free group
+			// into a paid group through an ordinary strategy recommendation.
+			reason := "missing_group_ratio"
+			blocked := fmt.Sprintf("渠道分组 %q 未配置收费倍率，请先核对分组名称（区分大小写）并重新评估", group)
+			if configured {
+				reason = "invalid_group_ratio"
+				blocked = fmt.Sprintf("分组 %q 的收费倍率无效，不参与自动定价，请核对收费配置后重新评估", group)
+				if currentRatio == 0 {
+					reason = "free_group_pricing_disabled"
+					blocked = fmt.Sprintf("分组 %q 为零倍率分组，保留免费配置，不参与自动调价", group)
+				}
+			}
+			// Keep this membership visible in the diagnostic summary, outside
+			// executable bundles and the confidence/scenario gates for priced
+			// groups. A stale name must not turn a valid plan into an approval.
+			summary := map[string]any{
+				"group": group, "confidence": "low", "current_margin": nil,
+				"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
+				"revenue": aggregate24.Revenue, "group_ratio_configured": configured,
+				"blocked": true, "blocked_reason": blocked, "reason_code": reason,
+			}
+			if configured && currentRatio == 0 {
+				summary["current_ratio"], summary["proposed_ratio"] = 0.0, 0.0
+			}
+			groupSummaries = append(groupSummaries, summary)
+			continue
+		}
+		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, state.Channels, rows24, now)
+		contractPricing := contractMargin != nil
+		if contractPricing {
+			currentMargin = contractMargin
+		} else if aggregate24.Revenue <= 0 {
+			continue
+		}
+		if currentMargin == nil {
+			planConfidence = "low"
+			scenarioCoverageComplete = false
+			blocked := "实际成本与预期成本数据均不完整，无法评估分组定价"
+			impact := map[string]any{"revenue": aggregate24.Revenue, "coverage_rate": aggregate24.CoverageRate, "quality": aggregate24.Quality}
+			notices = append(notices, pendingAction{actionType: "notify_only", scopeType: "group", scopeID: group, affectedGroups: []string{group}, reason: "insufficient_cost_data", blockedReason: blocked, impact: impact})
+			groupSummaries = append(groupSummaries, map[string]any{
+				"group": group, "confidence": "low", "current_margin": nil,
+				"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
+				"current_ratio": currentRatio, "proposed_ratio": currentRatio,
+				"hour_margin": nil, "proposed_margin": nil, "worst_margin": nil,
+				"ratio_precision": optimizer.NormalizeRatioPrecision(policy.RatioPrecision),
+				"revenue":         aggregate24.Revenue,
+				"coverage_rate":   aggregate24.CoverageRate, "quality": aggregate24.Quality,
+				"blocked": true, "blocked_reason": blocked, "reason_code": "insufficient_cost_data",
+			})
 			continue
 		}
 		confidence := qualityConfidence(aggregate24)
+		if contractPricing {
+			confidence = contractConfidence
+		}
 		if confidence == "low" {
 			planConfidence = "low"
 		} else if confidence == "medium" && planConfidence == "high" {
@@ -142,28 +212,33 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		// 一个自评 confidence=low 的计划照样执行了 35% 的自动降价。
 		// 这里按分组粒度阻断价格类动作的自动执行（人工仍可确认）。
 		confidenceBlocksAuto := confidence == "low"
-		currentRatio := state.GroupRatios[group]
-		if currentRatio <= 0 {
-			currentRatio = 1
-		}
-		// Margin facts can outlive a downstream group after its last channel is
-		// removed or renamed. Such historical-only groups have no routing state
-		// that this planner can safely change or diagnose.
-		if !hasCurrentChannelForGroup(state.Channels, group) {
-			continue
-		}
-		totalRevenue += aggregate24.Revenue
 		requiredModels := modelsFromFacts(rows24)
+		if contractPricing && len(requiredModels) == 0 && !channelModels.ignoreAll {
+			for _, channel := range state.Channels {
+				if channel.Status != 1 || !contains(channel.Groups, group) {
+					continue
+				}
+				for _, model := range strings.Split(channel.Models, ",") {
+					if model = strings.TrimSpace(model); model != "" {
+						requiredModels[model] = struct{}{}
+					}
+				}
+			}
+		}
 		currentMaxPriority := maxPriorityForGroup(state.Channels, group)
 		raiseMargin := preferredAggregateMargin(raiseAggregate)
 		lowerWindowMargin := lowerAggregate.GrossMarginRate
 		stableMargin := stableAggregate.GrossMarginRate
 		raiseEvidence := raiseMargin != nil && *raiseMargin < controlLow
 		lowerEvidence := lowerWindowMargin != nil && stableMargin != nil && *lowerWindowMargin > controlHigh && *stableMargin > targetMargin
+		if contractPricing {
+			raiseEvidence = *currentMargin < controlLow
+			lowerEvidence = *currentMargin > controlHigh
+		}
 		pricingRows := rows24
-		if raiseEvidence && len(raiseRows) > 0 {
+		if !contractPricing && raiseEvidence && len(raiseRows) > 0 {
 			pricingRows = raiseRows
-		} else if lowerEvidence && len(lowerRows) > 0 {
+		} else if !contractPricing && lowerEvidence && len(lowerRows) > 0 {
 			pricingRows = lowerRows
 		}
 		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels, now)
@@ -250,6 +325,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		}
 		currentRouteResults := simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		currentRouteMargin := currentRouteResults[0].Margin
+		contractBasis := contractPricing
+		contractAuto := contractPricing
+		for _, candidate := range selectedCandidates {
+			contractBasis = contractBasis && candidate.costBasis.Contract > 0
+			contractAuto = contractAuto && candidate.costBasis.Contract > 0 && costConfidenceMeets(candidate.confidence, policy.AutoMinCostConfidence)
+		}
 		pricingMargin := targetMargin
 		if raiseEvidence && currentRouteMargin != nil && *currentRouteMargin < controlLow {
 			pricingMargin = *currentRouteMargin
@@ -278,8 +359,10 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		// （planConfidence 与 currentMargin 都用它），且不受分组级调价窗口
 		// 覆盖的影响。语义也更准确——“这次降价是否可信”问的是历史有多
 		// 厚，而不是“触发阈值有多久”。
+		// 上述观测门禁仅用于依赖流水推导的成本。可独立核算的合同倍率
+		// 不需要流水佐证；观测只按成本修正规则校准它，其他自动化保护保留。
 		lowerProposalAllowed := lowerEvidence && currentRouteMargin != nil && *currentRouteMargin > controlHigh
-		lowerAutoAllowed := lowerProposalAllowed && lowerEvidenceSufficient(aggregate24)
+		lowerAutoAllowed := lowerProposalAllowed && (contractAuto || lowerEvidenceSufficient(aggregate24))
 		emergencyRaise := priceControl.EmergencyRaiseEnabled && raiseMargin != nil && *raiseMargin <= priceControl.EmergencyMargin &&
 			currentRouteMargin != nil && *currentRouteMargin < controlLow
 		maxRaisePct := policy.MaxRaisePct
@@ -403,10 +486,14 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"weight_error":               allocation.Error, "health_auto_eligible": healthAutoEligible,
 			// 成本基准与价格下界的证据链：让“这次定价依据是什么、有多可靠”
 			// 可被事后复盘。过去计划只记录摘要哈希，无法回答这个问题。
-			"cost_basis":        aggregateCostBasis(selectedCandidates, allocation.Weights),
-			"cost_floor_ratio":  costFloorGrid,
-			"cost_floor_breach": costFloorBreach,
+			"cost_basis":         aggregateCostBasis(selectedCandidates, allocation.Weights),
+			"cost_floor_ratio":   costFloorGrid,
+			"cost_floor_breach":  costFloorBreach,
 			"weighted_cost_base": weightedCostBase,
+		}
+		impact["pricing_evidence_source"] = "usage"
+		if contractBasis {
+			impact["pricing_evidence_source"] = "contract"
 		}
 		blockReason := healthBlockedReason
 		manualOverrideAllowed := healthBlockedReason != ""
@@ -438,6 +525,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				evidence = raiseAggregate
 			}
 			assessmentControl := priceControl
+			if contractAuto {
+				assessmentControl = contractPricingControl(assessmentControl)
+			}
 			if costFloorBreach && direction == "raise" {
 				assessmentControl = costFloorRepairControl(priceControl)
 			}
@@ -547,7 +637,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 		}
 		groupSummaries = append(groupSummaries, map[string]any{
-			"group": group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
+			"pricing_evidence_source": impact["pricing_evidence_source"],
+			"group":                   group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
 			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
 			"price_control_mode": policy.PriceControlMode, "target_deadband": priceControl.TargetDeadband,
 			"control_low": controlLow, "control_high": controlHigh,
@@ -680,6 +771,60 @@ func costFloorRepairControl(control storage.EffectiveStrategyPriceControl) stora
 	return control
 }
 
+// Contract pricing does not require sales or usage coverage. Execution history,
+// confirmation counts, cooldowns and daily limits still apply unchanged.
+func contractPricingControl(control storage.EffectiveStrategyPriceControl) storage.EffectiveStrategyPriceControl {
+	control.MinRevenue = 0
+	control.RaiseMinCoverage = 0
+	control.LowerMinCoverage = 0
+	return control
+}
+
+// Require a known contract for every current primary, including unbound
+// channels. Omitting an expensive or unknown primary would overstate margin.
+func (s *Service) contractGroupMargin(group string, ratio float64, channels []downstream.RemoteChannel, facts []storage.MarginFact, now time.Time) (*float64, string) {
+	primary, found := 0, false
+	for _, channel := range channels {
+		if channel.Status == 1 && contains(channel.Groups, group) && (!found || channel.Priority > primary) {
+			primary, found = channel.Priority, true
+		}
+	}
+	total, cost := 0.0, 0.0
+	confidence := "high"
+	for _, channel := range channels {
+		if channel.Status != 1 || !contains(channel.Groups, group) || channel.Priority != primary {
+			continue
+		}
+		rows := []storage.MarginFact{}
+		for _, fact := range facts {
+			if fact.DownstreamChannelID == channel.ID {
+				rows = append(rows, fact)
+			}
+		}
+		basis, ok := s.channelCostBasisAt(channel, ratio, rows, now)
+		if !ok || basis.Contract <= 0 || basis.Value <= 0 || math.IsNaN(basis.Value) || math.IsInf(basis.Value, 0) {
+			return nil, "low"
+		}
+		if confidenceRank(basis.Confidence) < confidenceRank(confidence) {
+			confidence = basis.Confidence
+		}
+		weight := float64(channel.Weight) + 10
+		if weight <= 0 || math.IsInf(weight, 0) {
+			return nil, "low"
+		}
+		total += weight
+		cost += weight * basis.Value
+	}
+	if total <= 0 || ratio <= 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		return nil, "low"
+	}
+	margin := 1 - cost/total/ratio
+	if math.IsNaN(margin) || math.IsInf(margin, 0) {
+		return nil, "low"
+	}
+	return &margin, confidence
+}
+
 func (s *Service) assessRatioAutomation(group, direction string, currentRatio, proposedRatio float64, evidence storage.MarginAggregate, control storage.EffectiveStrategyPriceControl, emergency bool, now time.Time) ratioAutomationAssessment {
 	result := ratioAutomationAssessment{eligible: true, confirmationCount: 1}
 	// min_revenue 只约束**降价**方向。
@@ -727,6 +872,9 @@ func (s *Service) assessRatioAutomation(group, direction string, currentRatio, p
 	dayStart := time.Date(utcNow.Year(), utcNow.Month(), utcNow.Day(), 0, 0, 0, 0, time.UTC)
 	var lastRaiseAt, lastLowerAt *time.Time
 	streakOpen := true
+	streakRatio := currentRatio
+	streakAt := now
+	streakReset := time.Duration(control.ConsecutiveResetMinutes) * time.Minute
 	for _, item := range history {
 		historyDirection, movePct, ok := ratioHistoryDirection(item)
 		if !ok || item.ExecutedAt == nil {
@@ -745,7 +893,31 @@ func (s *Service) assessRatioAutomation(group, direction string, currentRatio, p
 		}
 		if streakOpen {
 			if historyDirection == direction {
-				result.consecutiveDirectionCount++
+				before, _ := numberFloat(decodeMap(item.BeforeJSON)["ratio"])
+				after, _ := numberFloat(decodeMap(item.AfterJSON)["ratio"])
+				// Direct/manual price changes are absent from the Ops action log.
+				// Compare the intervening price movement in chronological order:
+				// historical after -> newer before (or the current live ratio).
+				// Only a real reversal ends this streak; an unrecorded move in
+				// the same direction must not erase its existing safety count.
+				tolerance := 1e-12 * max(1, math.Abs(streakRatio), math.Abs(after))
+				reversed := (direction == "lower" && streakRatio-after > tolerance) ||
+					(direction == "raise" && after-streakRatio > tolerance)
+				// A quiet period ends the streak: once the newer reference point
+				// (now, then each newer same-direction action) is at least the
+				// configured reset time after this action, older moves no longer
+				// count. Cooldowns, daily budgets and locks still use full history.
+				expired := streakReset > 0 && streakAt.Sub(*item.ExecutedAt) >= streakReset
+				if expired {
+					streakOpen = false
+				} else if reversed && streakRatio > 0 && after > 0 &&
+					!math.IsNaN(streakRatio) && !math.IsInf(streakRatio, 0) && !math.IsInf(after, 0) {
+					streakOpen = false
+				} else {
+					result.consecutiveDirectionCount++
+					streakRatio = before
+					streakAt = *item.ExecutedAt
+				}
 			} else {
 				streakOpen = false
 			}
@@ -1626,13 +1798,13 @@ func (s *Service) currentChannelCostBase(channel downstream.RemoteChannel) (floa
 	if binding == nil || binding.UpstreamGroupID == nil && strings.TrimSpace(binding.UpstreamKeyGroup) == "" {
 		return 0, false
 	}
-	if ratio := storage.EffectiveUpstreamRatio(*binding, binding.UpstreamRatio); ratio > 0 {
+	if ratio := storage.EffectiveUpstreamRatio(*binding, binding.UpstreamRatio); ratio > 0 && !math.IsNaN(ratio) && !math.IsInf(ratio, 0) {
 		if s.channels != nil {
 			if upstream, err := s.channels.FindByID(binding.UpstreamChannelID); err == nil {
 				ratio = connector.ApplyRechargeMultiplier(ratio, upstream.RechargeMultiplier, upstream.RechargeMultiplierMode)
 			}
 		}
-		return ratio, true
+		return ratio, ratio > 0 && !math.IsNaN(ratio) && !math.IsInf(ratio, 0)
 	}
 	if s.rates == nil {
 		return 0, false
@@ -1651,7 +1823,7 @@ func (s *Service) currentChannelCostBase(channel downstream.RemoteChannel) (floa
 				cost = connector.ApplyRechargeMultiplier(cost, upstream.RechargeMultiplier, upstream.RechargeMultiplierMode)
 			}
 		}
-		return cost, true
+		return cost, cost > 0 && !math.IsNaN(cost) && !math.IsInf(cost, 0)
 	}
 	return 0, false
 }

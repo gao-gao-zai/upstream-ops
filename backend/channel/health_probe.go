@@ -38,28 +38,65 @@ func AllowPrivateEgressForTest() func() {
 }
 
 func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, request connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
+	useLock.RLock()
+	defer useLock.RUnlock()
+	usable, lifecycleErr := s.Channels.ProbeKeyLifecycle().ProbeKeyUsable(channelID, keyID)
+	if lifecycleErr != nil || !usable {
+		return nil, fmt.Errorf("%w: 探测密钥尚未分配或需要人工核对", connector.ErrHealthProbeUnavailable)
+	}
 	channel, err := s.Channels.FindByID(channelID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: 上游账号不可用", connector.ErrHealthProbeUnavailable)
+	}
+	if metadata := s.NativeAPIKeyMetadata(channel, keyID); metadata != nil {
+		if (metadata.ExpiredTime > 0 && metadata.ExpiredTime <= time.Now().Unix()) || (metadata.ExpiresAt != nil && !metadata.ExpiresAt.After(time.Now())) {
+			return nil, fmt.Errorf("%w: 探测密钥已过期", connector.ErrHealthProbeUnavailable)
+		}
+		switch metadata.Status {
+		case "disabled", "expired", "quota_exhausted":
+			return nil, fmt.Errorf("%w: 探测密钥已停用、过期或额度耗尽", connector.ErrHealthProbeUnavailable)
+		}
 	}
 	resolved, err := s.Resolve(ctx, channel)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: 上游账号配置不可用", connector.ErrHealthProbeUnavailable)
 	}
 	key, version, err := s.cachedAPIKey(ctx, channel, resolved, keyID)
 	if err != nil {
 		return nil, err
 	}
 	result, err := runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, key, request, s.upstreamConfig())
-	if err != nil || result == nil || (result.StatusCode != http.StatusUnauthorized && result.StatusCode != http.StatusForbidden) {
+	if err != nil {
+		return nil, fmt.Errorf("%w: 探测请求配置无效", connector.ErrHealthProbeUnavailable)
+	}
+	if result == nil || (result.StatusCode != http.StatusUnauthorized && result.StatusCode != http.StatusForbidden) {
 		return result, err
 	}
+	result.FailureOrigin = "probe_key_invalid"
 
 	refreshedKey, refreshErr := s.refreshAPIKeyAfterAuthFailure(ctx, channel, resolved, keyID, version)
 	if refreshErr != nil {
-		return result, fmt.Errorf("健康探测认证失败，刷新 API Key 失败: %w", refreshErr)
+		return result, fmt.Errorf("%w: 探测密钥认证失败且暂时无法重新读取", connector.ErrHealthProbeUnavailable)
 	}
-	return runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, refreshedKey, request, s.upstreamConfig())
+	cacheID := apiKeyCacheID{ChannelID: channelID, KeyID: keyID}
+	if refreshedKey == key {
+		if entry, ok := s.loadAPIKeyCache(cacheID); ok {
+			s.cooldownAPIKey(cacheID, entry.Version)
+		}
+		return result, nil
+	}
+	result, err = runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, refreshedKey, request, s.upstreamConfig())
+	if err != nil {
+		return nil, fmt.Errorf("%w: 探测请求配置无效", connector.ErrHealthProbeUnavailable)
+	}
+	if result != nil && (result.StatusCode == http.StatusUnauthorized || result.StatusCode == http.StatusForbidden) {
+		result.FailureOrigin = "probe_key_invalid"
+		if entry, ok := s.loadAPIKeyCache(cacheID); ok {
+			s.cooldownAPIKey(cacheID, entry.Version)
+		}
+	}
+	return result, nil
 }
 
 func runHealthProbe(
@@ -93,6 +130,9 @@ func runHealthProbe(
 
 	startedAt := time.Now()
 	result := &connector.HealthProbeResult{StartedAt: startedAt}
+	defer func() {
+		result.ErrorMessage = connector.SanitizeHealthProbeError(result.ErrorMessage, apiKey)
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -121,18 +161,18 @@ func runHealthProbe(
 		if readErr != nil {
 			result.ErrorMessage = readErr.Error()
 		} else {
-			result.ErrorMessage = healthProbeErrorMessage(data, resp.Status)
+			result.ErrorMessage = healthProbeErrorMessage(data, resp.Status, apiKey)
 		}
 		return result, nil
 	}
 
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		err = consumeHealthProbeStream(resp.Body, request.APIFormat, startedAt, result)
+		err = consumeHealthProbeStream(resp.Body, request.APIFormat, startedAt, result, apiKey)
 	} else {
 		var data []byte
 		data, err = io.ReadAll(io.LimitReader(resp.Body, healthProbeResponseLimit))
 		if err == nil {
-			consumeHealthProbeEvent(data, request.APIFormat, startedAt, result)
+			consumeHealthProbeEvent(data, request.APIFormat, startedAt, result, apiKey)
 		}
 	}
 	setProbeLatency(result, startedAt)
@@ -150,7 +190,11 @@ func runHealthProbe(
 func healthProbePayload(baseURL, apiKey string, request connector.HealthProbeRequest) (string, []byte, map[string]string, error) {
 	headers := map[string]string{}
 	var path string
-	var payload any
+	var payload map[string]any
+	tokens, effort, err := request.ResolveProbeOptions()
+	if err != nil {
+		return "", nil, nil, err
+	}
 	switch request.APIFormat {
 	case connector.HealthProbeAPIFormatOpenAIChat:
 		path = "/v1/chat/completions"
@@ -160,11 +204,19 @@ func healthProbePayload(baseURL, apiKey string, request connector.HealthProbeReq
 			"messages": []map[string]string{{
 				"role": "user", "content": "Reply with exactly: OK",
 			}},
-			"max_tokens": 8,
+			"max_tokens": tokens,
 			"stream":     true,
 			"stream_options": map[string]bool{
 				"include_usage": true,
 			},
+		}
+		if effort != "" {
+			payload["reasoning_effort"] = effort
+		}
+		switch strings.ToLower(request.Model) {
+		case "gpt-6.1-sol", "gpt-6.1-terra":
+			delete(payload, "max_tokens")
+			payload["max_completion_tokens"] = tokens
 		}
 	case connector.HealthProbeAPIFormatOpenAIResponses:
 		path = "/v1/responses"
@@ -172,8 +224,11 @@ func healthProbePayload(baseURL, apiKey string, request connector.HealthProbeReq
 		payload = map[string]any{
 			"model":             request.Model,
 			"input":             "Reply with exactly: OK",
-			"max_output_tokens": 8,
+			"max_output_tokens": tokens,
 			"stream":            true,
+		}
+		if effort != "" {
+			payload["reasoning"] = map[string]string{"effort": effort}
 		}
 	case connector.HealthProbeAPIFormatAnthropicMessages:
 		path = "/v1/messages"
@@ -184,7 +239,7 @@ func healthProbePayload(baseURL, apiKey string, request connector.HealthProbeReq
 			"messages": []map[string]string{{
 				"role": "user", "content": "Reply with exactly: OK",
 			}},
-			"max_tokens": 8,
+			"max_tokens": tokens,
 			"stream":     true,
 		}
 	default:
@@ -247,6 +302,17 @@ func healthProbeHTTPClient(proxyURL string, upstream config.UpstreamConfig) (*ht
 	return &http.Client{
 		Timeout:   time.Duration(upstream.TimeoutSeconds) * time.Second,
 		Transport: guarded,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("健康探测重定向次数过多")
+			}
+			if len(via) > 0 && (!strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+				// x-api-key is not protected by net/http's Authorization redirect
+				// rules. Never forward probe credentials to another origin.
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
 	}, nil
 }
 
@@ -288,7 +354,7 @@ func wrapSocksDialer(g *egress.Guard, dialer xproxy.Dialer) func(ctx context.Con
 	}
 }
 
-func consumeHealthProbeStream(reader io.Reader, format string, startedAt time.Time, result *connector.HealthProbeResult) error {
+func consumeHealthProbeStream(reader io.Reader, format string, startedAt time.Time, result *connector.HealthProbeResult, secrets ...string) error {
 	scanner := bufio.NewScanner(io.LimitReader(reader, healthProbeResponseLimit))
 	scanner.Buffer(make([]byte, 4096), 256*1024)
 	for scanner.Scan() {
@@ -300,18 +366,18 @@ func consumeHealthProbeStream(reader io.Reader, format string, startedAt time.Ti
 		if data == "" || data == "[DONE]" {
 			continue
 		}
-		consumeHealthProbeEvent([]byte(data), format, startedAt, result)
+		consumeHealthProbeEvent([]byte(data), format, startedAt, result, secrets...)
 	}
 	return scanner.Err()
 }
 
-func consumeHealthProbeEvent(data []byte, format string, startedAt time.Time, result *connector.HealthProbeResult) {
+func consumeHealthProbeEvent(data []byte, format string, startedAt time.Time, result *connector.HealthProbeResult, secrets ...string) {
 	var event map[string]any
 	if json.Unmarshal(data, &event) != nil {
 		return
 	}
 	if message := nestedString(event, "error", "message"); message != "" {
-		result.ErrorMessage = message
+		result.ErrorMessage = connector.SanitizeHealthProbeError(message, secrets...)
 	}
 	switch format {
 	case connector.HealthProbeAPIFormatOpenAIChat:
@@ -426,26 +492,15 @@ func nestedArrayString(value map[string]any, arrayKey, objectKey, valueKey strin
 // 内网服务的原文。该消息会落库到 HealthObservation.ErrorMessage，并经
 // /v1/health/channels/:id/observations（只需默认 scope health:read）回显，
 // 回显原始 body 即构成 SSRF 数据外带闭环。无结构化字段时只返回状态码摘要。
-func healthProbeErrorMessage(data []byte, fallback string) string {
+func healthProbeErrorMessage(data []byte, fallback string, secrets ...string) string {
 	var payload map[string]any
 	if json.Unmarshal(data, &payload) == nil {
 		if message := nestedString(payload, "error", "message"); message != "" {
-			return truncateHealthProbeError(message)
+			return connector.SanitizeHealthProbeError(message, secrets...)
 		}
 		if message := stringValue(payload["message"]); message != "" {
-			return truncateHealthProbeError(message)
+			return connector.SanitizeHealthProbeError(message, secrets...)
 		}
 	}
 	return fallback
-}
-
-// maxHealthProbeErrorRunes 限制落库错误消息长度，防止超长内容写库。
-const maxHealthProbeErrorRunes = 200
-
-func truncateHealthProbeError(s string) string {
-	runes := []rune(s)
-	if len(runes) <= maxHealthProbeErrorRunes {
-		return s
-	}
-	return string(runes[:maxHealthProbeErrorRunes]) + "..."
 }

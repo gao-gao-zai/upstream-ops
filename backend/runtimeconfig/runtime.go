@@ -3,12 +3,15 @@ package runtimeconfig
 import (
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/auth"
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/identity"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/scheduler"
 	"github.com/gin-gonic/gin"
@@ -24,11 +27,13 @@ type Manager struct {
 	dispatcher       *notify.Dispatcher
 	channelSvc       *channel.Service
 	schedulerFactory SchedulerFactory
-	auth             *auth.Service
+	signer           *auth.Signer
+	identitySvc      *identity.Service
 	scheduler        *scheduler.Scheduler
 	proxyConfig      config.ProxyConfig
 	upstreamConfig   config.UpstreamConfig
 	schedulerConfig  config.SchedulerConfig
+	schedulerStopped bool
 }
 
 type ApplyResult struct {
@@ -42,7 +47,8 @@ func New(
 	log *slog.Logger,
 	dispatcher *notify.Dispatcher,
 	channelSvc *channel.Service,
-	authSvc *auth.Service,
+	signer *auth.Signer,
+	identitySvc *identity.Service,
 	schedulerSvc *scheduler.Scheduler,
 	proxyConfig config.ProxyConfig,
 	upstreamConfig config.UpstreamConfig,
@@ -55,7 +61,8 @@ func New(
 		dispatcher:       dispatcher,
 		channelSvc:       channelSvc,
 		schedulerFactory: schedulerFactory,
-		auth:             authSvc,
+		signer:           signer,
+		identitySvc:      identitySvc,
 		scheduler:        schedulerSvc,
 		proxyConfig:      proxyConfig,
 		upstreamConfig:   upstreamConfig.WithDefaults(),
@@ -68,10 +75,26 @@ func (m *Manager) ConfigPath() string {
 	return m.configPath
 }
 
-func (m *Manager) CurrentAuth() *auth.Service {
+// CurrentSigner 返回 token 签名器。nil 表示鉴权关闭（AUTH_ENABLED=false）。
+func (m *Manager) CurrentSigner() *auth.Signer {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.auth
+	return m.signer
+}
+
+// CurrentIdentity 返回身份服务。多用户部署下始终非 nil（与鉴权开关无关），
+// 供登录与用户管理接口使用。
+func (m *Manager) CurrentIdentity() *identity.Service {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.identitySvc
+}
+
+// AuthEnabled 报告鉴权是否开启。
+func (m *Manager) AuthEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.signer != nil
 }
 
 func (m *Manager) CurrentProxy() config.ProxyConfig {
@@ -102,29 +125,90 @@ func (m *Manager) CurrentSchedulerConcurrency() int {
 	return concurrency
 }
 
+// StopScheduler stops the scheduler that is current at shutdown time. Config
+// reloads replace the scheduler, so stopping the instance created at startup
+// would leave the live one running. Later reloads are rejected.
+func (m *Manager) StopScheduler() {
+	m.mu.Lock()
+	current := m.scheduler
+	m.scheduler = nil
+	m.schedulerStopped = true
+	m.mu.Unlock()
+	if current != nil {
+		current.Stop()
+	}
+}
+
+// authWhitelist 是免鉴权路径。
+var authWhitelist = map[string]struct{}{
+	"/healthz":         {},
+	"/api/version":     {},
+	"/api/auth/login":  {},
+	"/api/auth/logout": {},
+}
+
+// AuthMiddleware 认证中间件：解析 token 并注入 Principal。
+//
+// 三个分支：
+//  1. 白名单路径直接放行（登录、登出、版本探测不需要身份）。
+//  2. 鉴权关闭（signer == nil）注入匿名超管 —— Guard 对超管全放行，
+//     行为与旧版 AUTH_ENABLED=false 完全一致。
+//  3. 鉴权开启：验签 → identity 装载 Principal（含停用/删除/token_version
+//     校验，不通过一律 401，不区分原因防探测）。
 func (m *Manager) AuthMiddleware() gin.HandlerFunc {
-	whitelist := map[string]struct{}{
-		"/healthz":         {},
-		"/api/version":     {},
-		"/api/auth/login":  {},
-		"/api/auth/logout": {},
-	}
 	return func(c *gin.Context) {
-		if _, ok := whitelist[c.FullPath()]; ok {
+		if _, ok := authWhitelist[c.FullPath()]; ok {
 			c.Next()
 			return
 		}
-		if _, ok := whitelist[c.Request.URL.Path]; ok {
+		if _, ok := authWhitelist[c.Request.URL.Path]; ok {
 			c.Next()
 			return
 		}
-		svc := m.CurrentAuth()
-		if svc == nil {
+		m.mu.RLock()
+		signer := m.signer
+		identitySvc := m.identitySvc
+		m.mu.RUnlock()
+
+		if signer == nil {
+			authz.WithPrincipal(c, authz.AnonymousSuperAdmin(c.ClientIP()))
 			c.Next()
 			return
 		}
-		svc.Middleware()(c)
+
+		token := auth.ExtractToken(c.Request)
+		claims, err := signer.Verify(token)
+		if err != nil {
+			unauthorized(c)
+			return
+		}
+		userID, err := strconv.ParseUint(claims.Sub, 10, 64)
+		if err != nil || userID == 0 {
+			unauthorized(c)
+			return
+		}
+		if identitySvc == nil {
+			// 装配异常：宁可拒绝也不放行。
+			unauthorized(c)
+			return
+		}
+		principal, err := identitySvc.ResolvePrincipal(uint(userID), claims.Ver)
+		if err != nil {
+			unauthorized(c)
+			return
+		}
+		if claims.Elev > 0 {
+			principal.ElevatedUntil = time.Unix(claims.Elev, 0)
+		}
+		authz.WithPrincipal(c, principal)
+		c.Next()
 	}
+}
+
+func unauthorized(c *gin.Context) {
+	c.Header("WWW-Authenticate", "Bearer")
+	c.Header("Cache-Control", "no-store")
+	c.AbortWithStatusJSON(401, gin.H{"error": "authentication required"})
 }
 
 func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
@@ -135,6 +219,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	channelSvc := m.channelSvc
 	factory := m.schedulerFactory
 	oldScheduler := m.scheduler
+	oldIdentity := m.identitySvc
 	m.mu.RUnlock()
 
 	cfg, err := config.Load(path)
@@ -142,7 +227,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		return nil, err
 	}
 
-	authSvc, err := buildAuth(cfg.Auth, secret)
+	newSigner, err := buildSigner(cfg.Auth, secret)
 	if err != nil {
 		return nil, err
 	}
@@ -170,6 +255,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 			SubscriptionExpiryThreshold:              time.Duration(cfg.Notifications.SubscriptionExpiryThresholdHours) * time.Hour,
 			SubscriptionAlertCooldown:                time.Duration(cfg.Notifications.SubscriptionAlertCooldownMinutes) * time.Minute,
 			SendMaxAttempts:                          cfg.Notifications.SendMaxAttempts,
+			DelegatedEvents:                          notify.DelegatedEventsFromStrings(cfg.Notifications.DelegatedEvents),
 		})
 		dispatcher.UpdateProxyConfig(cfg.Proxy)
 	}
@@ -179,7 +265,22 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	}
 
 	m.mu.Lock()
-	m.auth = authSvc
+	if m.schedulerStopped {
+		m.mu.Unlock()
+		newScheduler.Stop()
+		return nil, fmt.Errorf("runtime config is shutting down")
+	}
+	m.signer = newSigner
+	// 鉴权从关到开的边界：确认库里仍有可用的超级管理员，避免开启后无人能登录。
+	// identitySvc 是启动时创建的（依赖 DB），热重载不重建。
+	if newSigner != nil && m.identitySvc != nil && m.identitySvc == oldIdentity {
+		identitySvc := m.identitySvc
+		m.mu.Unlock()
+		if err := identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil && m.log != nil {
+			m.log.Error("开启鉴权后确认引导管理员失败", "err", err)
+		}
+		m.mu.Lock()
+	}
 	m.scheduler = newScheduler
 	m.proxyConfig = cfg.Proxy
 	m.upstreamConfig = cfg.Upstream.WithDefaults()
@@ -203,7 +304,9 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	}, nil
 }
 
-func buildAuth(cfg config.AuthConfig, securitySecret string) (*auth.Service, error) {
+// buildSigner 依据配置构造签名器。Enabled=false 返回 nil（鉴权关闭）。
+// Username/Password 已降级为仅引导用（EnsureBootstrapAdmin 消费），不再参与签名。
+func buildSigner(cfg config.AuthConfig, securitySecret string) (*auth.Signer, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -211,14 +314,12 @@ func buildAuth(cfg config.AuthConfig, securitySecret string) (*auth.Service, err
 	if tokenSecret == "" {
 		tokenSecret = securitySecret
 	}
-	svc, err := auth.New(
-		cfg.Username,
-		cfg.Password,
+	signer, err := auth.NewSigner(
 		tokenSecret,
 		time.Duration(cfg.SessionTTLHours)*time.Hour,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("init auth: %w", err)
+		return nil, fmt.Errorf("init auth signer: %w", err)
 	}
-	return svc, nil
+	return signer, nil
 }

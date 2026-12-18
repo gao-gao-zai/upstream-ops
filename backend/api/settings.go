@@ -20,15 +20,15 @@ type settingsConfigView struct {
 // settingsProxyView 代理配置的脱敏视图。
 // 此前直接内嵌 config.ProxyConfig，把代理口令明文返回给前端（MEDIUM）。
 type settingsProxyView struct {
-	Enabled              bool   `json:"enabled"`
-	VersionCheckEnabled  bool   `json:"versionCheckEnabled"`
-	Protocol             string `json:"protocol"`
-	Host                 string `json:"host"`
-	Port                 int    `json:"port"`
-	Username             string `json:"username"`
+	Enabled             bool   `json:"enabled"`
+	VersionCheckEnabled bool   `json:"versionCheckEnabled"`
+	Protocol            string `json:"protocol"`
+	Host                string `json:"host"`
+	Port                int    `json:"port"`
+	Username            string `json:"username"`
 	// Password 不返回明文；PasswordConfigured 告知前端是否已配置。
-	Password            string `json:"password"`
-	PasswordConfigured  bool   `json:"passwordConfigured"`
+	Password           string `json:"password"`
+	PasswordConfigured bool   `json:"passwordConfigured"`
 }
 
 func newSettingsProxyView(p config.ProxyConfig) settingsProxyView {
@@ -87,14 +87,23 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 		PasswordConfigured:    cfg.Auth.Password != "",
 		TokenSecretConfigured: cfg.Auth.TokenSecret != "",
 	}
-	if currentAuth := d.Runtime.CurrentAuth(); currentAuth != nil {
+	// 多用户模式：Enabled 反映运行态；Username/Password 降级为"引导管理员凭据"，
+	// 已配置时向界面展示"引导凭据已设置"状态，不再作为登录账号本身。
+	if d.Runtime.AuthEnabled() {
 		authView.Enabled = true
-		authView.Username = currentAuth.Username()
-		authView.PasswordConfigured = true
+		authView.PasswordConfigured = cfg.Auth.Password != "" || authView.PasswordConfigured
+	}
+	if identitySvc := d.Runtime.CurrentIdentity(); identitySvc != nil {
+		// 展示库里引导账号的口令状态：随机生成口令时配置里没有明文，
+		// 但库里一定有哈希（EnsureBootstrapAdmin 保证），因此按配置推导即可。
+		if cfg.Auth.Username != "" {
+			authView.PasswordConfigured = true
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"config_path": d.Runtime.ConfigPath(),
+			"config_path":         d.Runtime.ConfigPath(),
+			"notify_coordination": buildNotifyCoordinationView(d),
 			"config": settingsConfigView{
 				App:           cfg.App,
 				Display:       cfg.Display,
@@ -114,6 +123,13 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+
+	delegatedEvents, err := config.ValidateDelegatedEvents(in.Notifications.DelegatedEvents)
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	in.Notifications.DelegatedEvents = delegatedEvents
 
 	path := d.Runtime.ConfigPath()
 	cfg, err := config.LoadFile(path)

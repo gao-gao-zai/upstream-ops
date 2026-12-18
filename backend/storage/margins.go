@@ -12,7 +12,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-type Margins struct{ db *gorm.DB }
+type Margins struct {
+	db          *gorm.DB
+	nativeScope *NativeReadScope
+}
 
 func NewMargins(db *gorm.DB) *Margins { return &Margins{db: db} }
 
@@ -150,6 +153,43 @@ func (r *Margins) DeleteFactsForBucket(downstreamID uint, start, end time.Time) 
 		Delete(&MarginFact{}).Error
 }
 
+// Native recomputation replaces a full hourly window atomically. Failed writes
+// preserve previously visible facts, including their coverage information.
+func (r *Margins) ReplaceFacts(downstreamID uint, start, end time.Time, facts []MarginFact) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		repo := NewMargins(tx)
+		previous, err := repo.ListFacts(downstreamID, start, end)
+		if err != nil {
+			return err
+		}
+		legacy := map[int64]bool{}
+		retainedFrom := time.Now().Add(-NativeLogRetention)
+		for _, row := range previous {
+			covered := row.Quality == MarginQualityExact || row.Quality == MarginQualityEstimated || row.Quality == MarginQualityBackfilledEstimate
+			if row.SettlementStatus == "settled" && (row.CalculationVersion == 1 || row.BucketEnd.Before(retainedFrom) && covered) {
+				legacy[row.BucketStart.Unix()] = true
+			}
+		}
+		// Imported hours and covered hours outside evidence retention retain
+		// their calculation basis. Expired evidence cannot disprove old costs.
+		filtered := make([]MarginFact, 0, len(facts)+len(previous))
+		for _, row := range facts {
+			if !legacy[row.BucketStart.Unix()] {
+				filtered = append(filtered, row)
+			}
+		}
+		for _, row := range previous {
+			if legacy[row.BucketStart.Unix()] {
+				filtered = append(filtered, row)
+			}
+		}
+		if err := repo.DeleteFactsForBucket(downstreamID, start, end); err != nil {
+			return err
+		}
+		return repo.UpsertFacts(filtered)
+	})
+}
+
 func (r *Margins) ListFacts(downstreamID uint, start, end time.Time) ([]MarginFact, error) {
 	var list []MarginFact
 	err := r.db.Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end).
@@ -159,7 +199,7 @@ func (r *Margins) ListFacts(downstreamID uint, start, end time.Time) ([]MarginFa
 
 func (r *Margins) ListFactsForDimension(downstreamID uint, scope, id string, start, end time.Time) ([]MarginFact, error) {
 	var list []MarginFact
-	query := r.db.Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end)
+	query := r.nativeScope.facts(r.db).Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end)
 	switch scope {
 	case "group":
 		query = query.Where("downstream_group = ?", id)
@@ -187,24 +227,28 @@ type MarginAggregateRow struct {
 	UpdatedAt       string  `gorm:"column:updated_at"`
 }
 
-func marginAggregateMetricsSelect() string {
-	return `COALESCE(SUM(revenue), 0) AS revenue,
+func marginAggregateMetricsSelect(db *gorm.DB) string {
+	cast := "CHAR"
+	if db.Dialector.Name() == "postgres" {
+		cast = "TEXT"
+	}
+	return fmt.Sprintf(`COALESCE(SUM(revenue), 0) AS revenue,
 		COALESCE(SUM(expected_revenue), 0) AS expected_revenue,
 		COALESCE(SUM(expected_cost), 0) AS expected_cost,
 		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN revenue ELSE 0 END), 0) AS covered_revenue,
 		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN cost ELSE 0 END), 0) AS covered_cost,
 		COALESCE(MAX(CASE quality WHEN 'exact' THEN 0 WHEN 'estimated' THEN 1 WHEN 'backfilled_estimate' THEN 2 WHEN 'incomplete' THEN 3 ELSE 4 END), 4) AS quality_rank,
 		COALESCE(MAX(CASE WHEN settlement_status <> 'settled' THEN 1 ELSE 0 END), 0) AS pending,
-		CAST(MAX(updated_at) AS CHAR) AS updated_at`
+		CAST(MAX(updated_at) AS %s) AS updated_at`, cast)
 }
 
-func marginAggregateSelect(keyExpr, nameExpr string) string {
-	return fmt.Sprintf("%s AS aggregate_key, %s AS aggregate_name, %s", keyExpr, nameExpr, marginAggregateMetricsSelect())
+func marginAggregateSelect(db *gorm.DB, keyExpr, nameExpr string) string {
+	return fmt.Sprintf("%s AS aggregate_key, %s AS aggregate_name, %s", keyExpr, nameExpr, marginAggregateMetricsSelect(db))
 }
 func (r *Margins) aggregateFacts(downstreamID uint, start, end time.Time, keyExpr, nameExpr, groupExpr string) ([]MarginAggregateRow, error) {
 	var rows []MarginAggregateRow
-	query := r.db.Model(&MarginFact{}).
-		Select(marginAggregateSelect(keyExpr, nameExpr)).
+	query := r.nativeScope.facts(r.db.Model(&MarginFact{})).
+		Select(marginAggregateSelect(r.db, keyExpr, nameExpr)).
 		Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end)
 	if groupExpr != "" {
 		query = query.Group(groupExpr).Order("aggregate_name ASC")
@@ -229,8 +273,8 @@ type MarginBucketAggregateRow struct {
 
 func (r *Margins) AggregateFactsByBucket(downstreamID uint, start, end time.Time) ([]MarginBucketAggregateRow, error) {
 	var rows []MarginBucketAggregateRow
-	err := r.db.Model(&MarginFact{}).
-		Select("bucket_start, "+marginAggregateMetricsSelect()).
+	err := r.nativeScope.facts(r.db.Model(&MarginFact{})).
+		Select("bucket_start, "+marginAggregateMetricsSelect(r.db)).
 		Where("downstream_id = ? AND bucket_start >= ? AND bucket_start < ?", downstreamID, start, end).
 		Group("bucket_start").
 		Order("bucket_start ASC").Scan(&rows).Error
@@ -252,7 +296,11 @@ func (r *Margins) AggregateFactsByGroup(downstreamID uint, start, end time.Time)
 }
 
 func (r *Margins) AggregateFactsByChannel(downstreamID uint, start, end time.Time) ([]MarginAggregateRow, error) {
-	return r.aggregateFacts(downstreamID, start, end, "CAST(downstream_channel_id AS CHAR)", "MAX(downstream_channel_name)", "downstream_channel_id")
+	cast := "CHAR"
+	if r.db.Dialector.Name() == "postgres" {
+		cast = "TEXT"
+	}
+	return r.aggregateFacts(downstreamID, start, end, "CAST(downstream_channel_id AS "+cast+")", "MAX(downstream_channel_name)", "downstream_channel_id")
 }
 
 func (r *Margins) SaveJob(state *MarginJobState) error {

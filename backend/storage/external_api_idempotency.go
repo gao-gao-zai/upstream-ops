@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -76,7 +77,21 @@ func prepareExternalAPIIdempotencyIndex(db *gorm.DB) error {
 	if !db.Migrator().HasTable(model) || !db.Migrator().HasIndex(model, indexName) {
 		return nil
 	}
-	return db.Migrator().DropIndex(model, indexName)
+	indexes, err := db.Migrator().GetIndexes(model)
+	if err != nil {
+		return fmt.Errorf("inspect external API idempotency index: %w", err)
+	}
+	for _, index := range indexes {
+		if index.Name() != indexName {
+			continue
+		}
+		unique, known := index.Unique()
+		if known && unique && slices.Equal(index.Columns(), []string{"client_id", "key_hash"}) {
+			return nil
+		}
+		return db.Migrator().DropIndex(model, indexName)
+	}
+	return fmt.Errorf("external API idempotency index metadata unavailable")
 }
 
 func backfillExternalAPIIdempotencyKeyHashes(db *gorm.DB) error {

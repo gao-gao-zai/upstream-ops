@@ -32,7 +32,12 @@ import { useConfirm } from "@/components/ui/confirm-dialog";
 import { CaptchaFormDialog } from "@/components/monitor/captcha-form-dialog";
 import { NotificationFormDialog } from "@/components/monitor/notification-form-dialog";
 import { ExternalAPIClientsPanel } from "@/components/settings/external-api-clients-panel";
+import { UsersPanel } from "@/components/settings/users-panel";
+import { RolesPanel } from "@/components/settings/roles-panel";
+import { AuditLogsPanel } from "@/components/settings/audit-logs-panel";
 import { apiFetch } from "@/lib/api";
+import { useAuth } from "@/lib/auth-context";
+import { notifyNativeParent } from "@/lib/native-auth";
 import { useTriggerRefresh } from "@/lib/refresh-context";
 import type {
   AppVersion,
@@ -40,6 +45,7 @@ import type {
   CaptchaConfig,
   NotificationChannel,
   NotificationChannelType,
+  NotificationEvent,
   SystemConfig,
 } from "@/lib/api-types";
 import { decimal, money, relativeTime } from "@/lib/format";
@@ -56,6 +62,42 @@ import { cn } from "@/lib/utils";
 function num(v: string) {
   return Number(v || 0);
 }
+
+function normalizeSystemConfig(config: SystemConfig): SystemConfig {
+  return {
+    ...config,
+    notifications: {
+      ...config.notifications,
+      delegatedEvents: config.notifications.delegatedEvents ?? [],
+    },
+  };
+}
+
+const delegatableEventMeta: Array<{
+  event: NotificationEvent;
+  label: string;
+  newapiType: string;
+  description: string;
+}> = [
+  {
+    event: "balance_low",
+    label: "余额不足",
+    newapiType: "newapi.upstream.balance_low",
+    description: "由 NewAPI 通知桥接管余额低于阈值及恢复通知，抑制 Ops 重复发送。",
+  },
+  {
+    event: "login_failed",
+    label: "登录失败",
+    newapiType: "newapi.upstream.login_failed",
+    description: "由 NewAPI 通知桥接管上游登录/会话失败及恢复通知。",
+  },
+  {
+    event: "monitor_failed",
+    label: "采集失败",
+    newapiType: "newapi.upstream.monitor_failed",
+    description: "由 NewAPI 通知桥接管余额/倍率/订阅采集失败及恢复通知。",
+  },
+];
 
 function stableStringify(value: unknown) {
   return JSON.stringify(value);
@@ -89,6 +131,10 @@ export default function SettingsPage() {
   const appVersion = useAppVersion();
   const refresh = useTriggerRefresh();
   const { confirm, dialog: confirmDialog } = useConfirm();
+  const { can, authProvider } = useAuth();
+  const canUsers = can("users:read");
+  const canRoles = can("roles:read");
+  const canAudit = can("audit:read");
   const [form, setForm] = useState<SystemConfig | null>(null);
   const lastSavedConfigSnapshot = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -111,8 +157,9 @@ export default function SettingsPage() {
   const [versionInfo, setVersionInfo] = useState<AppVersion | null>(null);
 
   useEffect(() => {
-    const config = query.data?.config;
-    if (!config) return;
+    const rawConfig = query.data?.config;
+    if (!rawConfig) return;
+    const config = normalizeSystemConfig(rawConfig);
 
     const previousSavedSnapshot = lastSavedConfigSnapshot.current;
     const nextSavedSnapshot = stableStringify(config);
@@ -135,7 +182,11 @@ export default function SettingsPage() {
     }
   }, [appVersion.data]);
 
-  const savedConfig = query.data?.config ?? null;
+  const savedConfig = useMemo(
+    () => (query.data?.config ? normalizeSystemConfig(query.data.config) : null),
+    [query.data?.config],
+  );
+  const coordination = query.data?.notify_coordination ?? null;
   const formDirty = useMemo(
     () =>
       form && savedConfig
@@ -284,6 +335,7 @@ export default function SettingsPage() {
       );
       query.setData({
         config_path: query.data?.config_path ?? "",
+        notify_coordination: query.data?.notify_coordination,
         config: form,
       });
       query.refetch();
@@ -405,6 +457,7 @@ export default function SettingsPage() {
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <TabsList className="h-auto w-full justify-start rounded-2xl border border-border bg-muted/40 p-1">
+          {authProvider === 'newapi' ? <Button variant="ghost" onClick={() => notifyNativeParent('upstreamops.security')}>我的安全设置</Button> : null}
           <TabsTrigger value="system" className="px-4 py-2">
             系统设置
           </TabsTrigger>
@@ -417,6 +470,21 @@ export default function SettingsPage() {
           <TabsTrigger value="external-api" className="px-4 py-2">
             外部 API
           </TabsTrigger>
+          {canUsers ? (
+            <TabsTrigger value="users" className="px-4 py-2">
+              独立 Ops 账号
+            </TabsTrigger>
+          ) : null}
+          {canRoles ? (
+            <TabsTrigger value="roles" className="px-4 py-2">
+              角色与权限
+            </TabsTrigger>
+          ) : null}
+          {canAudit ? (
+            <TabsTrigger value="audit" className="px-4 py-2">
+              审计日志
+            </TabsTrigger>
+          ) : null}
         </TabsList>
 
         <TabsContent value="system">
@@ -578,13 +646,13 @@ export default function SettingsPage() {
             <SectionCard
               icon={<ShieldCheck className="size-4 text-emerald-600" />}
               title="登录鉴权"
-              description="控制后台是否需要登录，以及登录令牌的签发方式。"
+              description="控制后台是否需要登录。多用户模式下登录一律走用户表；下方凭据仅在系统首次初始化时用于创建引导超级管理员。"
             >
               <div className="grid gap-4 md:grid-cols-2">
                 <InlineSwitch
                   id="auth-enabled"
                   label="启用登录鉴权"
-                  description="关闭后管理 API 将不再要求登录，仅适用于已由上游网关保护的内部部署。"
+                  description="关闭后管理 API 视为匿名超级管理员，仅适用于已由上游网关保护的内部部署。"
                   checked={form.auth.enabled}
                   onCheckedChange={(checked) =>
                     setForm((prev) =>
@@ -594,14 +662,14 @@ export default function SettingsPage() {
                     )
                   }
                 />
-                <NoteBox title="热应用说明">
-                  应用后新的鉴权配置立即生效，现有无效令牌会在后续请求时被拦截。
+                <NoteBox title="多用户提示">
+                  独立 Ops 账号与角色在“独立 Ops 账号 / 角色与权限”标签页管理；成员权限变更即时生效。NewAPI 账号使用父页面的安全设置。
                 </NoteBox>
               </div>
               <div className="mt-4 grid gap-4 md:grid-cols-2">
                 <Field
-                  label="管理员账号"
-                  description="用于后台登录的固定账号。"
+                  label="引导管理员账号"
+                  description="仅在系统首次启动（用户表为空）时用于创建超级管理员。"
                 >
                   <Input
                     value={form.auth.username}
@@ -640,17 +708,17 @@ export default function SettingsPage() {
                   />
                 </Field>
                 <Field
-                  label="管理员密码"
+                  label="引导管理员密码"
                   description={
                     form.auth.passwordConfigured
-                      ? "已配置。留空保持不变；填写新值会替换。"
-                      : "未配置。启用登录前必须填写至少 12 个字符。"
+                      ? "已配置（仅首次启动生效）。留空保持不变；填写新值会替换。"
+                      : "留空时系统将生成随机口令并打印在服务端日志，强制首次登录改密。"
                   }
                 >
                   <Input
                     type="password"
                     autoComplete="new-password"
-                    placeholder={form.auth.passwordConfigured ? "保持现有密码" : "至少 12 个字符"}
+                    placeholder={form.auth.passwordConfigured ? "保持现有密码" : "留空则自动生成随机口令"}
                     value={form.auth.password}
                     onChange={(e) =>
                       setForm((prev) =>
@@ -1125,6 +1193,101 @@ export default function SettingsPage() {
                   }
                 />
               </Field>
+            </div>
+
+            <div className="mt-4 space-y-3 rounded-lg border border-border bg-muted/20 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-sm font-medium text-foreground">
+                    委托给 NewAPI 通知桥
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    开启后，选中的重合事件将由 NewAPI 工单通知统一推送，Ops 自带通知渠道不再重复发送。倍率变化、分组变动、上游公告、验证码失败与订阅提醒仍由 Ops 发送。
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {coordination?.bridge_enabled ? (
+                    coordination.bridge_healthy ? (
+                      <Badge
+                        variant="outline"
+                        className="border-emerald-200 bg-emerald-50 text-emerald-700"
+                      >
+                        NewAPI 通知桥已启用
+                      </Badge>
+                    ) : (
+                      <Badge
+                        variant="outline"
+                        className="border-amber-200 bg-amber-50 text-amber-800"
+                      >
+                        通知桥投递异常
+                        {coordination.pending_count > 0
+                          ? `（待重试 ${coordination.pending_count}）`
+                          : ""}
+                      </Badge>
+                    )
+                  ) : (
+                    <Badge
+                      variant="outline"
+                      className="border-border bg-background text-muted-foreground"
+                    >
+                      NewAPI 通知桥未启用
+                    </Badge>
+                  )}
+                </div>
+              </div>
+
+              {!coordination?.bridge_enabled ? (
+                <p className="rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
+                  当前进程未开启 NewAPI 通知桥：此处勾选仅保存配置，不会抑制 Ops 自带通知，直到通知桥启用后自动生效，避免漏报。
+                </p>
+              ) : null}
+
+              <div className="grid gap-3 md:grid-cols-3">
+                {delegatableEventMeta.map((item) => {
+                  const selected = form.notifications.delegatedEvents.includes(
+                    item.event,
+                  );
+                  const activeNow =
+                    coordination?.effective_delegated_events.includes(
+                      item.event,
+                    ) ?? false;
+                  return (
+                    <InlineSwitch
+                      key={item.event}
+                      id={`delegate-${item.event}`}
+                      label={
+                        activeNow
+                          ? `${item.label}（已接管）`
+                          : item.label
+                      }
+                      description={`${item.description}（${item.newapiType}）`}
+                      checked={selected}
+                      onCheckedChange={(checked) =>
+                        setForm((prev) => {
+                          if (!prev) return prev;
+                          const next = checked
+                            ? Array.from(
+                                new Set([
+                                  ...prev.notifications.delegatedEvents,
+                                  item.event,
+                                ]),
+                              )
+                            : prev.notifications.delegatedEvents.filter(
+                                (ev) => ev !== item.event,
+                              );
+                          return {
+                            ...prev,
+                            notifications: {
+                              ...prev.notifications,
+                              delegatedEvents: next,
+                            },
+                          };
+                        })
+                      }
+                    />
+                  );
+                })}
+              </div>
             </div>
           </SectionCard>
 
@@ -1648,6 +1811,24 @@ export default function SettingsPage() {
         <TabsContent value="external-api">
           <ExternalAPIClientsPanel />
         </TabsContent>
+
+        {canUsers ? (
+          <TabsContent value="users">
+            <UsersPanel />
+          </TabsContent>
+        ) : null}
+
+        {canRoles ? (
+          <TabsContent value="roles">
+            <RolesPanel />
+          </TabsContent>
+        ) : null}
+
+        {canAudit ? (
+          <TabsContent value="audit">
+            <AuditLogsPanel />
+          </TabsContent>
+        ) : null}
       </Tabs>
 
       <NotificationFormDialog
@@ -1657,6 +1838,7 @@ export default function SettingsPage() {
           if (!open) setEditingNotification(null);
         }}
         channel={editingNotification}
+        effectiveDelegatedEvents={coordination?.effective_delegated_events}
       />
 
       <CaptchaFormDialog
@@ -1870,6 +2052,7 @@ function captchaLabel(type: CaptchaConfig["type"]) {
     "2captcha": "2Captcha",
     anticaptcha: "AntiCaptcha",
     yescaptcha: "YesCaptcha",
+    flaresolverr: "FlareSolverr",
   };
   return map[type] ?? type;
 }

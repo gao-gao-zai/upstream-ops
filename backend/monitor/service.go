@@ -28,7 +28,24 @@ type Service struct {
 	dispatcher    *notify.Dispatcher
 	events        eventbus.Publisher
 	log           *slog.Logger
+
+	// jobFailed tracks, per channel and job, whether the last outcome since
+	// process start was a failure; a missing entry means no outcome yet.
+	jobMu     sync.Mutex
+	jobFailed map[channelJob]bool
 }
+
+type channelJob struct {
+	channelID uint
+	job       string
+}
+
+// Monitor jobs carried by monitor.channel.failed and monitor.channel.succeeded.
+const (
+	channelJobBalance      = "balance"
+	channelJobRates        = "rates"
+	channelJobSubscription = "subscription"
+)
 
 func NewService(
 	channels *storage.Channels,
@@ -196,7 +213,7 @@ sendLoop:
 func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error {
 	resolved, conn, session, err := s.prepare(ctx, c)
 	if err != nil {
-		s.notifyError(ctx, c, storage.EventLoginFailed, "登录失败", err)
+		s.notifyError(ctx, c, storage.EventLoginFailed, channelJobBalance, "登录失败", err)
 		return err
 	}
 
@@ -214,7 +231,7 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	})
 	if err != nil {
 		progress.Fail(ctx, progress.StageBalance, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "余额采集失败", err)
+		s.notifyError(ctx, c, storage.EventMonitorFailed, channelJobBalance, "余额采集失败", err)
 		return err
 	}
 
@@ -300,19 +317,20 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 	progress.Start(ctx, progress.StageCost, "拉取消费…")
 	costRes, err := conn.GetCosts(ctx, resolved, session)
 	if err != nil {
+		_ = s.channels.SetLastError(c.ID, "北京时间消费采集失败："+err.Error())
 		progress.Fail(ctx, progress.StageCost, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "消费采集失败", err)
+		s.notifyError(ctx, c, storage.EventMonitorFailed, channelJobBalance, "消费采集失败", err)
 		return err
 	}
-	if err := s.channels.UpdateCosts(c.ID, costRes.TodayCost, costRes.TotalCost); err != nil {
+	costSampledAt := costRes.SampledAt
+	if costSampledAt.IsZero() {
+		costSampledAt = connector.CostReportingTime(time.Now())
+	}
+	if err := s.channels.RecordCosts(ctx, c.ID, costRes.TodayCost, costRes.TotalCost, costSampledAt); err != nil {
+		_ = s.channels.SetLastError(c.ID, "消费统计保存失败："+err.Error())
 		progress.Fail(ctx, progress.StageCost, err.Error())
 		return err
 	}
-	_ = s.rates.AppendCost(&storage.CostSnapshot{
-		ChannelID: c.ID,
-		TodayCost: costRes.TodayCost,
-		SampledAt: sampledAt,
-	})
 	progress.OK(ctx, progress.StageCost, fmt.Sprintf("今日 %0.4f / 累计 %0.4f", costRes.TodayCost, costRes.TotalCost),
 		map[string]any{"today_cost": costRes.TodayCost, "total_cost": costRes.TotalCost})
 
@@ -325,6 +343,7 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 			Body:      body,
 		})
 	}
+	s.channelJobSucceeded(ctx, c, channelJobBalance)
 	return nil
 }
 
@@ -332,7 +351,7 @@ func (s *Service) RefreshBalance(ctx context.Context, c *storage.Channel) error 
 func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	resolved, conn, session, err := s.prepare(ctx, c)
 	if err != nil {
-		s.notifyError(ctx, c, storage.EventLoginFailed, "登录失败", err)
+		s.notifyError(ctx, c, storage.EventLoginFailed, channelJobRates, "登录失败", err)
 		return err
 	}
 
@@ -350,13 +369,25 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	})
 	if err != nil {
 		progress.Fail(ctx, progress.StageRates, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "倍率采集失败", err)
+		s.notifyError(ctx, c, storage.EventMonitorFailed, channelJobRates, "倍率采集失败", err)
 		return err
 	}
-	s.channelSvc.InvalidateAPIKeyCache(c.ID)
 	keyCountsByID, keyCountsByName, keyMetadata, keyCountsErr := listAPIKeyGroupCounts(ctx, conn, resolved, session)
 	if keyCountsErr == nil {
-		if err := s.rates.SyncKeyBindingMetadata(c.ID, keyMetadata); err != nil {
+		// Refresh verified metadata in place. Invalidating the entire inventory
+		// here creates a billing gap until the next inventory job runs.
+		if err := s.channelSvc.RefreshNativeKeyMetadata(ctx, c, keyMetadata); err != nil {
+			return err
+		}
+		bindingMetadata := make([]storage.KeyBindingMetadata, 0, len(keyMetadata))
+		for _, key := range keyMetadata {
+			group := strings.TrimSpace(key.GroupName)
+			if group == "" {
+				group = strings.TrimSpace(key.Group)
+			}
+			bindingMetadata = append(bindingMetadata, storage.KeyBindingMetadata{KeyID: key.ID, KeyName: key.Name, KeyStatus: key.Status, GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio})
+		}
+		if err := s.rates.SyncKeyBindingMetadata(c.ID, bindingMetadata); err != nil {
 			s.log.Warn("key binding metadata update failed", "channel", c.Name, "err", err)
 		}
 	}
@@ -487,14 +518,15 @@ func (s *Service) RefreshRates(ctx context.Context, c *storage.Channel) error {
 	}
 	progress.OK(ctx, progress.StageRates, fmt.Sprintf("拉到 %d 个分组", len(results)),
 		map[string]any{"count": len(results)})
+	s.channelJobSucceeded(ctx, c, channelJobRates)
 	return nil
 }
 
-func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *connector.Channel, session *connector.AuthSession) (map[int64]int, map[string]int, []storage.KeyBindingMetadata, error) {
+func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *connector.Channel, session *connector.AuthSession) (map[int64]int, map[string]int, []connector.APIKey, error) {
 	const pageSize = 100
 	countsByID := make(map[int64]int)
 	countsByName := make(map[string]int)
-	metadata := make([]storage.KeyBindingMetadata, 0)
+	metadata := make([]connector.APIKey, 0)
 	for page := 1; page <= 1000; page++ {
 		result, err := conn.ListAPIKeys(ctx, ch, session, connector.APIKeyQuery{
 			Page:     page,
@@ -502,6 +534,9 @@ func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *co
 		})
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if result == nil {
+			return nil, nil, nil, fmt.Errorf("invalid api key page")
 		}
 		for _, key := range result.Items {
 			group := strings.TrimSpace(key.GroupName)
@@ -513,12 +548,18 @@ func listAPIKeyGroupCounts(ctx context.Context, conn connector.Connector, ch *co
 			} else if group != "" {
 				countsByName[group]++
 			}
-			metadata = append(metadata, storage.KeyBindingMetadata{
-				KeyID: key.ID, KeyName: key.Name, KeyStatus: key.Status,
-				GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio,
-			})
+			metadata = append(metadata, key)
 		}
-		if page >= result.Pages || len(result.Items) == 0 {
+		complete := len(result.Items) == 0
+		if result.Total > 0 {
+			complete = int64(len(metadata)) >= result.Total
+		} else if result.Pages > 0 {
+			complete = page >= result.Pages
+		}
+		if len(result.Items) == 0 && !complete {
+			return nil, nil, nil, fmt.Errorf("incomplete api key list")
+		}
+		if complete {
 			return countsByID, countsByName, metadata, nil
 		}
 	}
@@ -539,7 +580,7 @@ func (s *Service) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.C
 	info, err := s.channelSvc.GetSubscriptionUsage(ctx, c.ID)
 	if err != nil {
 		progress.Fail(ctx, progress.StageSubscription, err.Error())
-		s.notifyError(ctx, c, storage.EventMonitorFailed, "订阅用量采集失败", err)
+		s.notifyError(ctx, c, storage.EventMonitorFailed, channelJobSubscription, "订阅用量采集失败", err)
 		return err
 	}
 	s.dispatchSubscriptionWindowAlert(ctx, c, storage.EventSubscriptionDailyLow, "每日", policy.SubscriptionDailyRemainingThresholdPct, info.Items, func(item connector.SubscriptionUsage) *connector.SubscriptionUsageWindow {
@@ -554,6 +595,7 @@ func (s *Service) CheckSubscriptionUsageAlerts(ctx context.Context, c *storage.C
 	s.dispatchSubscriptionExpiryAlert(ctx, c, policy.SubscriptionExpiryThreshold, info.Items)
 	progress.OK(ctx, progress.StageSubscription, fmt.Sprintf("检查订阅用量 %d 项", len(info.Items)),
 		map[string]any{"count": len(info.Items)})
+	s.channelJobSucceeded(ctx, c, channelJobSubscription)
 	return nil
 }
 
@@ -654,16 +696,14 @@ func (s *Service) prepare(ctx context.Context, c *storage.Channel) (*connector.C
 	return resolved, conn, session, nil
 }
 
-func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event storage.NotificationEvent, subject string, err error) {
-	_ = s.dispatcher.Dispatch(ctx, notify.Message{
-		Event:     event,
-		ChannelID: c.ID,
-		Subject:   fmt.Sprintf("%s %s", c.Name, subject),
-		Body:      err.Error(),
-	})
+func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event storage.NotificationEvent, job, subject string, err error) {
 	if c == nil || err == nil {
 		return
 	}
+	// The outcome and its event change under one lock, so a concurrent
+	// refresh of the same channel and job cannot log them in another order.
+	s.jobMu.Lock()
+	s.setChannelJobFailedLocked(c.ID, job, true)
 	s.publish(ctx, eventbus.Event{
 		Type:          "monitor.channel.failed",
 		Source:        "monitor",
@@ -674,8 +714,60 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 		Data: map[string]any{
 			"channel_id":         c.ID,
 			"notification_event": event,
+			"job":                job,
 			"error":              err.Error(),
 		},
+	})
+	s.jobMu.Unlock()
+
+	// Legacy notification I/O must not postpone the failure's ordering or
+	// hold the outcome lock while a newer refresh reports recovery.
+	_ = s.dispatcher.Dispatch(ctx, notify.Message{
+		Event:     event,
+		ChannelID: c.ID,
+		Subject:   fmt.Sprintf("%s %s", c.Name, subject),
+		Body:      err.Error(),
+	})
+}
+
+// setChannelJobFailed records an outcome and returns whether the previous one
+// was a failure or missing.
+func (s *Service) setChannelJobFailed(channelID uint, job string, failed bool) bool {
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	return s.setChannelJobFailedLocked(channelID, job, failed)
+}
+
+// setChannelJobFailedLocked is setChannelJobFailed for a caller holding jobMu.
+func (s *Service) setChannelJobFailedLocked(channelID uint, job string, failed bool) bool {
+	if s.jobFailed == nil {
+		s.jobFailed = make(map[channelJob]bool)
+	}
+	key := channelJob{channelID: channelID, job: job}
+	previous, known := s.jobFailed[key]
+	s.jobFailed[key] = failed
+	return previous || !known
+}
+
+// channelJobSucceeded publishes monitor.channel.succeeded after a failure of
+// the same channel and job, or for the first success since process start, so
+// a failure reported by an earlier process can still be cleared.
+func (s *Service) channelJobSucceeded(ctx context.Context, c *storage.Channel, job string) {
+	if c == nil {
+		return
+	}
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if !s.setChannelJobFailedLocked(c.ID, job, false) {
+		return
+	}
+	s.publish(ctx, eventbus.Event{
+		Type:          "monitor.channel.succeeded",
+		Source:        "monitor",
+		AggregateType: "channel",
+		AggregateID:   fmt.Sprint(c.ID),
+		Summary:       fmt.Sprintf("%s 采集恢复正常", c.Name),
+		Data:          map[string]any{"channel_id": c.ID, "job": job},
 	})
 }
 

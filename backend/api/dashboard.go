@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
 
@@ -59,6 +60,10 @@ type dashboardChannelStat struct {
 }
 
 func dashboardSummary(c *gin.Context, d *Deps, cache *dashboardSummaryCache) {
+	d = nativeReadDeps(c, d)
+	if nativeScopedPrincipal(c) != nil {
+		cache = &dashboardSummaryCache{}
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 
@@ -67,7 +72,13 @@ func dashboardSummary(c *gin.Context, d *Deps, cache *dashboardSummaryCache) {
 		return
 	}
 
-	channels, err := d.Channels.List()
+	var channels []storage.Channel
+	var err error
+	if p := nativeScopedPrincipal(c); p != nil {
+		channels, _, err = d.Channels.ListScopedPage(p.ChannelIDs, 1, -1)
+	} else {
+		channels, err = d.Channels.List()
+	}
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -136,6 +147,10 @@ func dashboardSummary(c *gin.Context, d *Deps, cache *dashboardSummaryCache) {
 }
 
 func dashboardBalanceTrend(c *gin.Context, cache *dashboardTrendCache, d *Deps) {
+	d = nativeReadDeps(c, d)
+	if nativeScopedPrincipal(c) != nil {
+		cache = &dashboardTrendCache{entries: make(map[int]dashboardTrendCacheEntry)}
+	}
 	days, err := dashboardTrendDays(c)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
@@ -156,6 +171,10 @@ func dashboardBalanceTrend(c *gin.Context, cache *dashboardTrendCache, d *Deps) 
 }
 
 func dashboardCostTrend(c *gin.Context, cache *dashboardTrendCache, d *Deps) {
+	d = nativeReadDeps(c, d)
+	if nativeScopedPrincipal(c) != nil {
+		cache = &dashboardTrendCache{entries: make(map[int]dashboardTrendCacheEntry)}
+	}
 	days, err := dashboardTrendDays(c)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)

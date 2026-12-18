@@ -50,7 +50,7 @@ Authorization: Bearer <EXTERNAL_API_KEY>
         "key": "downstream:default",
         "name": "default",
         "state": "healthy",
-        "reason": "组内渠道均健康",
+        "reason": "该分组近期实际请求表现正常",
         "observed_at": "2026-08-04T10:01:00Z",
         "channel_count": 1,
         "enabled_channel_count": 1,
@@ -207,11 +207,12 @@ Authorization: Bearer <EXTERNAL_API_KEY>
 | `groups[].key` | string | 分组标识，当前格式如 `downstream:default`，不是密钥 |
 | `groups[].name` | string | 下游分组名 |
 | `groups[].channel_count` / `enabled_channel_count` | integer | 未退役目标的总数 / 其中启用监控的数量 |
-| `groups[].healthy` 等六个计数 | integer | 组内未退役目标的当前状态数量，包含禁用监控目标 |
+| `groups[].healthy` 等六个计数 | integer | 组内未退役目标的当前渠道状态数量，包含禁用监控目标；这是渠道快照计数，不是分组自身状态 |
 | `groups[].poll_interval_min_seconds` / `poll_interval_max_seconds` | integer | 组内目标的最短 / 最长轮询间隔，秒 |
 | `groups[].metrics` / `trend` | object / array | 依请求实际下游分组归属统计有效下游请求；旧记录缺少分组时回退到目标的分组列表 |
+| `groups[].state` / `groups[].reason` | string | 按该分组实际下游请求，用全局健康阈值判定；不把组内渠道健康简单合成分组状态 |
 
-分组状态聚合顺序为：没有启用目标则 `manual_off`；有 `open` 则 `open`；有 `degraded` 或 `half_open` 则 `degraded`；有 `unknown` 则 `unknown`；否则 `healthy`。不要对分组比例取简单平均来替代 `summary.availability`，旧记录的分组回退也可能让同一请求出现在多个分组里。
+没有启用监控目标时分组为 `manual_off`。否则只用该分组评估窗口内的有效下游请求判定 `open` / `degraded` / `unknown` / `healthy`，即使组内某个渠道因探测或其他分组请求已故障，只要本分组实际请求正常仍可判定为健康。不要对分组比例取简单平均来替代 `summary.availability`，旧记录的分组回退也可能让同一请求出现在多个分组里。
 
 `probe_consumption.total` 与 `probe_consumption.plans[]` 均包含 `request_count`、`success_count`、`usage_record_count`、`actual_cost`。每个计划项另外包含 `name` 和可选的 `probe_plan_id`；未关联计划的项可没有 ID。请求计数按探测请求标识去重，`usage_record_count` 是用量记录数，`actual_cost` 是服务端归一化费用之和，不能当作 Token 数。`legacy_observation_count` 是没有探测请求标识的旧观测数。当前 HTTP 过滤后**没有 Token 消耗数量字段**。
 

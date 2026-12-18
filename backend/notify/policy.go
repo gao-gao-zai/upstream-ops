@@ -3,11 +3,69 @@ package notify
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+// DelegatableEvents 是允许由 NewAPI 通知桥接管的 Ops 通知事件白名单。
+// 仅包含双方重叠事件，避免误委托 Ops 独有事件（如倍率变化、公告、订阅到期）造成漏报。
+var DelegatableEvents = []storage.NotificationEvent{
+	storage.EventBalanceLow,
+	storage.EventLoginFailed,
+	storage.EventMonitorFailed,
+}
+
+// NativeBridgeStatus 描述 NewAPI 通知桥在当前进程中的运行状态。
+type NativeBridgeStatus struct {
+	Enabled         bool
+	Healthy         bool
+	PendingCount    int
+	LastAckAt       time.Time
+	LastErrorAt     time.Time
+	LastErrorStatus int
+}
+
+// CoordinationState 描述 Ops 自带通知与 NewAPI 通知桥当前的按事件类型协调状态。
+type CoordinationState struct {
+	Bridge           NativeBridgeStatus
+	ConfiguredEvents []storage.NotificationEvent
+	EffectiveEvents  []storage.NotificationEvent
+}
+
+// DelegatedEventsFromStrings 将配置字符串规整为去重、有序且仅限白名单的事件切片。
+func DelegatedEventsFromStrings(raw []string) []storage.NotificationEvent {
+	seen := make(map[storage.NotificationEvent]struct{}, len(raw))
+	for _, item := range raw {
+		ev := storage.NotificationEvent(strings.TrimSpace(item))
+		if slices.Contains(DelegatableEvents, ev) {
+			seen[ev] = struct{}{}
+		}
+	}
+	return normalizeDelegatedEventsMap(seen)
+}
+
+func normalizeDelegatedEvents(events []storage.NotificationEvent) []storage.NotificationEvent {
+	seen := make(map[storage.NotificationEvent]struct{}, len(events))
+	for _, ev := range events {
+		if slices.Contains(DelegatableEvents, ev) {
+			seen[ev] = struct{}{}
+		}
+	}
+	return normalizeDelegatedEventsMap(seen)
+}
+
+func normalizeDelegatedEventsMap(seen map[storage.NotificationEvent]struct{}) []storage.NotificationEvent {
+	out := make([]storage.NotificationEvent, 0, len(seen))
+	for _, allowed := range DelegatableEvents {
+		if _, ok := seen[allowed]; ok {
+			out = append(out, allowed)
+		}
+	}
+	return out
+}
 
 // Policy 通知去抖策略。所有字段都是面向"少烦用户"取向：
 //   - BatchRateChanges：同次扫描中合并多条倍率相关通知
@@ -25,6 +83,7 @@ type Policy struct {
 	SubscriptionExpiryThreshold              time.Duration
 	SubscriptionAlertCooldown                time.Duration
 	SendMaxAttempts                          int
+	DelegatedEvents                          []storage.NotificationEvent
 }
 
 // CooldownStore Dispatcher 用来判断某个 (channelID, event) 是否还在冷却窗口。

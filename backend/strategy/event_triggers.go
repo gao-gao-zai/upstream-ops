@@ -118,15 +118,26 @@ type EventTriggerManager struct {
 	consumeCancel context.CancelFunc
 	consumeWG     sync.WaitGroup
 	workerWake    chan struct{}
+
+	// runCtx parents event-triggered evaluations. Close lets them finish for
+	// closeGrace, then cancels runCtx and waits at most closeCancelWait so a
+	// slow evaluation cannot block process shutdown indefinitely.
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	closeGrace      time.Duration
+	closeCancelWait time.Duration
 }
 
 func NewEventTriggerManager(target eventTriggerTarget, publisher eventbus.Publisher, log *slog.Logger) *EventTriggerManager {
 	if publisher == nil {
 		publisher = eventbus.NopPublisher{}
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
 	return &EventTriggerManager{
 		target: target, publisher: publisher, log: log,
 		pending: make(map[string]eventbus.Event), workerWake: make(chan struct{}, 1),
+		runCtx: runCtx, runCancel: runCancel,
+		closeGrace: 10 * time.Second, closeCancelWait: 5 * time.Second,
 	}
 }
 
@@ -693,7 +704,7 @@ func (m *EventTriggerManager) fire(generation uint64) {
 	m.mu.Unlock()
 	defer m.running.Done()
 
-	if err := m.evaluatePending(context.Background(), pending); err != nil && m.log != nil {
+	if err := m.evaluatePending(m.runCtx, pending); err != nil && m.log != nil {
 		m.log.Warn("event-triggered strategy evaluation failed", "err", err)
 	}
 }
@@ -801,7 +812,34 @@ func (m *EventTriggerManager) Close() {
 		consumeCancel()
 	}
 	m.consumeWG.Wait()
-	m.running.Wait()
+	defer m.runCancel()
+	if waitGroupWithin(&m.running, m.closeGrace) {
+		return
+	}
+	if m.log != nil {
+		m.log.Warn("event-triggered strategy evaluation still running at close; cancelling", "grace", m.closeGrace)
+	}
+	m.runCancel()
+	if !waitGroupWithin(&m.running, m.closeCancelWait) && m.log != nil {
+		m.log.Error("event-triggered strategy evaluation ignored cancellation; abandoning it", "wait", m.closeCancelWait)
+	}
+}
+
+// waitGroupWithin waits for wg up to d and reports whether it finished.
+func waitGroupWithin(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func strategyTriggerForEvent(event eventbus.Event) (string, bool) {

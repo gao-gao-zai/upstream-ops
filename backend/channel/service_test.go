@@ -17,11 +17,165 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type recordingEventPublisher struct {
 	events []eventbus.Event
+}
+
+func TestChannelRelayURLsValidationAndPartialUpdate(t *testing.T) {
+	allowPrivate := healthProbeGuard().AllowPrivate
+	healthProbeGuard().AllowPrivate = false
+	t.Cleanup(func() { healthProbeGuard().AllowPrivate = allowPrivate })
+	svc, _ := testService(t)
+	input := CreateInput{Name: "mapped supplier", Type: storage.ChannelTypeSub2API, SiteURL: "https://management.example.test", Username: "fixture", Password: "synthetic-password", MonitorEnabled: true, RelayURLs: []string{"https://RELAY.example.test/", "https://relay.example.test"}}
+	account, err := svc.Create(input)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://relay.example.test"}, account.RelayURLs)
+	name := "renamed supplier"
+	account, err = svc.Update(account.ID, UpdateInput{Name: &name})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://relay.example.test"}, account.RelayURLs, "omitting mappings must preserve them")
+	for _, raw := range []string{"https://user:secret@example.test", "https://example.test?key=secret", "https://example.test#fragment", "http://127.0.0.1", "file:///tmp/test", "https://example.test/a/../b"} {
+		t.Run(raw, func(t *testing.T) {
+			aliases := []string{raw}
+			_, err := svc.Update(account.ID, UpdateInput{RelayURLs: &aliases})
+			require.Error(t, err)
+			stored, err := svc.Channels.FindByID(account.ID)
+			require.NoError(t, err)
+			assert.Equal(t, account.RelayURLs, stored.RelayURLs)
+		})
+	}
+	tooMany := make([]string, 9)
+	_, err = svc.Update(account.ID, UpdateInput{RelayURLs: &tooMany})
+	require.Error(t, err)
+	empty := []string{}
+	account, err = svc.Update(account.ID, UpdateInput{RelayURLs: &empty})
+	require.NoError(t, err)
+	stored, err := svc.Channels.FindByID(account.ID)
+	require.NoError(t, err)
+	assert.Empty(t, stored.RelayURLs, "an empty list explicitly removes mappings")
+}
+
+func TestManualChannelIdentityEpochChangesOnlyWithIdentity(t *testing.T) {
+	svc, _ := testService(t)
+	account, err := svc.Create(CreateInput{
+		Name: "身份测试", Type: storage.ChannelTypeNewAPI, SiteURL: "https://identity.example.test/",
+		Username: "original-account", Password: "original-password", CredentialMode: storage.CredentialModePassword,
+		RelayURLs: []string{"https://relay.example.test"}, MonitorEnabled: true,
+	})
+	require.NoError(t, err)
+	version := storage.ProbeAccountVersion(account)
+	name, password := "显示名称", "original-password"
+	proxy, monitor := true, false
+	threshold, multiplier := 10.0, 1.5
+	sortOrder := 5
+	account, err = svc.Update(account.ID, UpdateInput{
+		Name: &name, Password: &password, ProxyEnabled: &proxy, MonitorEnabled: &monitor,
+		BalanceThreshold: &threshold, RechargeMultiplier: &multiplier, SortOrder: &sortOrder,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, account.ProbeIdentityEpoch)
+	assert.Equal(t, version, storage.ProbeAccountVersion(account), "ordinary edits and resubmitting the same password do not change identity")
+	site := "https://identity.example.test"
+	sameRelays := []string{"https://relay.example.test/"}
+	account, err = svc.Update(account.ID, UpdateInput{SiteURL: &site, RelayURLs: &sameRelays})
+	require.NoError(t, err)
+	assert.Zero(t, account.ProbeIdentityEpoch, "equivalent normalized endpoints keep identity")
+	username := "other-account"
+	account, err = svc.Update(account.ID, UpdateInput{Username: &username})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, account.ProbeIdentityEpoch)
+	assert.NotEqual(t, version, storage.ProbeAccountVersion(account))
+	password = "replacement-password"
+	account, err = svc.Update(account.ID, UpdateInput{Password: &password})
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, account.ProbeIdentityEpoch)
+	site = "https://other-management.example.test"
+	relays := []string{"https://other-relay.example.test"}
+	account, err = svc.Update(account.ID, UpdateInput{SiteURL: &site, RelayURLs: &relays})
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, account.ProbeIdentityEpoch, "one manual save advances one identity generation")
+	mode := storage.CredentialModeToken
+	credential := `{"cookie":"session=first-account","user_id":"7"}`
+	account, err = svc.Update(account.ID, UpdateInput{CredentialMode: &mode, TokenCredential: &credential})
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, account.ProbeIdentityEpoch)
+	credential = `{ "user_id": "7", "cookie": "session=first-account" }`
+	account, err = svc.Update(account.ID, UpdateInput{TokenCredential: &credential})
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, account.ProbeIdentityEpoch, "equivalent token JSON keeps identity")
+	credential = `{"cookie":"session=second-account","user_id":"8"}`
+	account, err = svc.Update(account.ID, UpdateInput{TokenCredential: &credential})
+	require.NoError(t, err)
+	assert.EqualValues(t, 5, account.ProbeIdentityEpoch, "new credentials invalidate identity even at the same endpoint and username")
+	stored, err := svc.Channels.FindByID(account.ID)
+	require.NoError(t, err)
+	assert.Equal(t, account.ProbeIdentityEpoch, stored.ProbeIdentityEpoch)
+}
+
+func TestNativeInventoryObservesOnlyAuthorizedCompleteKeys(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "inventory.db")})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&storage.NativeKeyInventory{}))
+	cipher, err := crypto.NewCipher("synthetic-inventory-master")
+	require.NoError(t, err)
+	svc := &Service{Cipher: cipher, NativeKeys: storage.NewNativeKeys(db)}
+	account := &storage.Channel{ID: 7, Type: storage.ChannelTypeNewAPI, SiteURL: "https://relay.example.com", Username: "known account"}
+	key := &connector.APIKey{ID: 8, Name: "key", Group: "default", GroupRatio: 2, Status: "active"}
+	ctx := context.Background()
+	epoch := nativedata.FingerprintEpoch(cipher.NativeFingerprintKey())
+	svc.observeNativeKey(ctx, account, key, "***", "list")
+	_, err = svc.NativeKeys.Find(ctx, 7, 8, epoch)
+	require.Error(t, err, "masked inventory must not be manufactured")
+	svc.observeNativeKey(ctx, account, key, "synthetic-complete-key-0001", "create")
+	item, err := svc.NativeKeys.Find(ctx, 7, 8, epoch)
+	require.NoError(t, err)
+	require.True(t, item.MetadataReady)
+	originalUntil := item.ValidUntil
+	svc.observeNativeKey(ctx, account, key, "***", "list")
+	item, err = svc.NativeKeys.Find(ctx, 7, 8, epoch)
+	require.NoError(t, err)
+	assert.Equal(t, originalUntil, item.ValidUntil, "masked lists do not extend full-read authorization freshness")
+	svc.storeAPIKeyCache(apiKeyCacheID{ChannelID: 7, KeyID: 8}, apiKeyCacheEntry{Value: "synthetic-complete-key-0001", ExpiresAt: time.Now().Add(time.Minute), ChannelEpoch: svc.apiKeyEpoch(7).Load()})
+	svc.observeNativeKey(ctx, account, &connector.APIKey{ID: 8}, "synthetic-complete-key-0001", "reveal")
+	item, err = svc.NativeKeys.Find(ctx, 7, 8, epoch)
+	require.NoError(t, err)
+	assert.True(t, item.MetadataReady)
+	assert.Equal(t, 2.0, item.Ratio)
+	svc.InvalidateAPIKey(7, 8)
+	candidates, err := svc.NativeKeys.Candidates(ctx, epoch)
+	require.NoError(t, err)
+	assert.Empty(t, candidates)
+	account.Username = "different account"
+	svc.observeNativeKey(ctx, account, key, "***", "list")
+	candidates, err = svc.NativeKeys.Candidates(ctx, epoch)
+	require.NoError(t, err)
+	assert.Empty(t, candidates)
+
+	t.Run("masked list then first reveal keeps metadata", func(t *testing.T) {
+		key.ID = 9
+		svc.observeNativeKey(ctx, account, key, "***", "list")
+		_, err := svc.NativeKeys.Find(ctx, 7, 9, epoch)
+		require.Error(t, err)
+		svc.storeAPIKeyCache(apiKeyCacheID{ChannelID: 7, KeyID: 9}, apiKeyCacheEntry{Value: "synthetic-complete-key-0002", ExpiresAt: time.Now().Add(time.Minute), ChannelEpoch: svc.apiKeyEpoch(7).Load()})
+		svc.observeNativeKey(ctx, account, &connector.APIKey{ID: 9}, "synthetic-complete-key-0002", "reveal")
+		item, err := svc.NativeKeys.Find(ctx, 7, 9, epoch)
+		require.NoError(t, err)
+		assert.True(t, item.MetadataReady)
+		assert.Equal(t, "default", item.GroupName)
+		assert.Equal(t, 2.0, item.Ratio)
+		svc.InvalidateAPIKey(7, 9)
+		_, present := svc.nativeKeyMetadata.Load(apiKeyCacheID{ChannelID: 7, KeyID: 9})
+		assert.False(t, present)
+	})
 }
 
 func (p *recordingEventPublisher) Publish(_ context.Context, event eventbus.Event) error {
@@ -294,17 +448,19 @@ func TestPersistTokenCredentialStoresSub2APIRefreshToken(t *testing.T) {
 		t.Fatalf("encrypt old credential: %v", err)
 	}
 	ch := &storage.Channel{
-		Name:           "sub",
-		Type:           storage.ChannelTypeSub2API,
-		SiteURL:        "https://example.com",
-		Username:       "u",
-		PasswordCipher: oldCred,
-		CredentialMode: storage.CredentialModeToken,
-		MonitorEnabled: true,
+		Name:               "sub",
+		Type:               storage.ChannelTypeSub2API,
+		SiteURL:            "https://example.com",
+		Username:           "u",
+		PasswordCipher:     oldCred,
+		CredentialMode:     storage.CredentialModeToken,
+		MonitorEnabled:     true,
+		ProbeIdentityEpoch: 6,
 	}
 	if err := svc.Channels.Create(ch); err != nil {
 		t.Fatalf("create channel: %v", err)
 	}
+	probeIdentity := storage.ProbeAccountVersion(ch)
 
 	err = svc.persistTokenCredential(ch, &connector.AuthSession{
 		AccessToken:  "new",
@@ -318,6 +474,8 @@ func TestPersistTokenCredentialStoresSub2APIRefreshToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindByID: %v", err)
 	}
+	assert.EqualValues(t, 6, updated.ProbeIdentityEpoch)
+	assert.Equal(t, probeIdentity, storage.ProbeAccountVersion(updated), "automatic token refresh keeps the supplier identity")
 	raw, err := cipher.Decrypt(updated.PasswordCipher)
 	if err != nil {
 		t.Fatalf("decrypt credential: %v", err)
@@ -331,6 +489,37 @@ func TestPersistTokenCredentialStoresSub2APIRefreshToken(t *testing.T) {
 	}
 	if cred.RefreshToken != "new-refresh" {
 		t.Fatalf("refresh token = %q, want new-refresh", cred.RefreshToken)
+	}
+}
+
+func TestStaleTokenRefreshCannotUndoManualIdentityChange(t *testing.T) {
+	for _, action := range []string{"replace", "clear"} {
+		t.Run(action, func(t *testing.T) {
+			svc, _ := testService(t)
+			account, err := svc.Create(CreateInput{
+				Name: "refresh-account", Type: storage.ChannelTypeSub2API, SiteURL: "https://refresh.example.test",
+				Username: "same-account", CredentialMode: storage.CredentialModeToken,
+				TokenCredential: `{"access_token":"original","refresh_token":"original-refresh"}`,
+			})
+			require.NoError(t, err)
+			staleRefreshIdentity := *account
+			if action == "replace" {
+				credential := `{"access_token":"manual-replacement","refresh_token":"manual-refresh"}`
+				account, err = svc.Update(account.ID, UpdateInput{TokenCredential: &credential})
+			} else {
+				account, err = svc.ClearLoginInfo(account.ID)
+			}
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, account.ProbeIdentityEpoch)
+			cipherAfterManualEdit := account.PasswordCipher
+			err = svc.persistTokenCredential(&staleRefreshIdentity, &connector.AuthSession{AccessToken: "stale-refreshed", RefreshToken: "stale-refresh"})
+			require.Error(t, err)
+			stored, err := svc.Channels.FindByID(account.ID)
+			require.NoError(t, err)
+			assert.Equal(t, cipherAfterManualEdit, stored.PasswordCipher)
+			assert.Equal(t, account.ProbeIdentityEpoch, stored.ProbeIdentityEpoch)
+			assert.Equal(t, storage.ProbeAccountVersion(account), storage.ProbeAccountVersion(stored))
+		})
 	}
 }
 
@@ -366,6 +555,7 @@ func TestClearLoginInfoClearsTokenCredentialAndSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClearLoginInfo: %v", err)
 	}
+	assert.Equal(t, ch.ProbeIdentityEpoch+1, updated.ProbeIdentityEpoch)
 	if updated.PasswordCipher != "" {
 		t.Fatalf("password cipher = %q, want empty", updated.PasswordCipher)
 	}
@@ -415,6 +605,7 @@ func TestClearLoginInfoKeepsPasswordCredential(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClearLoginInfo: %v", err)
 	}
+	assert.Equal(t, ch.ProbeIdentityEpoch+1, updated.ProbeIdentityEpoch)
 	if updated.PasswordCipher != enc {
 		t.Fatal("password credential was cleared in password mode")
 	}

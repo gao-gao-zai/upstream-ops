@@ -1,5 +1,7 @@
 # UpstreamOps
 
+This repository owns both the standalone and NewAPI-managed worker. Build on the host with `pwsh -File scripts/build-host.ps1` or add `-BasePath /upstreamops-app/` for NewAPI. Rebuild the frontend when changing the base path. NewAPI pins this repository as a Git submodule. Both modes use local translations and require no host checkout.
+
 [English](README.md) | [简体中文](README.zh.md)
 
 > UpstreamOps is a centralized monitoring and operations dashboard for NewAPI and Sub2API upstream sites. It helps manage upstream accounts, balances, spending, model or group rates, rate changes, upstream API keys, recharge and redeem workflows, subscriptions, announcements, and notification alerts.
@@ -231,6 +233,14 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=replace-with-a-strong-password
 ```
 
+**Multi-user & RBAC**: the console supports multiple users with per-user permissions.
+
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD` are now *bootstrap credentials*: they are used only once to create the initial super admin when the users table is empty. Leave the password empty to have the server generate a random one (printed in the server log, must be changed at first login). All subsequent logins go through the users table.
+- Five built-in roles (super_admin, ops_manager, ops_operator, finance, viewer) plus custom roles; 34 permission points across 16 functional groups. Role/permission changes take effect immediately without re-login.
+- High-risk operations (user/role/settings management, credential writes, strategy execution) require step-up re-authentication (re-entering your password, valid for 5 minutes).
+- All security operations (logins, password changes, user/role management, step-up) are recorded in an append-only audit log, queryable in Settings → Audit Logs.
+- Recovery hatch: `./upstream-ops --reset-admin --username admin` resets (or creates) a super admin with a generated password, then exits.
+
 Docker pulls `ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}` by default. Configuration and data are stored in the host `data/` directory.
 
 Start:
@@ -352,11 +362,12 @@ AUTH_TOKEN_SECRET=
 
 - `APP_SECRET`: required master secret.
 - `AUTH_ENABLED`: enables admin login and defaults to true; set false only behind a trusted access gateway.
-- `ADMIN_USERNAME`: admin username.
-- `ADMIN_PASSWORD`: admin password (at least 12 characters). Docker Compose requires it at startup.
+- `ADMIN_USERNAME` / `ADMIN_PASSWORD`: bootstrap credentials for the initial super admin (used only when the users table is empty). An empty password triggers a generated random password printed in the server log.
 - `AUTH_TOKEN_SECRET`: token signing secret. Falls back to `APP_SECRET` when empty.
 
 Browser sessions use an `HttpOnly`, `SameSite=Lax` cookie and are not stored in `localStorage`. Use HTTPS for public deployments.
+
+Passwords are stored as bcrypt hashes (cost 12). Password policy: minimum 12 characters, must not equal the username, checked against a weak-password list. Five consecutive login failures lock the account for 5 minutes (persisted in the database). Changing a password or disabling a user immediately invalidates all their sessions via a token-version bump.
 
 ## Local Development
 
@@ -776,3 +787,18 @@ Check the low-balance alert cooldown in system settings. Cooldown state is store
 ## License
 
 MIT
+
+
+## Independent network deployment source sync (2026-10-24)
+
+Synced the Ops module from NewAPI `115eb91fb`, including native HTTPS/WSS with mutual TLS,
+explicit per-group pricing directions and optional indefinite automation authorization.
+Existing standalone accounts, permissions and local documentation are retained. Frontend
+translations and test support are self-contained; NewAPI-origin files retain their notices
+and the license in `licenses/newapi-AGPL-3.0.txt`. No production configuration is changed.
+
+Build on the host with `pwsh -File scripts/build-host.ps1 -BasePath /upstreamops-app/`
+for the NewAPI browser proxy, or `-BasePath /` for the standalone UI. Docker packages
+only `host-dist/linux/<arch>/upstream-ops`. Network activation requires matching gateway
+configuration, dedicated bridge credentials and mTLS certificates. Keep existing APP_SECRET,
+database and data volumes. The detailed environment list is in README.zh.md.

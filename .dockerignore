@@ -14,7 +14,7 @@
 upstream-ops
 upstream-ops.exe
 
-# 本地构建产物：Dockerfile 内部会重新 pnpm build，不要把宿主的 dist 拷进去
+# 前端已经在宿主机生成并嵌入 host-dist 中的二进制。
 frontend/dist
 
 # 嵌入占位以外的本地 dist 内容
@@ -46,3 +46,11 @@ docs/
 README.md
 CLAUDE.md
 *.md
+
+# Runtime-only context: do not send source, credentials or business data.
+*
+!Dockerfile
+!host-dist/
+!host-dist/linux/
+!host-dist/linux/*/
+!host-dist/linux/*/upstream-ops

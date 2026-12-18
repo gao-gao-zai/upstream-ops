@@ -3,6 +3,8 @@
  */
 
 import { notifyUnauthorized } from "@/lib/api"
+import { appPath } from "@/lib/base-path"
+import { nativeFetch } from "@/lib/native-auth"
 
 export type ProgressStage =
   | "captcha"
@@ -40,7 +42,7 @@ async function streamSSE(
   path: string,
   { onEvent, signal }: SyncOptions,
 ): Promise<void> {
-  const res = await fetch(path, {
+  const res = await nativeFetch(appPath(path), {
     method: "POST",
     headers: {
       Accept: "text/event-stream",

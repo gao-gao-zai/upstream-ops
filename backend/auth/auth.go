@@ -1,7 +1,16 @@
-// Package auth 提供单管理员登录：账号密码写在 config 里，登录后下发 HMAC-SHA256 签名的短 token。
+// Package auth 提供 token 签名与验签（Signer）。
 //
-// Token 格式："<base64url(payload)>.<base64url(hmac)>"，payload 是 {"sub":"<user>","exp":<unix>}。
-// 服务端无状态，AppSecret 不变的情况下重启 token 仍有效。
+// Token 格式沿用原设计："<base64url(payload)>.<base64url(hmac)>"，HMAC-SHA256。
+// 本包不认识数据库、不认识用户——身份装载（Principal）在 identity 包，
+// 中间件装配在 runtimeconfig。
+//
+// Claims 语义：
+//   - Sub  用户 ID（字符串形式）；升级前旧 token 的 Sub 是用户名，会验签失败，
+//     重新登录即可（设计上接受一次性全员重登）。
+//   - Un  用户名，仅用于展示与审计，不参与授权判定。
+//   - Ver 对应 users.token_version：改密/停用/强制下线时 +1，旧 token 立即失效。
+//   - PV  对应 users.permissions_version：前端据此感知权限视图刷新。
+//   - Elev step-up 再认证窗口的截止时间；0 表示未提权。
 package auth
 
 import (
@@ -14,229 +23,103 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
 
-// Service 单管理员登录服务。
-type Service struct {
-	username          string
-	password          string
-	secret            []byte
-	credentialVersion string
-	tokenTTL          time.Duration
-	attemptsMu        sync.Mutex
-	attempts          map[string]loginAttempt
+// Claims 是签发到 token payload 里的字段。
+type Claims struct {
+	Sub  string `json:"sub"`
+	Un   string `json:"un,omitempty"`
+	Iat  int64  `json:"iat"`
+	Exp  int64  `json:"exp"`
+	Ver  uint   `json:"ver"`
+	PV   uint   `json:"pv,omitempty"`
+	Elev int64  `json:"elev,omitempty"`
+}
+
+// Signer 只做签名与验签。
+type Signer struct {
+	secret   []byte
+	tokenTTL time.Duration
 }
 
 const (
-	minimumPasswordLength = 12
-	minimumSecretLength   = 32
-	maxTokenLength        = 4096
-	maxLoginFailures      = 10
-	loginFailureWindow    = 5 * time.Minute
+	minimumSecretLength = 32
+	maxTokenLength      = 4096
 )
 
-var (
-	ErrInvalidCredentials = errors.New("invalid username or password")
-	ErrTooManyAttempts    = errors.New("too many login attempts")
-)
-
-type loginAttempt struct {
-	failures    int
-	windowStart time.Time
-}
-
-// New 构造 Service。secret 推荐 32 字节以上；若为空报错。
-// 调用方应在 secret 为空时回退到 APP_SECRET。
-func New(username, password, secret string, ttl time.Duration) (*Service, error) {
-	username = strings.TrimSpace(username)
-	if username == "" || password == "" {
-		return nil, errors.New("auth username / password are required")
-	}
-	if len(password) < minimumPasswordLength {
-		return nil, fmt.Errorf("auth password must be at least %d characters", minimumPasswordLength)
-	}
+// NewSigner 构造 Signer。secret 推荐 32 字节以上；ttl<=0 时默认 7 天。
+func NewSigner(secret string, ttl time.Duration) (*Signer, error) {
 	if len(secret) < minimumSecretLength {
 		return nil, fmt.Errorf("auth token secret must be at least %d bytes", minimumSecretLength)
 	}
 	if ttl <= 0 {
 		ttl = 7 * 24 * time.Hour
 	}
-	s := &Service{
-		username: username,
-		password: password,
-		secret:   []byte(secret),
-		tokenTTL: ttl,
-		attempts: make(map[string]loginAttempt),
-	}
-	versionMAC := hmac.New(sha256.New, s.secret)
-	_, _ = versionMAC.Write([]byte("credentials\x00" + username + "\x00" + password))
-	s.credentialVersion = base64.RawURLEncoding.EncodeToString(versionMAC.Sum(nil)[:16])
-	return s, nil
+	return &Signer{secret: []byte(secret), tokenTTL: ttl}, nil
 }
 
-// claims 是签发到 token payload 里的最小必要字段。
-type claims struct {
-	Sub string `json:"sub"`
-	Iat int64  `json:"iat"`
-	Exp int64  `json:"exp"`
-	Ver string `json:"ver"`
-}
+// TokenTTL 返回会话有效期。
+func (s *Signer) TokenTTL() time.Duration { return s.tokenTTL }
 
-// Login 校验账号密码，返回新的 token 与过期时间。
-func (s *Service) Login(username, password string) (string, time.Time, error) {
-	if subtle.ConstantTimeCompare([]byte(username), []byte(s.username)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(password), []byte(s.password)) != 1 {
-		return "", time.Time{}, ErrInvalidCredentials
-	}
-	expiresAt := time.Now().Add(s.tokenTTL)
-	c := claims{
-		Sub: s.username,
-		Iat: time.Now().Unix(),
-		Exp: expiresAt.Unix(),
-		Ver: s.credentialVersion,
-	}
-	tok, err := s.sign(c)
+// Sign 签发 token。调用方负责填好 Claims 的业务字段；Iat/Exp 由本方法补齐
+// （Elev 保留调用方传入值，用于 step-up 重签时延长提权窗口）。
+func (s *Signer) Sign(c Claims) (string, time.Time, error) {
+	now := time.Now()
+	expiresAt := now.Add(s.tokenTTL)
+	c.Iat = now.Unix()
+	c.Exp = expiresAt.Unix()
+	body, err := json.Marshal(c)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	return tok, expiresAt, nil
+	sig := s.mac(body)
+	token := base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return token, expiresAt, nil
 }
 
-// LoginFor 对同一来源的连续失败做进程内限流。成功登录会清除失败记录。
-func (s *Service) LoginFor(source, username, password string) (string, time.Time, error) {
-	source = strings.TrimSpace(source)
-	if source == "" {
-		source = "unknown"
-	}
-	now := time.Now()
-	s.attemptsMu.Lock()
-	attempt := s.attempts[source]
-	if !attempt.windowStart.IsZero() && now.Sub(attempt.windowStart) >= loginFailureWindow {
-		delete(s.attempts, source)
-		attempt = loginAttempt{}
-	}
-	if attempt.failures >= maxLoginFailures {
-		s.attemptsMu.Unlock()
-		return "", time.Time{}, ErrTooManyAttempts
-	}
-	s.attemptsMu.Unlock()
-
-	token, expiresAt, err := s.Login(username, password)
-	s.attemptsMu.Lock()
-	defer s.attemptsMu.Unlock()
-	if err == nil {
-		delete(s.attempts, source)
-		return token, expiresAt, nil
-	}
-	attempt = s.attempts[source]
-	if attempt.windowStart.IsZero() || now.Sub(attempt.windowStart) >= loginFailureWindow {
-		attempt = loginAttempt{windowStart: now}
-	}
-	attempt.failures++
-	s.attempts[source] = attempt
-	if attempt.failures >= maxLoginFailures {
-		return "", time.Time{}, ErrTooManyAttempts
-	}
-	return "", time.Time{}, err
-}
-
-// Verify 校验 token 合法性并返回 subject。
-func (s *Service) Verify(token string) (string, error) {
+// Verify 验签并检查过期。只做格式与签名校验；
+// "用户是否存在/启用、Ver 是否最新"由 identity.ResolvePrincipal 判定。
+func (s *Signer) Verify(token string) (Claims, error) {
 	if token == "" || len(token) > maxTokenLength {
-		return "", errors.New("malformed token")
+		return Claims{}, errors.New("malformed token")
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return "", errors.New("malformed token")
+		return Claims{}, errors.New("malformed token")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", fmt.Errorf("decode payload: %w", err)
+		return Claims{}, fmt.Errorf("decode payload: %w", err)
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", fmt.Errorf("decode sig: %w", err)
+		return Claims{}, fmt.Errorf("decode sig: %w", err)
 	}
-	expectedSig := s.mac(payload)
-	if subtle.ConstantTimeCompare(sig, expectedSig) != 1 {
-		return "", errors.New("bad signature")
+	if subtle.ConstantTimeCompare(sig, s.mac(payload)) != 1 {
+		return Claims{}, errors.New("bad signature")
 	}
-	var c claims
+	var c Claims
 	if err := json.Unmarshal(payload, &c); err != nil {
-		return "", fmt.Errorf("decode claims: %w", err)
+		return Claims{}, fmt.Errorf("decode claims: %w", err)
 	}
 	if time.Now().Unix() >= c.Exp {
-		return "", errors.New("token expired")
+		return Claims{}, errors.New("token expired")
 	}
-	if c.Sub != s.username || c.Ver != s.credentialVersion {
-		return "", errors.New("unknown subject")
+	if c.Sub == "" {
+		return Claims{}, errors.New("token missing subject")
 	}
-	return c.Sub, nil
+	return c, nil
 }
 
-func (s *Service) sign(c claims) (string, error) {
-	body, err := json.Marshal(c)
-	if err != nil {
-		return "", err
-	}
-	sig := s.mac(body)
-	return base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
-}
-
-func (s *Service) mac(payload []byte) []byte {
+func (s *Signer) mac(payload []byte) []byte {
 	m := hmac.New(sha256.New, s.secret)
 	m.Write(payload)
 	return m.Sum(nil)
 }
 
-// Username 返回当前 Service 绑定的管理员账号（前端展示用）。
-func (s *Service) Username() string { return s.username }
-
-// TokenTTL 返回登录 token 的有效期。
-func (s *Service) TokenTTL() time.Duration { return s.tokenTTL }
-
-// Middleware 校验 HttpOnly Cookie 或 Authorization 头。不通过返回 401。
-//
-// 路径白名单（不需要鉴权）：
-//   - "/healthz"
-//   - "/api/version"
-//   - "/api/auth/login"
-func (s *Service) Middleware() gin.HandlerFunc {
-	whitelist := map[string]struct{}{
-		"/healthz":         {},
-		"/api/version":     {},
-		"/api/auth/login":  {},
-		"/api/auth/logout": {},
-	}
-	return func(c *gin.Context) {
-		if _, ok := whitelist[c.FullPath()]; ok {
-			c.Next()
-			return
-		}
-		if _, ok := whitelist[c.Request.URL.Path]; ok {
-			c.Next()
-			return
-		}
-		token := extractToken(c.Request)
-		if token == "" {
-			unauthorized(c)
-			return
-		}
-		sub, err := s.Verify(token)
-		if err != nil {
-			unauthorized(c)
-			return
-		}
-		c.Set("authSubject", sub)
-		c.Next()
-	}
-}
-
-func extractToken(r *http.Request) string {
+// ExtractToken 从 Authorization: Bearer 头或 uh_token Cookie 提取 token。
+func ExtractToken(r *http.Request) string {
 	h := r.Header.Get("Authorization")
 	fields := strings.Fields(h)
 	if len(fields) == 2 && strings.EqualFold(fields[0], "Bearer") {
@@ -246,10 +129,4 @@ func extractToken(r *http.Request) string {
 		return c.Value
 	}
 	return ""
-}
-
-func unauthorized(c *gin.Context) {
-	c.Header("WWW-Authenticate", "Bearer")
-	c.Header("Cache-Control", "no-store")
-	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 }

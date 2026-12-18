@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -45,6 +47,47 @@ func TestSQLiteUsesBoundedConcurrentConnectionPool(t *testing.T) {
 	if got := sqlDB.Stats().MaxOpenConnections; got != sqliteMaxOpenConns {
 		t.Fatalf("max open connections = %d, want %d", got, sqliteMaxOpenConns)
 	}
+}
+
+func TestSQLiteRepeatedStartupPreservesSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "startup.db")
+	var expectedVersion int
+	for startup := range 3 {
+		db, err := Open(DBConfig{Driver: DBDriverSQLite, Path: path, MaxOpenConns: 4, MaxIdleConns: 2})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		require.NoError(t, AutoMigrate(db))
+		var version int
+		require.NoError(t, db.Raw("PRAGMA schema_version").Scan(&version).Error)
+		if startup == 0 {
+			expectedVersion = version
+		} else {
+			assert.Equal(t, expectedVersion, version, "startup %d must not rebuild tables or indexes", startup+1)
+		}
+		require.NoError(t, sqlDB.Close())
+	}
+}
+
+func TestSQLiteLegacyIdempotencyIndexPreservesReceipts(t *testing.T) {
+	db := openTestDB(t)
+	require.NoError(t, db.Migrator().DropIndex(&ExternalAPIIdempotencyRecord{}, "idx_external_idempotency_key"))
+	require.NoError(t, db.Exec("CREATE UNIQUE INDEX idx_external_idempotency_key ON external_api_idempotency_records(client_id, `key`)").Error)
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	record := &ExternalAPIIdempotencyRecord{
+		ClientID: 1, Key: "legacy-retry", Method: "POST", Path: "/v1/test", BodyHash: "body-hash",
+		Status: 200, ResponseBody: `{"data":{"ok":true}}`, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	require.NoError(t, SaveExternalAPIIdempotency(db, record))
+	require.NoError(t, AutoMigrate(db))
+	preserved, err := FindExternalAPIIdempotency(db, record.ClientID, record.Key, now)
+	require.NoError(t, err)
+	assert.Equal(t, record, preserved)
+	duplicate := *record
+	duplicate.ID = 0
+	duplicate.Key = "different-key-with-the-same-hash"
+	assert.Error(t, db.Create(&duplicate).Error, "the migrated index must reserve client plus key hash")
 }
 
 func TestAggregateBalanceTrend(t *testing.T) {

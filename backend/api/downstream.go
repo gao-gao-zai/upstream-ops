@@ -2,15 +2,21 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/externalapi"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -41,16 +47,30 @@ type downstreamInput struct {
 
 type downstreamOutput struct {
 	storage.Downstream
-	HasAccessToken  bool     `json:"has_access_token"`
-	ExcludedUserIDs []string `json:"excluded_user_ids"`
+	HasAccessToken                       bool     `json:"has_access_token"`
+	NativeDataEnabled                    bool     `json:"native_data_enabled"`
+	NativeAssociationConfirmationAllowed bool     `json:"native_association_confirmation_allowed"`
+	NativeKeyControlAllowed              bool     `json:"native_key_control_allowed"`
+	LocalWritesReady                     bool     `json:"local_writes_ready"`
+	ChannelControlsReady                 bool     `json:"channel_controls_ready"`
+	TemporaryRatioControlsReady          bool     `json:"temporary_ratio_controls_ready"`
+	GroupRatioControlsReady              bool     `json:"group_ratio_controls_ready"`
+	ExcludedUserIDs                      []string `json:"excluded_user_ids"`
 }
 
-func makeDownstreamOutput(item *storage.Downstream) downstreamOutput {
+func makeDownstreamOutput(item *storage.Downstream, native ...bool) downstreamOutput {
+	local := len(native) > 0 && native[0]
 	return downstreamOutput{
-		Downstream:      *item,
-		HasAccessToken:  item.AccessTokenCipher != "",
+		Downstream:        *item,
+		HasAccessToken:    item.AccessTokenCipher != "",
+		NativeDataEnabled: local, LocalWritesReady: !local,
 		ExcludedUserIDs: downstream.DecodeExcludedUserIDs(item.ExcludedUserIDs),
 	}
+}
+
+func nativeDownstreamEnabled(service downstreamService) bool {
+	capability, ok := service.(interface{ NativeDataEnabled() bool })
+	return ok && capability.NativeDataEnabled()
 }
 
 type downstreamKeyOption struct {
@@ -67,6 +87,23 @@ type downstreamBindingInput struct {
 	UpstreamKeyID         int64  `json:"upstream_key_id" binding:"required"`
 }
 
+type orphanBindingService interface {
+	ListOrphanBindings(context.Context) ([]downstream.OrphanBinding, error)
+	UnbindChannelWithVersion(context.Context, int64, string, string) (*downstream.BindingCleanupResult, error)
+}
+
+func orphanBindingReadAllowed(c *gin.Context) bool {
+	if p := authz.FromContext(c); p != nil {
+		return p.Can(authz.PermBindingsManage) && (p.IsSuperAdmin || p.AllChannels) && (p.NativeProvider != "newapi" || p.NewAPIChannelRead)
+	}
+	client, ok := c.Get(externalAuthorizedClientKey)
+	if !ok {
+		return false
+	}
+	authorized, ok := client.(*externalapi.AuthorizedClient)
+	return ok && authorized != nil && externalapi.HasScope(authorized.Permissions, externalapi.ScopeBindingsManage)
+}
+
 type downstreamRatioOverrideInput struct {
 	Ratio        *float64 `json:"ratio"`
 	Mode         string   `json:"mode"`
@@ -80,7 +117,57 @@ type temporaryGroupRatioInput struct {
 }
 
 func registerDownstream(g *gin.RouterGroup, d *Deps) {
+	registerNativePricing(g, d)
+	registerNativeTemporaryPricing(g, d)
+	registerNativeChannelContext(g, d)
+	registerNativeAssociation(g, d)
+	registerNativeRelayKey(g, d)
 	keyOptionsCache := &downstreamKeyOptionsCache{}
+	type localController interface {
+		ReadNativeChannelControls(context.Context) ([]nativedata.ControlChannel, error)
+		ApplyNativeChannelControls(context.Context, []byte) (*nativedata.ControlResult, error)
+		ChannelControlsReady() bool
+	}
+	g.GET("/downstream/control", func(c *gin.Context) {
+		local, ok := d.DownstreamSvc.(localController)
+		if !ok || !local.ChannelControlsReady() {
+			fail(c, http.StatusConflict, downstream.ErrNativeWriteNotReady)
+			return
+		}
+		items, err := local.ReadNativeChannelControls(c.Request.Context())
+		if err != nil {
+			fail(c, http.StatusServiceUnavailable, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": items})
+	})
+	g.PATCH("/downstream/control", func(c *gin.Context) {
+		p := authz.FromContext(c)
+		if p == nil || p.NativeProvider != "newapi" || !p.NativeVerified {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		local, ok := d.DownstreamSvc.(localController)
+		if !ok || !local.ChannelControlsReady() {
+			fail(c, http.StatusConflict, downstream.ErrNativeWriteNotReady)
+			return
+		}
+		if c.Request.URL.RawQuery != "" || c.GetHeader("Content-Type") != "application/json" {
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 65536))
+		if err != nil {
+			fail(c, http.StatusBadRequest, errors.New("本地控制请求超出限制"))
+			return
+		}
+		result, err := local.ApplyNativeChannelControls(c.Request.Context(), body)
+		if err != nil {
+			fail(c, http.StatusConflict, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"data": result})
+	})
 	g.GET("/downstream", func(c *gin.Context) {
 		item, err := d.DownstreamSvc.Get()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -91,7 +178,22 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusInternalServerError, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": makeDownstreamOutput(item)})
+		output := makeDownstreamOutput(item, nativeDownstreamEnabled(d.DownstreamSvc))
+		p := authz.FromContext(c)
+		output.NativeAssociationConfirmationAllowed = output.NativeDataEnabled && p != nil && p.NativeProvider == "newapi" && p.NewAPIChannelRead && (p.IsSuperAdmin || p.AllChannels) && p.Can(authz.PermBindingsManage) && p.Can(authz.PermChannelsCredentialsRead)
+		if local, ok := d.DownstreamSvc.(nativeRelayKeyService); ok {
+			output.NativeKeyControlAllowed = output.NativeAssociationConfirmationAllowed && p.Can(authz.PermChannelsCredentialsWrite) && local.RelayKeyControlsReady()
+		}
+		if local, ok := d.DownstreamSvc.(localController); ok {
+			output.ChannelControlsReady = local.ChannelControlsReady()
+		}
+		if local, ok := d.DownstreamSvc.(nativePricingService); ok {
+			output.GroupRatioControlsReady = local.GroupRatioControlsReady()
+		}
+		if local, ok := d.DownstreamSvc.(nativeTemporaryPricingService); ok {
+			output.TemporaryRatioControlsReady = local.TemporaryRatioControlsReady()
+		}
+		c.JSON(http.StatusOK, gin.H{"data": output})
 	})
 	g.PUT("/downstream", func(c *gin.Context) {
 		var input downstreamInput
@@ -112,7 +214,7 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"data": makeDownstreamOutput(item)})
+		c.JSON(http.StatusOK, gin.H{"data": makeDownstreamOutput(item, nativeDownstreamEnabled(d.DownstreamSvc))})
 	})
 	g.DELETE("/downstream", func(c *gin.Context) {
 		if err := d.DownstreamSvc.Delete(); err != nil {
@@ -147,9 +249,37 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"data": result})
 	})
 	g.GET("/downstream/channels", func(c *gin.Context) {
+		p := authz.FromContext(c)
+		if p != nil && p.NativeProvider == "newapi" && !p.IsSuperAdmin && !p.AllChannels && !nativeDownstreamEnabled(d.DownstreamSvc) {
+			nativeScopeRequired(c)
+			return
+		}
 		result, err := d.DownstreamSvc.ListChannels(c.Request.Context())
 		if err != nil {
 			fail(c, http.StatusBadGateway, err)
+			return
+		}
+		if p != nil && p.NativeProvider == "newapi" && !p.IsSuperAdmin && !p.AllChannels {
+			visible := make([]downstream.RemoteChannel, 0)
+			for _, item := range result {
+				if item.ID <= 0 || item.ID > 2147483647 || !slices.Contains(p.NewAPIChannelIDs, int(item.ID)) {
+					continue
+				}
+				visible = append(visible, nativeVisibleDownstreamChannel(item, p))
+			}
+			result = visible
+		}
+		if c.Query("include_orphans") == "true" {
+			payload := gin.H{"items": result}
+			if service, ok := d.DownstreamSvc.(orphanBindingService); ok && orphanBindingReadAllowed(c) {
+				orphans, err := service.ListOrphanBindings(c.Request.Context())
+				if err != nil {
+					fail(c, http.StatusBadGateway, err)
+					return
+				}
+				payload["orphan_bindings"] = orphans
+			}
+			c.JSON(http.StatusOK, gin.H{"data": payload})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
@@ -223,18 +353,6 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		for _, binding := range bindings {
 			counts[[2]int64{int64(binding.UpstreamChannelID), binding.UpstreamKeyID}]++
 		}
-		var probeOnlyPlans []storage.HealthProbePlan
-		if err := d.DB.
-			Select("upstream_channel_id", "upstream_key_id").
-			Where("probe_only = ?", true).
-			Find(&probeOnlyPlans).Error; err != nil {
-			fail(c, http.StatusInternalServerError, err)
-			return
-		}
-		probeOnlyKeys := make(map[[2]int64]struct{}, len(probeOnlyPlans))
-		for _, plan := range probeOnlyPlans {
-			probeOnlyKeys[[2]int64{int64(plan.UpstreamChannelID), plan.UpstreamKeyID}] = struct{}{}
-		}
 		options := make([]downstreamKeyOption, 0)
 		errorsByChannel := make(map[string]string)
 		for _, upstream := range channels {
@@ -257,7 +375,13 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 						GroupID: key.GroupID, GroupName: group, GroupDescription: key.GroupDescription, GroupRatio: key.GroupRatio,
 					})
 					keyRef := [2]int64{int64(upstream.ID), key.ID}
-					if _, probeOnly := probeOnlyKeys[keyRef]; probeOnly {
+					reserved, reserveErr := storage.NewHealth(d.DB).IsProbeKeyReserved(upstream.ID, key.ID)
+					if reserveErr != nil {
+						cancel()
+						fail(c, http.StatusInternalServerError, reserveErr)
+						return
+					}
+					if reserved {
 						continue
 					}
 					key.Key = ""
@@ -285,6 +409,10 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		c.JSON(http.StatusOK, payload)
 	})
 	g.PUT("/downstream/channels/:channel_id/binding", func(c *gin.Context) {
+		if nativeDownstreamEnabled(d.DownstreamSvc) {
+			fail(c, http.StatusConflict, downstream.ErrNativeWriteNotReady)
+			return
+		}
 		downstreamChannelID, err := strconv.ParseInt(c.Param("channel_id"), 10, 64)
 		if err != nil || downstreamChannelID <= 0 {
 			fail(c, http.StatusBadRequest, errors.New("下游渠道 ID 无效"))
@@ -306,15 +434,13 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		if d.DB != nil {
-			var probePlan storage.HealthProbePlan
-			err := d.DB.Where("probe_only = ? AND upstream_channel_id = ? AND upstream_key_id = ?", true, upstream.ID, input.UpstreamKeyID).
-				First(&probePlan).Error
-			if err == nil {
-				fail(c, http.StatusBadRequest, errors.New("该 API Key 已配置为专用探测 Key，不能绑定业务渠道"))
+			reserved, err := storage.NewHealth(d.DB).IsProbeKeyReserved(upstream.ID, input.UpstreamKeyID)
+			if err != nil {
+				fail(c, http.StatusInternalServerError, err)
 				return
 			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				fail(c, http.StatusInternalServerError, err)
+			if reserved {
+				fail(c, http.StatusBadRequest, errors.New("该 API Key 已配置为专用探测 Key，不能绑定业务渠道"))
 				return
 			}
 		}
@@ -361,6 +487,47 @@ func registerDownstream(g *gin.RouterGroup, d *Deps) {
 		downstreamChannelID, err := strconv.ParseInt(c.Param("channel_id"), 10, 64)
 		if err != nil || downstreamChannelID <= 0 {
 			fail(c, http.StatusBadRequest, errors.New("下游渠道 ID 无效"))
+			return
+		}
+		if service, ok := d.DownstreamSvc.(orphanBindingService); ok {
+			p := authz.FromContext(c)
+			if p != nil && p.NativeProvider == "newapi" && (!p.Can(authz.PermBindingsManage) || (!p.IsSuperAdmin && !p.AllChannels) || !p.NewAPIChannelRead || !p.NativeVerified) {
+				fail(c, http.StatusForbidden, errors.New("清理孤立绑定需要完整渠道读取、绑定管理权限和安全验证"))
+				return
+			}
+			var input struct {
+				ExpectedVersion string `json:"expected_version"`
+			}
+			if c.Request.Body != nil && c.Request.ContentLength != 0 {
+				decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&input) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+					fail(c, http.StatusBadRequest, errors.New("清理确认参数无效"))
+					return
+				}
+			}
+			if input.ExpectedVersion != "" && !orphanBindingReadAllowed(c) {
+				fail(c, http.StatusForbidden, errors.New("清理孤立绑定需要完整渠道范围和绑定管理权限"))
+				return
+			}
+			actor := "system"
+			if p != nil {
+				actor = p.Username
+			} else if client, ok := c.Get(externalAuthorizedClientKey); ok {
+				if authorized, ok := client.(*externalapi.AuthorizedClient); ok && authorized != nil && authorized.Client != nil {
+					actor = "external-api:" + strconv.FormatUint(uint64(authorized.Client.ID), 10)
+				}
+			}
+			result, err := service.UnbindChannelWithVersion(c.Request.Context(), downstreamChannelID, input.ExpectedVersion, actor)
+			if err != nil {
+				status := http.StatusBadGateway
+				if errors.Is(err, storage.ErrKeyBindingChanged) || errors.Is(err, downstream.ErrNativeWriteNotReady) {
+					status = http.StatusConflict
+				}
+				fail(c, status, err)
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"data": result})
 			return
 		}
 		if err := d.DownstreamSvc.UnbindChannel(c.Request.Context(), downstreamChannelID); err != nil {

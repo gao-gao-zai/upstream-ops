@@ -8,11 +8,83 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bejix/upstream-ops/backend/authz"
+	"github.com/bejix/upstream-ops/backend/catfk"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type catfkAPIStub struct {
+	*channel.Service
+	creates int
+}
+
+func (s *catfkAPIStub) CatfkProducts(context.Context, uint) ([]catfk.Product, error) {
+	return []catfk.Product{{Key: "card50", Name: "synthetic card", Price: 50}}, nil
+}
+func (s *catfkAPIStub) LatestCatfkOrder(context.Context, uint) (*storage.CatfkOrder, error) {
+	return &storage.CatfkOrder{ID: "synthetic-order", ChannelID: 7, State: "pending"}, nil
+}
+func (s *catfkAPIStub) CreateCatfkOrder(context.Context, uint, channel.CatfkPurchaseInput) (*storage.CatfkOrder, error) {
+	s.creates++
+	return &storage.CatfkOrder{ID: "synthetic-order", ChannelID: 7, State: "pending"}, nil
+}
+func (s *catfkAPIStub) RevealCatfkCode(context.Context, uint, string) (string, error) {
+	return "synthetic-delivered-code", nil
+}
+
+func TestCatfkAuthorizationAndCSRF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	require.NoError(t, channels.Create(&storage.Channel{ID: 7, Name: "allowed", Type: storage.ChannelTypeNewAPI}))
+	require.NoError(t, channels.Create(&storage.Channel{ID: 8, Name: "hidden", Type: storage.ChannelTypeNewAPI}))
+	principal := &authz.Principal{NativeProvider: "newapi", ChannelIDs: []uint{7}, Permissions: []string{authz.PermChannelsRead, authz.PermChannelsOperate}}
+	router := gin.New()
+	group := router.Group("/api")
+	group.Use(func(c *gin.Context) {
+		authz.WithPrincipal(c, principal)
+		c.Set("native.operation", gin.H{"method": c.Request.Method, "path": c.Request.URL.Path})
+		c.Next()
+	}, nativeScopeGuard(), authz.Guard(denyGuard))
+	stub := &catfkAPIStub{}
+	registerCatfkChannels(group.Group("/channels"), &Deps{Channels: channels, ChannelSvc: stub})
+	request := func(method, path string, header bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(`{"id":"synthetic-order","goods_key":"card50","amount_cents":5000}`))
+		req.Header.Set("Content-Type", "application/json")
+		if header {
+			req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+	assert.Equal(t, http.StatusOK, request("GET", "/api/channels/7/catfk/products", false).Code)
+	assert.Equal(t, http.StatusNotFound, request("GET", "/api/channels/8/catfk/products", false).Code)
+	assert.Equal(t, http.StatusNotFound, request("POST", "/api/channels/8/catfk/orders", true).Code)
+	assert.Equal(t, http.StatusForbidden, request("POST", "/api/channels/7/catfk/orders", false).Code)
+	assert.Zero(t, stub.creates)
+	assert.Equal(t, http.StatusOK, request("POST", "/api/channels/7/catfk/orders", true).Code)
+	assert.Equal(t, 1, stub.creates)
+	denied := request("POST", "/api/channels/7/catfk/orders/synthetic-order/reveal", true)
+	assert.Equal(t, http.StatusForbidden, denied.Code)
+	assert.NotContains(t, denied.Body.String(), "synthetic-delivered-code")
+	principal.NativeVerified = true
+	revealed := request("POST", "/api/channels/7/catfk/orders/synthetic-order/reveal", true)
+	assert.Equal(t, http.StatusOK, revealed.Code)
+	assert.Equal(t, "no-store", revealed.Header().Get("Cache-Control"))
+	principal.NativeVerified = false
+	principal.Permissions = []string{authz.PermChannelsRead}
+	assert.Equal(t, http.StatusForbidden, request("POST", "/api/channels/7/catfk/orders", true).Code)
+	assert.Equal(t, http.StatusForbidden, request("GET", "/api/channels/7/catfk/order", false).Code)
+	assert.Equal(t, 1, stub.creates)
+	principal = nil
+	assert.Equal(t, http.StatusUnauthorized, request("GET", "/api/channels/7/catfk/products", false).Code)
+}
 
 type rechargeChannelServiceStub struct {
 	*channel.Service

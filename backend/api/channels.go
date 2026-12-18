@@ -1,17 +1,21 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/progress"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
@@ -34,6 +38,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.POST("/:id/redeem", func(c *gin.Context) { redeemChannel(c, d) })
 	gp.GET("/:id/recharge-info", func(c *gin.Context) { channelRechargeInfo(c, d) })
 	gp.POST("/:id/recharge", func(c *gin.Context) { createChannelRecharge(c, d) })
+	registerCatfkChannels(gp, d)
 	gp.GET("/:id/subscription-info", func(c *gin.Context) { channelSubscriptionInfo(c, d) })
 	gp.POST("/:id/subscription", func(c *gin.Context) { createChannelSubscription(c, d) })
 	gp.GET("/:id/subscription-usage", func(c *gin.Context) { channelSubscriptionUsage(c, d) })
@@ -43,6 +48,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.PUT("/:id/api-keys/:key_id", func(c *gin.Context) { updateChannelAPIKey(c, d) })
 	gp.DELETE("/:id/api-keys/:key_id", func(c *gin.Context) { deleteChannelAPIKey(c, d) })
 	gp.POST("/:id/api-keys/:key_id/reveal", func(c *gin.Context) { revealChannelAPIKey(c, d) })
+	gp.GET("/:id/api-keys/:key_id/native-impact", func(c *gin.Context) { nativeChannelAPIKeyImpact(c, d) })
 	gp.POST("/:id/sync", func(c *gin.Context) { syncChannel(c, d) })
 	gp.GET("/:id/rates", func(c *gin.Context) { channelRates(c, d) })
 	gp.GET("/:id/balance-history", func(c *gin.Context) { balanceHistory(c, d) })
@@ -52,6 +58,7 @@ type channelInput struct {
 	Name                   string                 `json:"name" binding:"required"`
 	Type                   storage.ChannelType    `json:"type" binding:"required"`
 	SiteURL                string                 `json:"site_url" binding:"required"`
+	RelayURLs              []string               `json:"relay_urls"`
 	Username               string                 `json:"username"`
 	SortOrder              int                    `json:"sort_order"`
 	Password               string                 `json:"password"`
@@ -62,6 +69,8 @@ type channelInput struct {
 	TurnstileEnabled       bool                   `json:"turnstile_enabled"`
 	IgnoreAnnouncements    bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    bool                   `json:"subscription_enabled"`
+	CatfkURL               string                 `json:"catfk_url"`
+	CatfkContact           string                 `json:"catfk_contact"`
 	ProxyEnabled           bool                   `json:"proxy_enabled"`
 	CaptchaConfigID        *uint                  `json:"captcha_config_id"`
 	BalanceThreshold       float64                `json:"balance_threshold"`
@@ -73,6 +82,7 @@ type channelInput struct {
 type channelUpdateInput struct {
 	Name                   *string                 `json:"name"`
 	SiteURL                *string                 `json:"site_url"`
+	RelayURLs              *[]string               `json:"relay_urls"`
 	Username               *string                 `json:"username"`
 	SortOrder              *int                    `json:"sort_order"`
 	Password               *string                 `json:"password"`
@@ -83,6 +93,8 @@ type channelUpdateInput struct {
 	TurnstileEnabled       *bool                   `json:"turnstile_enabled"`
 	IgnoreAnnouncements    *bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    *bool                   `json:"subscription_enabled"`
+	CatfkURL               *string                 `json:"catfk_url"`
+	CatfkContact           *string                 `json:"catfk_contact"`
 	ProxyEnabled           *bool                   `json:"proxy_enabled"`
 	CaptchaConfigID        *uint                   `json:"captcha_config_id"`
 	BalanceThreshold       *float64                `json:"balance_threshold"`
@@ -122,7 +134,13 @@ func listChannels(c *gin.Context, d *Deps) {
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		list, total, err := d.Channels.ListPage(page, pageSize)
+		var list []storage.Channel
+		var total int64
+		if p := nativeScopedPrincipal(c); p != nil {
+			list, total, err = d.Channels.ListScopedPage(p.ChannelIDs, page, pageSize)
+		} else {
+			list, total, err = d.Channels.ListPage(page, pageSize)
+		}
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
@@ -141,7 +159,13 @@ func listChannels(c *gin.Context, d *Deps) {
 		return
 	}
 
-	list, err := d.Channels.List()
+	var list []storage.Channel
+	var err error
+	if p := nativeScopedPrincipal(c); p != nil {
+		list, _, err = d.Channels.ListScopedPage(p.ChannelIDs, 1, -1)
+	} else {
+		list, err = d.Channels.List()
+	}
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -159,6 +183,7 @@ func createChannel(c *gin.Context, d *Deps) {
 		Name:                   in.Name,
 		Type:                   in.Type,
 		SiteURL:                in.SiteURL,
+		RelayURLs:              in.RelayURLs,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -169,6 +194,8 @@ func createChannel(c *gin.Context, d *Deps) {
 		TurnstileEnabled:       in.TurnstileEnabled,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    in.Type == storage.ChannelTypeSub2API && in.SubscriptionEnabled,
+		CatfkURL:               in.CatfkURL,
+		CatfkContact:           in.CatfkContact,
 		ProxyEnabled:           in.ProxyEnabled,
 		CaptchaConfigID:        in.CaptchaConfigID,
 		BalanceThreshold:       in.BalanceThreshold,
@@ -259,6 +286,7 @@ func updateChannel(c *gin.Context, d *Deps) {
 	updated, err := d.ChannelSvc.Update(id, channel.UpdateInput{
 		Name:                   in.Name,
 		SiteURL:                in.SiteURL,
+		RelayURLs:              in.RelayURLs,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -269,6 +297,8 @@ func updateChannel(c *gin.Context, d *Deps) {
 		TurnstileEnabled:       in.TurnstileEnabled,
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    subscriptionEnabled,
+		CatfkURL:               in.CatfkURL,
+		CatfkContact:           in.CatfkContact,
 		ProxyEnabled:           in.ProxyEnabled,
 		CaptchaConfigID:        in.CaptchaConfigID,
 		BalanceThreshold:       in.BalanceThreshold,
@@ -538,6 +568,14 @@ func listChannelAPIKeys(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	if p := authz.FromContext(c); p != nil && p.NativeProvider == "newapi" && res != nil {
+		pageCopy := *res
+		pageCopy.Items = slices.Clone(res.Items)
+		for i := range pageCopy.Items {
+			pageCopy.Items[i].Key = ""
+		}
+		res = &pageCopy
+	}
 	c.JSON(http.StatusOK, gin.H{"data": res})
 }
 
@@ -589,12 +627,18 @@ func updateChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, fmt.Errorf("密钥 ID 无效"))
 		return
 	}
-	var in channelAPIKeyUpdateInput
+	var in struct {
+		channelAPIKeyUpdateInput
+		NativeImpact *downstream.NativeKeyImpactConfirmation `json:"native_impact"`
+	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	res, err := d.ChannelSvc.UpdateAPIKey(c.Request.Context(), id, keyID, connector.APIKeyUpdateRequest(in))
+	if !validateNativeKeyMutation(c, d, id, keyID, in.NativeImpact) {
+		return
+	}
+	res, err := d.ChannelSvc.UpdateAPIKey(c.Request.Context(), id, keyID, in.channelAPIKeyUpdateInput)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
@@ -613,11 +657,106 @@ func deleteChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, fmt.Errorf("密钥 ID 无效"))
 		return
 	}
+	var confirmation *downstream.NativeKeyImpactConfirmation
+	if p := authz.FromContext(c); p != nil && p.NativeProvider == "newapi" && nativeDownstreamEnabled(d.DownstreamSvc) {
+		var in struct {
+			NativeImpact *downstream.NativeKeyImpactConfirmation `json:"native_impact"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&in) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			fail(c, http.StatusBadRequest, fmt.Errorf("请先检查密钥的渠道影响"))
+			return
+		}
+		confirmation = in.NativeImpact
+	}
+	if !validateNativeKeyMutation(c, d, id, keyID, confirmation) {
+		return
+	}
 	if err := d.ChannelSvc.DeleteAPIKey(c.Request.Context(), id, keyID); err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type nativeAPIKeyImpactService interface {
+	NativeAPIKeyImpact(context.Context, uint, int64) (*downstream.NativeKeyImpact, error)
+	ValidateNativeAPIKeyImpact(context.Context, uint, int64, downstream.NativeKeyImpactConfirmation) error
+}
+
+func nativeKeyImpactPermission(c *gin.Context, write bool) bool {
+	p := authz.FromContext(c)
+	if p == nil || p.NativeProvider != "newapi" || !p.NewAPIChannelRead || !p.Can(authz.PermDownstreamRead) || !p.Can(authz.PermChannelsCredentialsWrite) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "密钥影响检查需要渠道读取、下游读取和密钥管理权限"})
+		return false
+	}
+	if !p.IsSuperAdmin && !p.AllChannels {
+		nativeScopeRequired(c)
+		return false
+	}
+	if write && !p.NativeVerified {
+		c.AbortWithStatus(http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func nativeChannelAPIKeyImpact(c *gin.Context, d *Deps) {
+	p := authz.FromContext(c)
+	if p == nil || p.NativeProvider != "newapi" {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	id, err := uintParam(c, "id")
+	keyID, keyErr := int64Param(c, "key_id")
+	if err != nil || keyErr != nil || id == 0 || keyID <= 0 || c.Request.URL.RawQuery != "" {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	if !nativeDownstreamEnabled(d.DownstreamSvc) {
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{"native": false}})
+		return
+	}
+	if !nativeKeyImpactPermission(c, false) {
+		return
+	}
+	local, ok := d.DownstreamSvc.(nativeAPIKeyImpactService)
+	if !ok {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	view, err := local.NativeAPIKeyImpact(c.Request.Context(), id, keyID)
+	if err != nil {
+		fail(c, http.StatusConflict, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": view})
+}
+
+func validateNativeKeyMutation(c *gin.Context, d *Deps, id uint, keyID int64, confirmation *downstream.NativeKeyImpactConfirmation) bool {
+	p := authz.FromContext(c)
+	if p == nil || p.NativeProvider != "newapi" || !nativeDownstreamEnabled(d.DownstreamSvc) {
+		return true
+	}
+	if !nativeKeyImpactPermission(c, true) {
+		return false
+	}
+	if confirmation == nil {
+		fail(c, http.StatusConflict, fmt.Errorf("请先检查密钥的渠道影响"))
+		return false
+	}
+	local, ok := d.DownstreamSvc.(nativeAPIKeyImpactService)
+	if !ok {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return false
+	}
+	if err := local.ValidateNativeAPIKeyImpact(c.Request.Context(), id, keyID, *confirmation); err != nil {
+		fail(c, http.StatusConflict, err)
+		return false
+	}
+	return true
 }
 
 func revealChannelAPIKey(c *gin.Context, d *Deps) {

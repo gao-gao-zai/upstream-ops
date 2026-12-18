@@ -14,9 +14,10 @@ import {
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { apiFetch } from "@/lib/api"
+import { apiFetch, notifyUnauthorized } from "@/lib/api"
 import type { DomainEvent, DomainEventPage, EventSeverity } from "@/lib/api-types"
 import { dateTime, relativeTime } from "@/lib/format"
+import { nativeFetch } from "@/lib/native-auth"
 import { cn } from "@/lib/utils"
 
 const severityText: Record<EventSeverity, string> = {
@@ -72,12 +73,13 @@ export default function EventsPage() {
     if (!live) return
     const controller = new AbortController()
     const headers = new Headers({ Accept: "text/event-stream" })
-    fetch("/api/events/stream", {
+    nativeFetch(`${import.meta.env.BASE_URL}api/events/stream`, {
       headers,
       signal: controller.signal,
       credentials: "same-origin",
     })
       .then(async (response) => {
+        if (response.status === 401) notifyUnauthorized()
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
         const reader = response.body.getReader()
         const decoder = new TextDecoder()

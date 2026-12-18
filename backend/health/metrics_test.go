@@ -2,11 +2,23 @@ package health
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func int64Ptr(value int64) *int64        { return &value }
@@ -40,6 +52,595 @@ func TestSummarizeCalculatesPercentilesAndWilsonBound(t *testing.T) {
 	if got.OutputTPSP50 == nil || *got.OutputTPSP50 != 20 {
 		t.Fatalf("TPS P50 = %v, want 20", got.OutputTPSP50)
 	}
+}
+
+type nativePassiveHealthSource struct{ channels []downstream.RemoteChannel }
+
+func (nativePassiveHealthSource) NativeDataEnabled() bool { return true }
+
+func (nativePassiveHealthSource) Get() (*storage.Downstream, error) {
+	return &storage.Downstream{ID: 1, Enabled: true}, nil
+}
+func (f nativePassiveHealthSource) ListChannels(context.Context) ([]downstream.RemoteChannel, error) {
+	if f.channels != nil {
+		return f.channels, nil
+	}
+	return []downstream.RemoteChannel{{ID: 10, Name: "native", Status: 1, Binding: &storage.DownstreamKeyBinding{UpstreamChannelID: 7, UpstreamKeyID: 8}}}, nil
+}
+func (nativePassiveHealthSource) HealthLogs(context.Context, time.Time, time.Time) ([]downstream.HealthLog, error) {
+	return nil, assert.AnError
+}
+func TestNativePassiveHealthReplayAndTextMetrics(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "passive.db")})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, storage.AutoMigrate(db))
+	upstream := &fakeHealthUpstream{}
+	svc := NewService(storage.NewHealth(db), nativePassiveHealthSource{channels: []downstream.RemoteChannel{{ID: 10, Name: "unassociated native", Status: 1}, {ID: 11, Name: "disabled native", Status: 2}, {ID: 12, Name: "multi key native", Status: 1, Binding: &storage.DownstreamKeyBinding{UpstreamChannelID: 7, UpstreamKeyID: 0}}}}, upstream, nil)
+	require.NoError(t, svc.SyncTargets(t.Context()))
+	var targets []storage.HealthTarget
+	require.NoError(t, db.Order("downstream_channel_id ASC").Find(&targets).Error)
+	require.Len(t, targets, 3)
+	assert.True(t, targets[0].Enabled, "native passive health needs no supplier binding")
+	assert.False(t, targets[1].Enabled)
+	assert.True(t, targets[2].Enabled)
+	assert.Zero(t, targets[2].UpstreamKeyID, "multiple keys cannot select an arbitrary supplier key")
+	now := time.Now()
+	gen, total := int64(1000), int64(2000)
+	logs := []downstream.HealthLog{
+		{ID: 1, Type: 2, ChannelID: 10, CreatedAt: now, HealthOutcome: "success", CompletionTokens: 20, PromptTokens: 10, GenerationMS: &gen, TotalLatencyMS: &total, TextMetrics: true},
+		{ID: 2, Type: 2, ChannelID: 10, CreatedAt: now, HealthOutcome: "failure", StatusCode: 500, ErrorClass: "upstream_5xx"},
+		{ID: 3, Type: 5, ChannelID: 10, CreatedAt: now, HealthOutcome: "ignored", StatusCode: 403},
+		{ID: 4, Type: 2, ChannelID: 10, CreatedAt: now, HealthOutcome: "unknown"},
+		{ID: 5, Type: 2, ChannelID: 10, CreatedAt: now, HealthOutcome: "success", CompletionTokens: 20, PromptTokens: 10, TotalLatencyMS: &total, TextMetrics: false},
+	}
+	require.NoError(t, svc.IngestNativeLogs(context.Background(), logs))
+	require.NoError(t, svc.IngestNativeLogs(context.Background(), logs))
+	var rows []storage.HealthObservation
+	require.NoError(t, db.Order("source_record_id ASC").Find(&rows).Error)
+	require.Len(t, rows, 5)
+	assert.True(t, rows[0].Success)
+	require.NotNil(t, rows[0].OutputTPS)
+	assert.EqualValues(t, 20, *rows[0].OutputTPS)
+	assert.False(t, rows[0].OutputTPSEstimated)
+	assert.False(t, rows[1].Success, "a billed stream may fail")
+	assert.Equal(t, "health_ignored_failure", rows[2].FailureOrigin)
+	assert.Equal(t, "unknown_outcome", rows[3].FailureOrigin)
+	assert.Nil(t, rows[4].OutputTPS, "media must not use text TPS")
+	usage, probes := upstream.counts()
+	assert.Zero(t, usage)
+	assert.Zero(t, probes, "event arrival must not trigger supplier calls")
+}
+
+type passiveCollectionSource struct {
+	nativePassiveHealthSource
+	logs []downstream.HealthLog
+}
+
+func (f passiveCollectionSource) HealthLogs(context.Context, time.Time, time.Time) ([]downstream.HealthLog, error) {
+	return f.logs, nil
+}
+
+type completingHealthProbe struct {
+	fakeHealthUpstream
+	now *time.Time
+}
+
+type gatedHealthProbe struct {
+	fakeHealthUpstream
+	started chan struct{}
+	release chan struct{}
+}
+
+func (f *gatedHealthProbe) ProbeAPIKey(ctx context.Context, _ uint, _ int64, _ connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	close(f.started)
+	select {
+	case <-f.release:
+		return &connector.HealthProbeResult{Success: true, StartedAt: time.Now()}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestPassiveIngestionContinuesDuringProbe(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	source := passiveCollectionSource{nativePassiveHealthSource: nativePassiveHealthSource{channels: []downstream.RemoteChannel{{ID: 10, Name: "business", Status: 1}}}}
+	probe := &gatedHealthProbe{started: make(chan struct{}), release: make(chan struct{})}
+	svc := NewService(repo, source, probe, nil)
+	require.NoError(t, svc.SyncTargets(t.Context()))
+	targets, err := repo.ListTargets(false)
+	require.NoError(t, err)
+	settings, err := repo.Settings()
+	require.NoError(t, err)
+	plan := storage.HealthProbePlan{Enabled: true, Name: "explicit", UpstreamChannelID: 7, UpstreamKeyID: 8, Model: "fixture", APIFormat: connector.HealthProbeAPIFormatOpenAIChat}
+	createdPlan, err := repo.CreateProbePlan(plan)
+	require.NoError(t, err)
+	plan = *createdPlan
+	require.NoError(t, repo.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{ID: targets[0].ID, Enabled: true, ProbePlanID: &plan.ID}}))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	collected := make(chan error, 1)
+	go func() { collected <- svc.CollectNow(ctx) }()
+	select {
+	case <-probe.started:
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	}
+	ingested := make(chan error, 1)
+	go func() {
+		ingested <- svc.IngestNativeLogs(ctx, []downstream.HealthLog{{ID: 1, Type: 2, ChannelID: 10, CreatedAt: time.Now(), HealthOutcome: "success"}})
+	}()
+	select {
+	case err := <-ingested:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("supplier probe blocked passive traffic ingestion")
+	}
+	close(probe.release)
+	require.NoError(t, <-collected)
+	rows, err := repo.Observations([]uint{targets[0].ID}, time.Now().Add(-time.Minute), time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.Len(t, filterSource(rows, "downstream"), 1)
+}
+
+func (f *completingHealthProbe) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	// Simulate queuing and a long probe without sleeping or calling a supplier.
+	started := f.now.Add(2 * time.Second)
+	*f.now = f.now.Add(32 * time.Second)
+	return &connector.HealthProbeResult{StartedAt: started, Success: true, StatusCode: 200}, nil
+}
+
+type healthEventRecorder struct{ events []eventbus.Event }
+
+func (r *healthEventRecorder) Publish(_ context.Context, e eventbus.Event) error {
+	r.events = append(r.events, e)
+	return nil
+}
+
+func TestPassiveHealthDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var db *gorm.DB
+			var err error
+			if dialect == "sqlite" {
+				db, err = storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "health.db")})
+			} else {
+				dsn := os.Getenv("TEST_HEALTH_" + strings.ToUpper(dialect) + "_DSN")
+				if dsn == "" {
+					t.Skip("isolated health test database not configured")
+				}
+				driver := mysql.Open(dsn)
+				if dialect == "postgres" {
+					driver = postgres.Open(dsn)
+				}
+				db, err = gorm.Open(driver, &gorm.Config{})
+			}
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			} else {
+				nameQuery := "SELECT DATABASE()"
+				if dialect == "postgres" {
+					nameQuery = "SELECT current_database()"
+				}
+				var name string
+				require.NoError(t, db.Raw(nameQuery).Scan(&name).Error)
+				require.Equal(t, "health_ops_test", name, "only disposable databases are permitted")
+			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("health storage: %s %s", dialect, version)
+			tables := []any{&storage.HealthSettings{}, &storage.HealthTarget{}, &storage.HealthProbePlan{}, &storage.HealthProbeKey{}, &storage.HealthProbeKeyAssignment{}, &storage.Channel{}, &storage.HealthObservation{}, &storage.HealthSnapshot{}, &storage.HealthStateTransition{}, &storage.HealthProbeUsageRecord{}}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table), "use a fresh isolated test database")
+			}
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(tables...))
+			}
+			repo := storage.NewHealth(db)
+			now := time.Date(2026, 10, 20, 8, 30, 30, 0, time.UTC)
+			upstream := &fakeHealthUpstream{}
+			source := passiveCollectionSource{nativePassiveHealthSource: nativePassiveHealthSource{channels: []downstream.RemoteChannel{{ID: 10, Name: "unbound legacy", Status: 1, Groups: []string{"free", "retired"}}}}}
+			svc := NewService(repo, source, upstream, nil)
+			svc.clock = func() time.Time { return now }
+			require.NoError(t, svc.SyncTargets(t.Context()))
+			targets, err := repo.ListTargets(false)
+			require.NoError(t, err)
+			require.Len(t, targets, 1)
+			target := targets[0]
+			// Preserve the operator's switch, even after another inventory sync.
+			require.NoError(t, repo.UpdateTargets([]storage.HealthTargetUpdate{{ID: target.ID, Enabled: false}}))
+			require.NoError(t, svc.SyncTargets(t.Context()))
+			logs := []downstream.HealthLog{
+				{ID: 1, Type: 2, ChannelID: 10, GroupName: "free", CreatedAt: now.Add(-3 * time.Second), HealthOutcome: "success", TotalLatencyMS: int64Ptr(1200)},
+				{ID: 2, Type: 2, ChannelID: 10, GroupName: "free", CreatedAt: now.Add(-3 * time.Second), HealthOutcome: "failure", StatusCode: 500},
+				{ID: 3, Type: 2, ChannelID: 10, GroupName: "free", CreatedAt: now.Add(-time.Second), HealthOutcome: "unknown"},
+				{ID: 4, Type: 5, ChannelID: 10, GroupName: "free", CreatedAt: now.Add(-time.Second), HealthOutcome: "ignored", StatusCode: 403},
+				{ID: 6, Type: 2, ChannelID: 10, GroupName: "free", CreatedAt: now.Add(-time.Second), HealthOutcome: "ignored"},
+			}
+			for range 2 {
+				require.NoError(t, svc.IngestNativeLogs(t.Context(), logs))
+			}
+			source.logs = logs
+			svc.downstream = source
+			require.NoError(t, svc.CollectNow(t.Context()), "scheduled log polling must also include disabled targets")
+			overview, err := svc.Overview(now.Add(-time.Hour), now)
+			require.NoError(t, err)
+			require.Len(t, overview.Channels, 1)
+			channel := overview.Channels[0]
+			assert.False(t, channel.Target.Enabled)
+			assert.Equal(t, storage.HealthStateManualOff, channel.State)
+			assert.Zero(t, channel.Target.UpstreamChannelID, "real statistics need no upstream account")
+			assert.Equal(t, 5, channel.RequestMetrics.RequestCount, "event replay and polling do not duplicate traffic")
+			assert.Equal(t, 1, channel.RequestMetrics.SuccessCount)
+			assert.Equal(t, 2, channel.RequestMetrics.FailureCount, "health filtering must not erase a known business/client failure")
+			assert.Equal(t, 1, channel.RequestMetrics.UnknownCount)
+			assert.Equal(t, 1, channel.RequestMetrics.IgnoredErrorCount)
+			require.NotNil(t, channel.RequestMetrics.Availability)
+			assert.Equal(t, 1.0/3, *channel.RequestMetrics.Availability)
+			require.NotNil(t, channel.RequestMetrics.LatencyP50MS)
+			assert.EqualValues(t, 1200, *channel.RequestMetrics.LatencyP50MS)
+			assert.Equal(t, 5, overview.Summary.RequestCount)
+			assert.Equal(t, 1, overview.Summary.UnknownCount)
+			assert.Equal(t, 5, overview.Groups[0].RequestMetrics.RequestCount)
+			require.Len(t, overview.TotalAvailabilityTrend, 1)
+			assert.Equal(t, 1.0/3, *overview.TotalAvailabilityTrend[0].Availability)
+			usage, probes := upstream.counts()
+			assert.Zero(t, usage)
+			assert.Zero(t, probes, "passive traffic never re-enables probes")
+			latest, err := repo.LatestObservationTimes([]uint{target.ID})
+			require.NoError(t, err)
+			require.NotNil(t, latest[target.ID].Downstream)
+			assert.WithinDuration(t, now.Add(-3*time.Second), *latest[target.ID].Downstream, time.Millisecond, "unknown/ignored arrivals must not keep health evidence fresh")
+
+			// Bounded historical replay leaves the live cursor and manual switch intact.
+			before, err := repo.FindTarget(target.ID)
+			require.NoError(t, err)
+			old := now.Add(-72 * time.Hour)
+			require.NoError(t, repo.SaveObservation(&storage.HealthObservation{TargetID: target.ID, Source: "downstream", SourceRecordID: "5", DownstreamChannelID: 10, StartedAt: old, CollectedAt: old, Success: true, ReconcileStatus: "complete", OutputTPS: float64Ptr(80)}))
+			source.logs = []downstream.HealthLog{{ID: 5, Type: 2, ChannelID: 10, GroupName: "free", CreatedAt: old, HealthOutcome: "unknown"}}
+			svc.downstream = source
+			for range 2 {
+				_, complete, err := svc.BackfillPassiveRange(t.Context(), old.Add(-time.Minute), old.Add(time.Minute))
+				require.NoError(t, err)
+				require.True(t, complete)
+			}
+			after, err := repo.FindTarget(target.ID)
+			require.NoError(t, err)
+			assert.Equal(t, before.LastCollectedAt, after.LastCollectedAt)
+			assert.False(t, after.Enabled)
+			oldOverview, err := svc.Overview(old.Add(-time.Minute), old.Add(time.Minute))
+			require.NoError(t, err)
+			assert.Equal(t, 1, oldOverview.Summary.RequestCount)
+			assert.Equal(t, 1, oldOverview.Summary.UnknownCount)
+			assert.Nil(t, oldOverview.Summary.Availability, "unknown history cannot become a fabricated success")
+			assert.Nil(t, oldOverview.Channels[0].RequestMetrics.OutputTPSP50, "discard throughput derived from an unverified historical success")
+
+			// A queued probe must enter this round's snapshot using its completion.
+			plan := storage.HealthProbePlan{Enabled: true, Name: "preserved", UpstreamChannelID: 7, UpstreamKeyID: 8, Model: "fixture", APIFormat: connector.HealthProbeAPIFormatOpenAIChat}
+			require.NoError(t, db.Create(&plan).Error)
+			settings, err := repo.Settings()
+			require.NoError(t, err)
+			require.NoError(t, repo.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{ID: target.ID, Enabled: true, ProbePlanID: &plan.ID}}))
+			now = now.Add(600 * time.Second)
+			source.logs = nil
+			svc.downstream = source
+			svc.upstream = &completingHealthProbe{now: &now}
+			require.NoError(t, svc.CollectNow(t.Context()))
+			snapshots, err := repo.ListSnapshots()
+			require.NoError(t, err)
+			require.Len(t, snapshots, 1)
+			assert.Equal(t, storage.HealthStateHealthy, snapshots[0].State)
+			require.NotNil(t, snapshots[0].ObservedAt)
+			assert.WithinDuration(t, now, *snapshots[0].ObservedAt, time.Millisecond)
+			assert.WithinDuration(t, now, snapshots[0].EvaluatedAt, time.Millisecond)
+			plans, err := repo.ListProbePlans()
+			require.NoError(t, err)
+			require.Len(t, plans, 1)
+			assert.Equal(t, "preserved", plans[0].Name)
+			assert.True(t, plans[0].Enabled)
+
+			// The normal interval may reach the expiry deadline, but the actual
+			// dispatch must reserve polling + queue/timeout budget and use EDF.
+			targets, err = repo.ListTargets(false)
+			require.NoError(t, err)
+			targets, err = svc.applyProbePlans(targets)
+			require.NoError(t, err)
+			settings.BackfillIntervalHealthySeconds = 300
+			due, err := svc.dueBackfillTargets(t.Context(), targets, now.Add(209*time.Second), *settings)
+			require.NoError(t, err)
+			assert.Empty(t, due)
+			due, err = svc.dueBackfillTargets(t.Context(), targets, now.Add(210*time.Second), *settings)
+			require.NoError(t, err)
+			require.Len(t, due, 1, "refresh before 300-second expiry, including 30-second polling and timeout")
+			urgent := storage.HealthTarget{DownstreamID: 1, DownstreamChannelID: 20, Name: "earlier deadline", RemoteStatus: 1, Enabled: true, LastSeenAt: now, UpstreamChannelID: 7, UpstreamKeyID: 9, AutoBackfillEnabled: true, BackfillModel: "fixture", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat}
+			require.NoError(t, db.Create(&urgent).Error)
+			_, err = repo.UpsertObservations([]storage.HealthObservation{{TargetID: urgent.ID, Source: "upstream", SourceRecordID: "prior", Success: true, StartedAt: now.Add(-290 * time.Second), CollectedAt: now.Add(-290 * time.Second), MatchConfidence: "active_probe"}})
+			require.NoError(t, err)
+			targets, err = repo.ListTargets(false)
+			require.NoError(t, err)
+			targets, err = svc.applyProbePlans(targets)
+			require.NoError(t, err)
+			due, err = svc.dueBackfillTargets(t.Context(), targets, now.Add(215*time.Second), *settings)
+			require.NoError(t, err)
+			require.Len(t, due, 2)
+			assert.Equal(t, urgent.ID, due[0].ID, "deadline priority takes precedence over target ID")
+			assert.Equal(t, target.ID, due[1].ID)
+
+			// Persist expiry/recovery across readers without a schema change.
+			faultAt := now.Add(time.Second)
+			_, err = repo.SaveSnapshot(&storage.HealthSnapshot{TargetID: target.ID, State: storage.HealthStateOpen, StateSince: faultAt, EvaluatedAt: faultAt, WindowStart: faultAt.Add(-300 * time.Second), WindowEnd: faultAt, Reason: "confirmed fault"})
+			require.NoError(t, err)
+			recorder := &healthEventRecorder{}
+			svc.SetEventPublisher(recorder)
+			now = now.Add(400 * time.Second)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			require.Len(t, recorder.events, 1)
+			assert.Equal(t, "health.channel.state_changed", recorder.events[0].Type)
+			// Keep the snapshot unknown throughout. The worker must check the
+			// actual plan, not the plan cached at the original transition.
+			now = now.Add(599 * time.Second)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			require.Len(t, recorder.events, 1)
+			require.NoError(t, db.Model(&plan).Update("enabled", false).Error)
+			now = now.Add(time.Second)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			require.Len(t, recorder.events, 1)
+			require.NoError(t, db.Model(&plan).Update("enabled", true).Error)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			// Unbinding and rebinding the same plan between worker rounds
+			// must not inherit an expired or nearly expired timer.
+			now = now.Add(599 * time.Second)
+			require.NoError(t, svc.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{ID: target.ID, Enabled: true}}))
+			require.NoError(t, svc.UpdateSettings(*settings, []storage.HealthTargetSettingsUpdate{{ID: target.ID, Enabled: true, ProbePlanID: &plan.ID}}))
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			now = now.Add(599 * time.Second)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			require.Len(t, recorder.events, 1)
+			now = now.Add(time.Second)
+			for range 2 {
+				require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			}
+			require.Len(t, recorder.events, 2)
+			require.Equal(t, "health.channel.probe_missing", recorder.events[1].Type)
+			require.NoError(t, db.Model(&plan).Update("enabled", false).Error)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			require.Len(t, recorder.events, 3)
+			assert.Equal(t, "health.channel.probe_resumed", recorder.events[2].Type)
+			require.NoError(t, db.Model(&plan).Update("enabled", true).Error)
+			snapshots, err = repo.ListSnapshots()
+			require.NoError(t, err)
+			var expired storage.HealthSnapshot
+			for _, snapshot := range snapshots {
+				if snapshot.TargetID == target.ID {
+					expired = snapshot
+				}
+			}
+			assert.Equal(t, storage.HealthStateUnknown, expired.State)
+			assert.Equal(t, storage.HealthStateOpen, RecoveryBaseline(&expired).State)
+			_, err = repo.UpsertObservations([]storage.HealthObservation{{TargetID: target.ID, Source: "upstream", SourceRecordID: "after-expiry", Success: true, StartedAt: now.Add(-time.Second), CollectedAt: now, MatchConfidence: "active_probe"}})
+			require.NoError(t, err)
+			require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			snapshots, err = repo.ListSnapshots()
+			require.NoError(t, err)
+			for _, snapshot := range snapshots {
+				if snapshot.TargetID == target.ID {
+					assert.Equal(t, storage.HealthStateOpen, snapshot.State, "one success must not bypass the retained recovery threshold")
+				}
+			}
+			require.Equal(t, "等待连续成功探测", recorder.events[len(recorder.events)-1].Data["reason"])
+			beforeFault := len(recorder.events)
+			for i := range 6 {
+				now = now.Add(time.Second)
+				require.NoError(t, repo.SaveObservation(&storage.HealthObservation{TargetID: target.ID, Source: "downstream", SourceRecordID: fmt.Sprintf("fault-%d", i), StartedAt: now, CollectedAt: now, StatusCode: 503, FailureOrigin: "upstream"}))
+			}
+			for range 2 {
+				require.NoError(t, svc.refreshSnapshots(t.Context(), now, target.ID))
+			}
+			require.Len(t, recorder.events, beforeFault+1)
+			assert.Equal(t, "health.channel.fault_confirmed", recorder.events[beforeFault].Type)
+			assert.Equal(t, "连续请求失败达到故障阈值", recorder.events[beforeFault].Data["reason"])
+			now = now.Add(5 * time.Second)
+			// A1 reads are isolated by both gateway namespace and historical
+			// account ownership, and must not normalize settings by writing.
+			foreign := storage.HealthTarget{DownstreamID: 2, DownstreamChannelID: 10, Name: "foreign same number", LastSeenAt: now}
+			require.NoError(t, db.Create(&foreign).Error)
+			_, err = repo.UpsertObservations([]storage.HealthObservation{
+				{TargetID: target.ID, Source: "downstream", SourceRecordID: "ops-local", DownstreamChannelID: 10, UpstreamChannelID: 0, Success: true, StartedAt: now, CollectedAt: now},
+				{TargetID: target.ID, Source: "downstream", SourceRecordID: "ops-hidden-account", DownstreamChannelID: 10, UpstreamChannelID: 8, Success: false, StartedAt: now, CollectedAt: now},
+				{TargetID: foreign.ID, Source: "downstream", SourceRecordID: "ops-foreign", DownstreamChannelID: 10, Success: false, StartedAt: now, CollectedAt: now},
+			})
+			require.NoError(t, err)
+			require.NoError(t, db.Model(&storage.HealthTarget{}).Where("id = ?", target.ID).Update("upstream_channel_id", 0).Error)
+			require.NoError(t, db.Model(&storage.HealthSettings{}).Where("id = ?", 1).Update("thresholds_json", "").Error)
+			var beforeRead storage.HealthSettings
+			require.NoError(t, db.First(&beforeRead, 1).Error)
+			for range 2 {
+				read, err := svc.OpsChannels(t.Context(), storage.NativeReadScope{DownstreamID: 1, GatewayIDs: []int64{10}, UpstreamIDs: []uint{7}}, now.Add(-time.Second), now.Add(time.Second))
+				require.NoError(t, err)
+				require.Len(t, read.Channels, 1)
+				assert.False(t, read.ScanCapped)
+				assert.Equal(t, storage.HealthStateUnknown, read.Channels[0].State, "persisted snapshot lacks account history")
+				assert.Equal(t, 1, read.Channels[0].RequestMetrics.RequestCount)
+				assert.Equal(t, 1, read.Channels[0].RequestMetrics.SuccessCount)
+			}
+			var afterRead storage.HealthSettings
+			require.NoError(t, db.First(&afterRead, 1).Error)
+			assert.Equal(t, beforeRead, afterRead, "read normalization must not persist")
+			read, err := svc.OpsChannels(t.Context(), storage.NativeReadScope{DownstreamID: 1, GatewayIDs: []int64{10}, AllUpstreams: true}, now.Add(-time.Second), now.Add(time.Second))
+			require.NoError(t, err)
+			require.Len(t, read.Channels, 1)
+			assert.Equal(t, 2, read.Channels[0].RequestMetrics.RequestCount)
+			assert.Equal(t, storage.HealthStateOpen, read.Channels[0].State)
+			require.NoError(t, db.Delete(&storage.HealthSettings{}, 1).Error)
+			_, err = svc.OpsChannels(t.Context(), storage.NativeReadScope{DownstreamID: 1, GatewayIDs: []int64{10}, AllUpstreams: true}, now.Add(-time.Second), now.Add(time.Second))
+			require.NoError(t, err)
+			var settingsRows int64
+			require.NoError(t, db.Model(&storage.HealthSettings{}).Count(&settingsRows).Error)
+			assert.Zero(t, settingsRows, "read must not initialize missing settings")
+		})
+	}
+}
+
+func TestLatencyNeedsEnoughSlowSamplesAndContinuousEvidence(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.EvaluationWindowSeconds = 600
+	policy.Degraded.TTFTEnterMS = 20000
+	target := storage.HealthTarget{ID: 1, Enabled: true, RemoteStatus: 1}
+	prior := storage.HealthSnapshot{State: storage.HealthStateHealthy, StateSince: now.Add(-time.Hour)}
+	var rows []storage.HealthObservation
+	// A single outlier among successful probes must not downgrade the target.
+	for _, ms := range []int64{6730, 5987, 7374, 26575, 6723} {
+		rows = append(rows, storage.HealthObservation{Source: "upstream", MatchConfidence: "active_probe", StartedAt: now, CollectedAt: now, Success: true, FirstTokenMS: int64Ptr(ms)})
+	}
+	eval := func(prev *storage.HealthSnapshot, seconds int) storage.HealthSnapshot {
+		at := now.Add(time.Duration(seconds) * time.Second)
+		return evaluateTargetWithPolicy(target, rows, prev, at.Add(-10*time.Minute), at, policy)
+	}
+	got := eval(&prior, 0)
+	assert.Empty(t, got.PendingState)
+	assert.Equal(t, storage.HealthStateHealthy, got.State)
+	rows[0].FirstTokenMS = int64Ptr(20000)
+	rows[1].FirstTokenMS = nil
+	assert.Empty(t, eval(&prior, 0).PendingState)
+	rows[1].FirstTokenMS = int64Ptr(200)
+	assert.Equal(t, storage.HealthStateUnknown, eval(nil, 0).State)
+	pending := eval(&prior, 0)
+	require.Equal(t, storage.HealthStateDegraded, pending.PendingState)
+	assert.Equal(t, storage.HealthStateHealthy, eval(&pending, 119).State)
+	degraded := eval(&pending, 120)
+	assert.Equal(t, storage.HealthStateDegraded, degraded.State)
+	assert.Equal(t, "首字延迟 P95 达到降级阈值", degraded.Reason)
+	rows[0].FirstTokenMS = int64Ptr(500)
+	cleared := eval(&pending, 60)
+	assert.Empty(t, cleared.PendingState)
+	rows[0].FirstTokenMS = int64Ptr(21000)
+	assert.Equal(t, storage.HealthStateHealthy, eval(&cleared, 121).State)
+	policy.Degraded.EnterForSeconds = 180
+	assert.Equal(t, storage.HealthStateHealthy, eval(&pending, 120).State)
+}
+
+func TestSparseSlowProbeSeries(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.EvaluationWindowSeconds = 600
+	policy.Degraded.TTFTEnterMS = 20000
+	plan := uint(7)
+	target := storage.HealthTarget{ID: 1, Enabled: true, RemoteStatus: 1, ProbePlanID: &plan}
+	prior := storage.HealthSnapshot{State: storage.HealthStateHealthy, StateSince: now.Add(-time.Hour)}
+	var rows []storage.HealthObservation
+	for i := range 3 {
+		at := now.Add(time.Duration(i-2) * 180 * time.Second)
+		rows = append(rows, storage.HealthObservation{Source: "upstream", Success: true, MatchConfidence: "active_probe", ProbePlanID: &plan, StartedAt: at, CollectedAt: at, FirstTokenMS: int64Ptr(25000)})
+	}
+	for _, mixed := range []bool{false, true} {
+		if mixed {
+			rows = append(rows, storage.HealthObservation{Source: "downstream", StartedAt: now, Success: true})
+		}
+		eval := func(previous *storage.HealthSnapshot, sec int) storage.HealthSnapshot {
+			at := now.Add(time.Duration(sec) * time.Second)
+			return evaluateTargetWithPolicy(target, rows, previous, at.Add(-10*time.Minute), at, policy)
+		}
+		pending := eval(&prior, 0)
+		require.Equal(t, storage.HealthStateDegraded, pending.PendingState)
+		assert.Equal(t, storage.HealthStateHealthy, eval(&pending, 119).State)
+		got := eval(&pending, 120)
+		assert.Equal(t, storage.HealthStateDegraded, got.State)
+		assert.Equal(t, "主动探测连续首字延迟过高", got.Reason)
+		disabled, _ := evaluateTargetWithEvidence(target, rows, &pending, now.Add(-8*time.Minute), now.Add(120*time.Second), policy, false)
+		assert.Empty(t, disabled.PendingState)
+		assert.Equal(t, storage.HealthStateHealthy, disabled.State)
+		target.ProbePlanID = nil
+		assert.Empty(t, eval(&prior, 0).PendingState)
+		target.ProbePlanID = &plan
+		other := uint(8)
+		rows[0].ProbePlanID = &other
+		assert.Empty(t, eval(&prior, 0).PendingState)
+		rows[0].ProbePlanID = &plan
+		rows[1].Success = false
+		assert.False(t, slowProbeSeries(rows[:3], &plan, now.Add(-300*time.Second), 20000))
+		rows[1].Success = true
+		rows[1].CollectedAt = now
+		assert.False(t, slowProbeSeries(rows[:3], &plan, now.Add(-300*time.Second), 20000))
+		rows[1].CollectedAt = rows[1].StartedAt
+		rows[1].FirstTokenMS = int64Ptr(1000)
+		assert.Empty(t, eval(&pending, 120).PendingState)
+		rows[1].FirstTokenMS = int64Ptr(25000)
+	}
+}
+
+func TestPassiveExpiryAndFailureReplay(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.EvaluationWindowSeconds = 600
+	require.Equal(t, 300, policy.Unknown.StaleAfterSeconds)
+	policy.Degraded.EnterForSeconds = 120
+	policy.ObservationFilter.IgnoredStatusCodes = []int{400, 401, 403}
+	policy.Open.ConsecutiveFailures = 6
+	target := storage.HealthTarget{ID: 1, Enabled: true, RemoteStatus: 1}
+	prior := storage.HealthSnapshot{State: storage.HealthStateHealthy, StateSince: now.Add(-time.Hour)}
+	// A five-minute passive request takes ten seconds to reach the monitor.
+	rows := []storage.HealthObservation{{Source: "downstream", StartedAt: now.Add(-310 * time.Second), Success: true}}
+	got := evaluateTargetWithPolicy(target, rows, &prior, now.Add(-10*time.Minute), now, policy)
+	assert.Equal(t, storage.HealthStateHealthy, got.State)
+	require.NotNil(t, got.ObservedAt)
+	assert.Equal(t, rows[0].StartedAt, *got.ObservedAt)
+	target.StaleAfterSecondsOverride = &policy.Unknown.StaleAfterSeconds
+	assert.Equal(t, storage.HealthStateUnknown, evaluateTargetWithPolicy(target, rows, &prior, now.Add(-10*time.Minute), now, policy).State)
+	target.StaleAfterSecondsOverride = nil
+	rows[0].StartedAt = now.Add(-601 * time.Second)
+	assert.Equal(t, storage.HealthStateUnknown, evaluateTargetWithPolicy(target, rows, &prior, now.Add(-10*time.Minute), now, policy).State)
+	// Four requests, two failed attempts each. No first-token measurements.
+	rows = nil
+	for i, status := range []int{429, 503, 429, 503, 429, 503, 429, 503} {
+		rows = append(rows, storage.HealthObservation{Source: "downstream", StartedAt: now.Add(time.Duration(i/2-63) * time.Second), StatusCode: status, FailureOrigin: "upstream"})
+	}
+	prior.State = storage.HealthStateUnknown
+	got = evaluateTargetWithPolicy(target, rows, &prior, now.Add(-10*time.Minute), now, policy)
+	assert.Equal(t, storage.HealthStateOpen, got.State)
+	assert.Equal(t, 8, got.FailureCount)
+	assert.Equal(t, "连续请求失败达到故障阈值", got.Reason)
+}
+
+func TestHealthFailureConfirmationAndExpiry(t *testing.T) {
+	now := time.Now().UTC()
+	policy := storage.DefaultHealthThresholdPolicy()
+	policy.Open.EnterForSeconds = 20
+	policy.Degraded.EnterForSeconds = 10
+	target := storage.HealthTarget{ID: 1, Enabled: true, RemoteStatus: 1}
+	previous := &storage.HealthSnapshot{State: storage.HealthStateHealthy, StateSince: now.Add(-time.Hour)}
+	rows := []storage.HealthObservation{{Source: "upstream", MatchConfidence: "active_probe", StatusCode: 500, StartedAt: now.Add(-time.Second), CollectedAt: now, Success: false}}
+	got := evaluateTargetWithPolicy(target, rows, previous, now.Add(-300*time.Second), now, policy)
+	assert.Equal(t, storage.HealthStateHealthy, got.State)
+	assert.Equal(t, storage.HealthStateDegraded, got.PendingState)
+	got = evaluateTargetWithPolicy(target, rows, &got, now.Add(-289*time.Second), now.Add(11*time.Second), policy)
+	assert.Equal(t, storage.HealthStateDegraded, got.State)
+	for _, state := range []storage.HealthState{storage.HealthStateHealthy, storage.HealthStateDegraded, storage.HealthStateOpen, storage.HealthStateHalfOpen} {
+		prior := &storage.HealthSnapshot{State: state, StateSince: now.Add(-time.Hour)}
+		expired := evaluateTargetWithPolicy(target, rows, prior, now.Add(time.Second), now.Add(301*time.Second), policy)
+		assert.Equal(t, storage.HealthStateUnknown, expired.State, "stale evidence must expire from %s", state)
+	}
+	groupState, _ := aggregateGroupState(&GroupOverview{EnabledChannelCount: 1, Healthy: 1}, rows, now, policy)
+	assert.Equal(t, storage.HealthStateDegraded, groupState, "a small failure count must not erase known group health")
+	// Retries are real evidence, but reaching the failure threshold must not be
+	// hidden behind a higher generic minimum-sample setting.
+	policy.Unknown.MinimumSamples = 20
+	policy.Open.EnterForSeconds = 0
+	rows = append(rows, rows[0], rows[0])
+	got = evaluateTargetWithPolicy(target, rows, previous, now.Add(-300*time.Second), now, policy)
+	assert.Equal(t, storage.HealthStateOpen, got.State)
+	rows = append(rows, storage.HealthObservation{Source: "upstream", MatchConfidence: "active_probe", Success: true, StartedAt: now, CollectedAt: now})
+	policy.Unknown.MinimumSamples = 1
+	got = evaluateTargetWithPolicy(target, rows, previous, now.Add(-300*time.Second), now, policy)
+	assert.Equal(t, storage.HealthStateHealthy, got.State, "successful retry must not create unknown")
 }
 
 func TestDueTargetsHonorsGlobalAndChannelPollingIntervals(t *testing.T) {
@@ -167,6 +768,104 @@ func TestOverviewAggregatesGroupsFromActualRequestGroup(t *testing.T) {
 	if other.Metrics.RequestCount != 1 || other.Metrics.SuccessCount != 1 ||
 		other.Metrics.Availability == nil || *other.Metrics.Availability != 1 {
 		t.Fatalf("Other metrics = %#v", other.Metrics)
+	}
+	if plus.State != storage.HealthStateHealthy || plus.Reason != "该分组近期实际请求表现正常" {
+		t.Fatalf("Plus state = %s (%s), want healthy from mixed actual requests", plus.State, plus.Reason)
+	}
+	if other.State != storage.HealthStateHealthy {
+		t.Fatalf("Other state = %s, want healthy", other.State)
+	}
+}
+
+func TestOverviewGroupStateUsesActualRequestsNotChannelHealth(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	if err := repo.SyncTargets(1, []storage.HealthTarget{
+		{
+			DownstreamChannelID: 10, Name: "shared-open", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus", "Other"}),
+		},
+		{
+			DownstreamChannelID: 20, Name: "plus-healthy", RemoteStatus: 1, Enabled: true,
+			DownstreamGroups: storage.EncodeHealthTargetGroups([]string{"Plus"}),
+		},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := repo.ListTargets(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetByChannel := make(map[int64]storage.HealthTarget, len(targets))
+	for _, target := range targets {
+		targetByChannel[target.DownstreamChannelID] = target
+	}
+	if _, err := repo.SaveSnapshot(&storage.HealthSnapshot{
+		TargetID: targetByChannel[10].ID, State: storage.HealthStateOpen,
+		Reason: "渠道探测失败", StateSince: now.Add(-time.Hour), EvaluatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.SaveSnapshot(&storage.HealthSnapshot{
+		TargetID: targetByChannel[20].ID, State: storage.HealthStateHealthy,
+		Reason: "渠道健康", StateSince: now.Add(-time.Hour), EvaluatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []storage.HealthObservation{
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "plus-success-1",
+			DownstreamChannelID: 10, DownstreamGroup: "Plus", Success: true,
+			StartedAt: now.Add(-2 * time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[20].ID, Source: "downstream", SourceRecordID: "plus-success-2",
+			DownstreamChannelID: 20, DownstreamGroup: "Plus", Success: true,
+			StartedAt: now.Add(-time.Minute), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "other-fail-1",
+			DownstreamChannelID: 10, DownstreamGroup: "Other", Success: false,
+			StartedAt: now.Add(-90 * time.Second), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "other-fail-2",
+			DownstreamChannelID: 10, DownstreamGroup: "Other", Success: false,
+			StartedAt: now.Add(-60 * time.Second), CollectedAt: now,
+		},
+		{
+			TargetID: targetByChannel[10].ID, Source: "downstream", SourceRecordID: "other-fail-3",
+			DownstreamChannelID: 10, DownstreamGroup: "Other", Success: false,
+			StartedAt: now.Add(-30 * time.Second), CollectedAt: now,
+		},
+	}
+	for index := range rows {
+		if err := repo.SaveObservation(&rows[index]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	overview, err := NewService(repo, nil, nil, nil).Overview(now.Add(-time.Hour), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupByName := make(map[string]GroupOverview, len(overview.Groups))
+	for _, group := range overview.Groups {
+		groupByName[group.Name] = group
+	}
+	plus := groupByName["Plus"]
+	if plus.Open != 1 || plus.Healthy != 1 {
+		t.Fatalf("Plus channel counts = %#v, want mixed channel health", plus)
+	}
+	if plus.State != storage.HealthStateHealthy || plus.Reason != "该分组近期实际请求表现正常" {
+		t.Fatalf("Plus state = %s (%s), want healthy from actual Plus requests", plus.State, plus.Reason)
+	}
+	other := groupByName["Other"]
+	if other.Open != 1 || other.Healthy != 0 {
+		t.Fatalf("Other channel counts = %#v, want the open channel only", other)
+	}
+	if other.State != storage.HealthStateOpen || other.Reason != "连续请求失败达到故障阈值" {
+		t.Fatalf("Other state = %s (%s), want open from actual Other requests", other.State, other.Reason)
 	}
 }
 
@@ -879,4 +1578,27 @@ func TestMergeUpstreamRecordPreservesDownstreamFailure(t *testing.T) {
 	if observation.OutputTPS == nil || math.Abs(*observation.OutputTPS-(20.0/3.0)) > 0.0001 {
 		t.Fatalf("output TPS = %v, want %v", observation.OutputTPS, 20.0/3.0)
 	}
+}
+
+func TestObservationsRedactsHistoricalDiagnosticsWithoutRewritingHistory(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now()
+	require.NoError(t, repo.SyncTargets(1, []storage.HealthTarget{{DownstreamChannelID: 44, Name: "historical target"}}, now))
+	targets, err := repo.ListTargets(true)
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	original := "invalid sk-testhistoricalsecret; token=historical-access-token"
+	_, err = repo.UpsertObservations([]storage.HealthObservation{{TargetID: targets[0].ID, Source: "upstream", SourceRecordID: "historical-error", StartedAt: now, CollectedAt: now, ErrorMessage: original}})
+	require.NoError(t, err)
+	svc := NewService(repo, nil, nil, nil)
+	items, total, err := svc.Observations(targets[0].ID, now.Add(-time.Second), now.Add(time.Second), 1, 50)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+	require.Len(t, items, 1)
+	assert.NotContains(t, items[0].ErrorMessage, "sk-testhistoricalsecret")
+	assert.NotContains(t, items[0].ErrorMessage, "historical-access-token")
+	stored, _, err := repo.ObservationsPage(targets[0].ID, now.Add(-time.Second), now.Add(time.Second), 1, 50)
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	assert.Equal(t, original, stored[0].ErrorMessage)
 }

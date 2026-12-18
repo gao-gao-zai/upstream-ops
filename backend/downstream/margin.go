@@ -8,19 +8,26 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bejix/upstream-ops/backend/storage"
 )
 
 type MarginLog struct {
-	ID               int64
-	UserID           string
-	CreatedAt        time.Time
-	ChannelID        int64
-	GroupName        string
-	ModelName        string
-	Quota            float64
-	PromptTokens     int64
-	CompletionTokens int64
-	CacheTokens      int64
+	NativeBinding            *storage.DownstreamKeyBinding `json:"-"`
+	NativeGroupRatio         *float64                      `json:"-"`
+	NativeCoverageComplete   bool                          `json:"-"`
+	NativeRechargeMultiplier *float64                      `json:"-"`
+	NativeRechargeMode       string                        `json:"-"`
+	ID                       int64
+	UserID                   string
+	CreatedAt                time.Time
+	ChannelID                int64
+	GroupName                string
+	ModelName                string
+	Quota                    float64
+	PromptTokens             int64
+	CompletionTokens         int64
+	CacheTokens              int64
 }
 
 type MarginPricing struct {
@@ -29,6 +36,16 @@ type MarginPricing struct {
 }
 
 func (s *Service) MarginPricing(ctx context.Context) (*MarginPricing, error) {
+	if s.native != nil {
+		if _, err := s.nativeItem(true); err != nil {
+			return nil, err
+		}
+		pricing, err := s.native.Pricing(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &MarginPricing{QuotaPerUnit: pricing.QuotaPerUnit, GroupRatios: pricing.GroupRatios}, nil
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
@@ -63,6 +80,9 @@ func (s *Service) MarginPricing(ctx context.Context) (*MarginPricing, error) {
 }
 
 func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]MarginLog, error) {
+	if s.native != nil {
+		return s.nativeMarginLogs(ctx, start, end)
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err

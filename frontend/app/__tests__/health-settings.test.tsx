@@ -1,0 +1,864 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+import { apiFetch } from '@/lib/api'
+import type { HealthSettings } from '@/lib/api-types'
+
+import HealthPage from '../health-page'
+
+vi.mock('@/lib/i18n', async () => {
+  const { default: i18next } = await import('i18next')
+  const instance = i18next.createInstance()
+  await instance.init({
+    lng: 'en',
+    resources: {},
+    react: { useSuspense: false },
+  })
+  return { rechargeI18n: instance }
+})
+vi.mock('@/lib/auth-context', () => ({
+  useAuth: () => ({ nativePartialScope: false }),
+}))
+vi.mock('@/lib/api', () => ({
+  apiFetch: vi.fn(),
+  isApiError: (error: unknown) => error instanceof Error && 'status' in error,
+}))
+vi.mock('@/lib/queries', () => ({
+  useHealthOverview: () => ({
+    data: null,
+    refetch: vi.fn(),
+    loading: false,
+    error: null,
+  }),
+  useHealthObservations: vi.fn(),
+  useHealthTransitions: vi.fn(),
+  useHealthTrend: vi.fn(),
+}))
+
+const thresholds = {
+  evaluation_window_seconds: 300,
+  observation_filter: {
+    ignored_status_codes: [400, 429],
+    ignore_client_cancelled: true,
+  },
+  unknown: { stale_after_seconds: 600, minimum_samples: 3 },
+  open: {
+    availability_enter: 0.6,
+    minimum_samples: 10,
+    consecutive_failures: 5,
+    consecutive_auth_failures: 3,
+    consecutive_quota_failures: 3,
+    enter_for_seconds: 30,
+  },
+  degraded: {
+    availability_enter: 0.9,
+    minimum_samples: 5,
+    minimum_failures: 3,
+    ttft_enter_ms: 3000,
+    enter_for_seconds: 30,
+  },
+  half_open: {
+    open_cooldown_seconds: 60,
+    consecutive_probe_successes: 2,
+    observation_seconds: 60,
+    maximum_failures: 1,
+  },
+  healthy: {
+    availability_recover: 0.98,
+    ttft_recover_ms: 2000,
+    consecutive_successes: 3,
+    recover_for_seconds: 30,
+  },
+}
+const settings = {
+  defaults: {
+    id: 1,
+    backfill_delay_seconds: 120,
+    poll_interval_seconds: 30,
+    thresholds,
+    probe_concurrency: 3,
+    probe_timeout_seconds: 30,
+    collect_timeout_seconds: 180,
+    backfill_interval_healthy_seconds: 300,
+    backfill_interval_degraded_seconds: 60,
+    backfill_interval_open_seconds: 30,
+    backfill_interval_half_open_seconds: 30,
+    backfill_interval_unknown_seconds: 60,
+  },
+  targets: [1, 2].map((id) => ({
+    id,
+    name: `Channel ${id}`,
+    downstream_channel_id: 100 + id,
+    enabled: true,
+    strategy_healthy_states: [],
+    downstream_groups: ['GPT'],
+    upstream_channel_id: 1,
+    upstream_channel_name: 'Supplier',
+    upstream_key_id: 11,
+    upstream_key_name: 'Business key',
+    upstream_group: 'Standard',
+    probe_plan_id: null,
+    backfill_model: '',
+    backfill_api_format: 'openai_chat',
+    effective_thresholds: thresholds,
+    backfill_delay_seconds: 120,
+    poll_interval_seconds: 30,
+  })),
+  probe_plans: [
+    {
+      id: 1,
+      name: 'Shared plan',
+      enabled: true,
+      probe_only: true,
+      upstream_channel_id: 1,
+      upstream_key_id: 11,
+      model: 'model',
+      api_format: 'openai_chat',
+    },
+  ],
+} as HealthSettings
+
+beforeEach(() => {
+  vi.mocked(apiFetch)
+    .mockReset()
+    .mockImplementation(async (path, options) => {
+      if (path === '/health/settings') {
+        return options?.method === 'PUT' ? {} : structuredClone(settings)
+      }
+      if (path.startsWith('/health/probe-sources')) {
+        return [
+          {
+            channel_id: 1,
+            channel_name: 'Supplier',
+            groups: [{ id: 1, name: 'Standard' }],
+            keys: [
+              {
+                id: 11,
+                name: 'Business key',
+                status: 'active',
+                group_id: 1,
+                group_name: 'Standard',
+              },
+            ],
+          },
+        ]
+      }
+      if (path === '/health/settings/preview') {
+        return { changed: 0, pending: 0, items: [] }
+      }
+      return {
+        ...settings.probe_plans[0],
+        ...JSON.parse(String(options?.body || '{}')),
+      }
+    })
+})
+afterEach(cleanup)
+
+async function openSettings() {
+  render(<HealthPage />)
+  fireEvent.click(screen.getByRole('button', { name: '健康配置', exact: true }))
+  await screen.findByText('Channel 1', { exact: true })
+  return screen.getByRole('dialog', { name: '健康监控配置' })
+}
+
+it('opens settings without contacting providers and protects unsaved changes on Escape', async () => {
+  const sheet = await openSettings()
+  expect(
+    vi
+      .mocked(apiFetch)
+      .mock.calls.some(([path]) => path === '/health/probe-sources')
+  ).toBe(false)
+  fireEvent.click(
+    within(sheet).getByRole('switch', { name: 'Channel 1 监控开关' })
+  )
+  fireEvent.keyDown(sheet, { key: 'Escape' })
+  const confirmation = await screen.findByRole('alertdialog')
+  fireEvent.click(
+    within(confirmation).getByRole('button', { name: 'Keep editing' })
+  )
+  expect(
+    within(sheet).getByRole('switch', { name: 'Channel 1 监控开关' })
+  ).not.toBeChecked()
+})
+
+it('edits plans in a separate dialog so the outer save cannot discard a plan draft', async () => {
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '探测计划', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: '编辑 Shared plan' })
+  )
+  const plan = await screen.findByRole('dialog', { name: '编辑探测计划' })
+  expect(plan).not.toBe(sheet)
+  const tokens = within(plan).getByLabelText('Max output tokens')
+  expect(tokens).toHaveValue(64)
+  fireEvent.change(tokens, { target: { value: '' } })
+  expect(within(plan).getByRole('button', { name: 'Save plan now' })).toBeDisabled()
+  fireEvent.change(tokens, { target: { value: '96' } })
+  const model = within(plan).getByLabelText('探测模型')
+  fireEvent.change(model, { target: { value: 'gpt-6.1-terra' } })
+  const reasoning = within(plan).getByRole('combobox', { name: 'Reasoning Effort' })
+  expect(reasoning).toHaveTextContent('Auto · none')
+  fireEvent.change(model, { target: { value: 'gpt-6.1-sol' } })
+  expect(reasoning).toHaveTextContent('Auto · low')
+  fireEvent.click(reasoning)
+  expect(screen.queryByRole('option', { name: 'none' })).not.toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('option', { name: 'medium' }))
+  const input = within(plan).getByLabelText('Plan name')
+  fireEvent.change(input, { target: { value: 'Renamed' } })
+  fireEvent.click(within(plan).getByRole('button', { name: 'Save plan now' }))
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/health/probe-plans/1',
+      expect.objectContaining({
+        method: 'PUT',
+        body: expect.stringContaining('"reasoning_effort":"medium"'),
+      })
+    )
+  )
+  const saved = vi.mocked(apiFetch).mock.calls.find(([path]) => path === '/health/probe-plans/1')
+  expect(JSON.parse(String(saved?.[1]?.body)).max_output_tokens).toBe(96)
+  expect(apiFetch).not.toHaveBeenCalledWith(
+    '/health/settings',
+    expect.objectContaining({ method: 'PUT' })
+  )
+})
+
+it('keeps a cleared numeric field empty and blocks submitting the invalid draft', async () => {
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '高级策略', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  const input = within(sheet).getByLabelText('无请求多久后开始探测（秒）')
+  fireEvent.change(input, { target: { value: '' } })
+  expect(input).toHaveValue(null)
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  expect(apiFetch).not.toHaveBeenCalledWith(
+    '/health/settings',
+    expect.objectContaining({ method: 'PUT' })
+  )
+})
+
+it('clears hidden selections when filtering and offers bulk monitoring controls', async () => {
+  const sheet = await openSettings()
+  fireEvent.click(
+    within(sheet).getByRole('checkbox', { name: '选择 Channel 1' })
+  )
+  fireEvent.change(
+    within(sheet).getByRole('textbox', { name: 'Search channels' }),
+    {
+      target: { value: '102' },
+    }
+  )
+  expect(
+    within(sheet).queryByText('Channel 1', { exact: true })
+  ).not.toBeInTheDocument()
+  expect(within(sheet).getByText('Channel 2', { exact: true })).toBeVisible()
+  fireEvent.click(
+    within(sheet).getByRole('checkbox', { name: '选择 Channel 2' })
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Disable monitoring' })
+  )
+  expect(
+    within(sheet).getByRole('switch', { name: 'Channel 2 监控开关' })
+  ).not.toBeChecked()
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/health/settings',
+      expect.objectContaining({ method: 'PUT' })
+    )
+  )
+  const call = vi
+    .mocked(apiFetch)
+    .mock.calls.find(
+      ([path, options]) =>
+        path === '/health/settings' && options?.method === 'PUT'
+    )
+  expect(JSON.parse(String(call?.[1]?.body)).channels).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: 1, enabled: true }),
+      expect.objectContaining({ id: 2, enabled: false }),
+    ])
+  )
+})
+
+it('resets threshold overrides without clearing an independently configured collection interval', async () => {
+  const sheet = await openSettings()
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Edit policy for Channel 1' })
+  )
+  const policy = await screen.findByRole('dialog', {
+    name: 'Channel 1 的渠道策略',
+  })
+  fireEvent.click(
+    within(policy).getByRole('switch', { name: 'Override collection interval' })
+  )
+  fireEvent.change(within(policy).getByLabelText('采集间隔（秒）'), {
+    target: { value: '60' },
+  })
+  fireEvent.click(
+    within(policy).getByRole('switch', { name: 'Override health thresholds' })
+  )
+  expect(within(policy).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(60)
+  fireEvent.click(
+    within(policy).getByRole('button', { name: 'Reset health thresholds only' })
+  )
+  expect(within(policy).getByLabelText('采集间隔（秒）')).toHaveValue(60)
+  fireEvent.click(
+    within(policy).getByRole('button', { name: 'Back to channels' })
+  )
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/health/settings',
+      expect.objectContaining({ method: 'PUT' })
+    )
+  )
+  const call = vi
+    .mocked(apiFetch)
+    .mock.calls.find(
+      ([path, options]) =>
+        path === '/health/settings' && options?.method === 'PUT'
+    )
+  expect(JSON.parse(String(call?.[1]?.body)).channels[0]).toMatchObject({
+    threshold_overrides: null,
+    overrides: { poll_interval_seconds: 60, backfill_delay_seconds: null },
+  })
+})
+
+it('loads provider metadata only after confirmation and shows partial failures with a retry action', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  vi.mocked(apiFetch).mockImplementation(async (path, options) =>
+    path === '/health/probe-sources'
+      ? [
+          {
+            channel_id: 1,
+            channel_name: 'Unavailable supplier',
+            groups: [],
+            keys: [],
+            error: 'provider failure',
+          },
+        ]
+      : fetch(path, options)
+  )
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '探测计划', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Load upstream groups and keys' })
+  )
+  expect(
+    vi
+      .mocked(apiFetch)
+      .mock.calls.some(([path]) => path === '/health/probe-sources')
+  ).toBe(false)
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  expect(
+    await screen.findByText('Some upstream sources are unavailable')
+  ).toBeVisible()
+  expect(
+    screen.getByText('Unavailable supplier: provider failure', { exact: true })
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: 'Reload upstream sources' })
+  ).toBeEnabled()
+})
+
+it('protects unsaved plan edits and requires explicit confirmation before creating a persistent key', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  vi.mocked(apiFetch).mockImplementation(async (path, options) =>
+    path === '/health/probe-keys'
+      ? {
+          id: 99,
+          name: 'Persistent key',
+          group_id: 1,
+          group_name: 'Standard',
+          status: 'active',
+        }
+      : fetch(path, options)
+  )
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '探测计划', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: '编辑 Shared plan' })
+  )
+  const plan = await screen.findByRole('dialog', { name: '编辑探测计划' })
+  fireEvent.change(within(plan).getByLabelText('Plan name'), {
+    target: { value: 'Unsaved plan' },
+  })
+  fireEvent.keyDown(plan, { key: 'Escape' })
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Keep editing',
+    })
+  )
+  expect(within(plan).getByLabelText('Plan name')).toHaveValue('Unsaved plan')
+  fireEvent.click(
+    within(plan).getByRole('button', { name: 'Load upstream groups and keys' })
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  fireEvent.change(within(plan).getByLabelText('Provider key budget'), {
+    target: { value: '1' },
+  })
+  await waitFor(() =>
+    expect(
+      within(plan).getByRole('button', { name: '生成专用 Key' })
+    ).toBeEnabled()
+  )
+  fireEvent.click(within(plan).getByRole('button', { name: '生成专用 Key' }))
+  expect(apiFetch).not.toHaveBeenCalledWith(
+    '/health/probe-keys',
+    expect.anything()
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Create key now',
+    })
+  )
+  expect(await screen.findByText('Keys already created')).toBeVisible()
+  expect(
+    screen.getByText('Closing this editor does not delete these keys.', {
+      exact: false,
+    })
+  ).toBeVisible()
+})
+
+it('loads only the selected provider when editing a plan', async () => {
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '探测计划', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: '编辑 Shared plan' })
+  )
+  const plan = await screen.findByRole('dialog', { name: '编辑探测计划' })
+  fireEvent.click(
+    within(plan).getByRole('button', { name: 'Load upstream groups and keys' })
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/health/probe-sources?channel_id=1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+  )
+  expect(apiFetch).not.toHaveBeenCalledWith(
+    '/health/probe-sources',
+    expect.anything()
+  )
+})
+
+it('shows HTTP failures and retries only group metadata before enabling dedicated key creation', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  let failed = true
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (
+      path === '/health/probe-sources?channel_id=1&groups_only=true' &&
+      failed
+    ) {
+      failed = false
+      throw Object.assign(new Error('hidden upstream failure'), { status: 503 })
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.click(
+    within(sheet).getByRole('combobox', { name: 'Probe plan for Channel 1' })
+  )
+  fireEvent.click(
+    await screen.findByRole('option', { name: '创建当前分组专用 Key' })
+  )
+  const editor = await screen.findByRole('dialog', { name: '创建专用探测 Key' })
+  fireEvent.change(within(editor).getByLabelText('Provider key budget'), {
+    target: { value: '1' },
+  })
+  expect(
+    within(editor).getByRole('button', { name: '创建并选中' })
+  ).toBeDisabled()
+  fireEvent.click(
+    within(editor).getByRole('button', { name: 'Load upstream groups' })
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  expect(
+    await within(editor).findByText(
+      'Upstream sources are temporarily unavailable (HTTP 503). Please retry.'
+    )
+  ).toBeVisible()
+  expect(
+    within(editor).getByRole('button', { name: '创建并选中' })
+  ).toBeDisabled()
+  fireEvent.click(
+    within(editor).getByRole('button', { name: 'Reload upstream groups' })
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  await waitFor(() =>
+    expect(
+      within(editor).getByRole('button', { name: '创建并选中' })
+    ).toBeEnabled()
+  )
+  const reads = vi
+    .mocked(apiFetch)
+    .mock.calls.filter(([path]) => path.startsWith('/health/probe-sources'))
+  expect(reads.map(([path]) => path)).toEqual([
+    '/health/probe-sources?channel_id=1&groups_only=true',
+    '/health/probe-sources?channel_id=1&groups_only=true',
+  ])
+  expect(
+    vi
+      .mocked(apiFetch)
+      .mock.calls.some(([, options]) => options?.method === 'POST')
+  ).toBe(false)
+})
+
+it('shows a newly created probe plan on its channel before opening the selector again and after saving', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  const stored = structuredClone(settings)
+  const plan = {
+    ...stored.probe_plans[0],
+    id: 42,
+    name: 'Channel 1 dedicated probe',
+    upstream_key_id: 42,
+    upstream_key_name: 'Dedicated probe key',
+  }
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (path === '/health/probe-plans/dedicated') {
+      stored.probe_plans.push(plan)
+      return {
+        plan,
+        key: {
+          id: 42,
+          name: 'Dedicated probe key',
+          group_id: 1,
+          group_name: 'Standard',
+        },
+      }
+    }
+    if (path === '/health/settings') {
+      if (options?.method === 'PUT') {
+        const body = JSON.parse(String(options.body))
+        stored.targets = stored.targets.map((target) => ({
+          ...target,
+          probe_plan_id: body.channels.find(
+            (item: { id: number }) => item.id === target.id
+          ).probe_plan_id,
+        }))
+        return {}
+      }
+      return structuredClone(stored)
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.click(
+    within(sheet).getByRole('combobox', { name: 'Monitoring filter' })
+  )
+  fireEvent.click(
+    await screen.findByRole('option', { name: 'No probe plan', exact: true })
+  )
+  const selector = within(sheet).getByRole('combobox', {
+    name: 'Probe plan for Channel 1',
+  })
+  fireEvent.click(selector)
+  fireEvent.click(
+    await screen.findByRole('option', { name: '创建当前分组专用 Key' })
+  )
+  const editor = await screen.findByRole('dialog', { name: '创建专用探测 Key' })
+  fireEvent.change(within(editor).getByLabelText('Provider key budget'), {
+    target: { value: '1' },
+  })
+  fireEvent.click(
+    within(editor).getByRole('button', { name: 'Load upstream groups' })
+  )
+  fireEvent.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Load sources',
+    })
+  )
+  await waitFor(() =>
+    expect(
+      within(editor).getByRole('button', { name: '创建并选中' })
+    ).toBeEnabled()
+  )
+  fireEvent.click(within(editor).getByRole('button', { name: '创建并选中' }))
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('dialog', { name: '创建专用探测 Key' })
+    ).not.toBeInTheDocument()
+  )
+  const dedicated = vi.mocked(apiFetch).mock.calls.find(
+    ([path]) => path === '/health/probe-plans/dedicated'
+  )
+  expect(JSON.parse(String(dedicated?.[1]?.body))).toMatchObject({
+    max_output_tokens: 64,
+    reasoning_effort: 'auto',
+  })
+  await waitFor(() =>
+    expect(
+      within(sheet).getByRole('combobox', { name: 'Probe plan for Channel 1' })
+    ).toHaveTextContent(plan.name)
+  )
+  const channel = within(sheet).getByRole('group', {
+    name: 'Channel 1',
+    exact: true,
+  })
+  expect(
+    within(channel).getByText('Probe assignment pending save')
+  ).toBeVisible()
+  expect(
+    within(channel).getByText('Probe key: Dedicated probe key')
+  ).toBeVisible()
+  expect(within(channel).getByText('Business key')).toBeVisible()
+  expect(
+    within(sheet).getByRole('combobox', { name: 'Probe plan for Channel 2' })
+  ).not.toHaveTextContent(plan.name)
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() => expect(sheet).not.toBeInTheDocument())
+  const write = vi
+    .mocked(apiFetch)
+    .mock.calls.find(
+      ([path, options]) =>
+        path === '/health/settings' && options?.method === 'PUT'
+    )
+  expect(
+    JSON.parse(String(write?.[1]?.body)).channels.map(
+      (target: { id: number; probe_plan_id: number | null }) => [
+        target.id,
+        target.probe_plan_id,
+      ]
+    )
+  ).toEqual([
+    [1, 42],
+    [2, null],
+  ])
+  fireEvent.click(screen.getByRole('button', { name: '健康配置', exact: true }))
+  const reopened = await screen.findByRole('dialog', { name: '健康监控配置' })
+  await waitFor(() =>
+    expect(
+      within(reopened).getByRole('combobox', {
+        name: 'Probe plan for Channel 1',
+      })
+    ).toHaveTextContent(plan.name)
+  )
+  expect(within(reopened).getByText('Probe assignment saved')).toBeVisible()
+  expect(
+    within(reopened).queryByText('Probe assignment pending save')
+  ).not.toBeInTheDocument()
+  fireEvent.click(
+    within(reopened).getByRole('combobox', { name: 'Probe plan for Channel 1' })
+  )
+  fireEvent.click(
+    await screen.findByRole('option', { name: '不主动探测', exact: true })
+  )
+  expect(
+    within(reopened).getByRole('combobox', { name: 'Probe plan for Channel 1' })
+  ).toHaveTextContent('不主动探测')
+  expect(
+    within(reopened).getByText('Probe assignment pending save')
+  ).toBeVisible()
+  fireEvent.click(
+    within(reopened).getByRole('button', { name: 'Save settings' })
+  )
+  await waitFor(() => expect(reopened).not.toBeInTheDocument())
+  const cleared = vi
+    .mocked(apiFetch)
+    .mock.calls.findLast(
+      ([path, options]) =>
+        path === '/health/settings' && options?.method === 'PUT'
+    )
+  expect(
+    JSON.parse(String(cleared?.[1]?.body)).channels[0].probe_plan_id
+  ).toBeNull()
+})
+
+it('keeps drafts open after a failed save and saves percentage thresholds as ratios', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (path === '/health/settings' && options?.method === 'PUT') {
+      throw new Error('fixture save failed')
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '高级策略', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Health state thresholds' })
+  )
+  fireEvent.change(within(sheet).getByLabelText('保守可用率 ≤ (%)'), {
+    target: { value: '65.5' },
+  })
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith(
+      '/health/settings',
+      expect.objectContaining({ method: 'PUT' })
+    )
+  )
+  const call = vi
+    .mocked(apiFetch)
+    .mock.calls.find(
+      ([path, options]) =>
+        path === '/health/settings' && options?.method === 'PUT'
+    )
+  expect(
+    JSON.parse(String(call?.[1]?.body)).defaults.thresholds.open
+      .availability_enter
+  ).toBe(0.655)
+  expect(sheet).toBeVisible()
+  expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(65.5)
+})
+
+it('requires a finite budget and reuses the same creation operation after an uncertain response', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  const requests: Array<Record<string, unknown>> = []
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (path === '/health/probe-keys') {
+      requests.push(JSON.parse(String(options?.body)))
+      if (requests.length === 1) throw new Error('Creation result needs review')
+      return { id: 99, name: '健康探测 · Supplier · Standard · 001', status: 'active', group_id: 1, group_name: 'Standard' }
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.mouseDown(within(sheet).getByRole('tab', { name: '探测计划', exact: true }), { button: 0, ctrlKey: false })
+  fireEvent.click(within(sheet).getByRole('button', { name: '编辑 Shared plan' }))
+  const plan = await screen.findByRole('dialog', { name: '编辑探测计划' })
+  fireEvent.click(within(plan).getByRole('button', { name: 'Load upstream groups and keys' }))
+  fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Load sources' }))
+  const create = within(plan).getByRole('button', { name: '生成专用 Key' })
+  expect(create).toBeDisabled()
+  fireEvent.change(within(plan).getByLabelText('Provider key budget'), { target: { value: '0' } })
+  expect(create).toBeDisabled()
+  fireEvent.change(within(plan).getByLabelText('Provider key budget'), { target: { value: '2.5' } })
+  await waitFor(() => expect(create).toBeEnabled())
+  fireEvent.click(create)
+  fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Create key now' }))
+  await waitFor(() => expect(requests).toHaveLength(1))
+  await waitFor(() => expect(create).toBeEnabled())
+  expect(within(plan).getByLabelText('Provider key budget')).toBeDisabled()
+  fireEvent.click(create)
+  fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Continue creation' }))
+  await screen.findByText('Keys already created')
+  expect(requests).toHaveLength(2)
+  expect(requests[0]).toEqual(requests[1])
+  expect(requests[0]).toMatchObject({ budget: 2.5, operation_id: expect.any(String) })
+  expect(requests[0]).not.toHaveProperty('name')
+})
+
+it('offers an unused managed key without contacting the supplier or deleting it', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (path === '/health/settings' && !options?.method) {
+      return {
+        ...structuredClone(settings),
+        probe_keys: [{ id: 7, operation_id: 'existing-operation', upstream_channel_id: 1, upstream_key_id: 77, name: '健康探测 · Supplier · Standard · 007', group_key: 'id:1', group_name: 'Standard', source: 'system', state: 'unused', budget: 1, quota_per_unit: 500000 }],
+      }
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.mouseDown(within(sheet).getByRole('tab', { name: '探测计划', exact: true }), { button: 0, ctrlKey: false })
+  expect(await within(sheet).findByText('健康探测 · Supplier · Standard · 007')).toBeVisible()
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Use key 健康探测 · Supplier · Standard · 007' }))
+  const editor = await screen.findByRole('dialog', { name: '新建探测计划' })
+  expect(within(editor).getByText('健康探测 · Supplier · Standard · 007')).toBeVisible()
+  expect(vi.mocked(apiFetch).mock.calls.some(([path]) => path.startsWith('/health/probe-sources'))).toBe(false)
+  expect(vi.mocked(apiFetch).mock.calls.some(([, options]) => options?.method === 'DELETE')).toBe(false)
+})
+
+it('resumes a prepared key after reopening settings only after confirming provider creation', async () => {
+  const fetch = vi.mocked(apiFetch).getMockImplementation()
+  if (!fetch) throw new Error('Missing fixture implementation')
+  const key = { id: 8, operation_id: 'prepared-operation', upstream_channel_id: 1, upstream_key_id: 0, name: '健康探测 · Supplier · Standard · 008', group_key: 'id:1', group_name: 'Standard', source: 'system', state: 'prepared', budget: 1, quota_per_unit: 500000 }
+  vi.mocked(apiFetch).mockImplementation(async (path, options) => {
+    if (path === '/health/settings' && !options?.method) return { ...structuredClone(settings), probe_keys: [{ ...key }] }
+    if (path === '/health/probe-keys') {
+      key.state = 'unused'
+      key.upstream_key_id = 88
+      return { id: 88, name: key.name, status: 'active', group_id: 1, group_name: 'Standard' }
+    }
+    return fetch(path, options)
+  })
+  const sheet = await openSettings()
+  fireEvent.keyDown(sheet, { key: 'Escape' })
+  await waitFor(() => expect(sheet).not.toBeInTheDocument())
+  fireEvent.click(screen.getByRole('button', { name: '健康配置', exact: true }))
+  const reopened = await screen.findByRole('dialog', { name: '健康监控配置' })
+  await within(reopened).findByText('Channel 1', { exact: true })
+  fireEvent.mouseDown(within(reopened).getByRole('tab', { name: '探测计划', exact: true }), { button: 0, ctrlKey: false })
+  expect(await within(reopened).findByText('Key not created')).toBeVisible()
+  fireEvent.click(within(reopened).getByRole('button', { name: `Continue key ${key.name}` }))
+  expect(vi.mocked(apiFetch).mock.calls.some(([path]) => path === '/health/probe-keys')).toBe(false)
+  const confirmation = await screen.findByRole('alertdialog')
+  expect(within(confirmation).getByText('This creates the reserved provider key with its original finite budget. The operation will not be duplicated.')).toBeVisible()
+  fireEvent.click(within(confirmation).getByRole('button', { name: 'Continue creation' }))
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/health/probe-keys', expect.objectContaining({ method: 'POST' })))
+  const call = vi.mocked(apiFetch).mock.calls.find(([path]) => path === '/health/probe-keys')
+  expect(JSON.parse(String(call?.[1]?.body))).toEqual({ operation_id: 'prepared-operation', channel_id: 1, group_key: 'id:1', budget: 1 })
+  expect(await within(reopened).findByText('Key unused')).toBeVisible()
+})

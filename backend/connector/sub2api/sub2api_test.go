@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
@@ -153,6 +155,9 @@ func TestRefreshSession(t *testing.T) {
 
 func TestGetCosts(t *testing.T) {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/usage/stats", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":1.23}}`))
+	})
 	mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"today_actual_cost":1.23,"total_actual_cost":45.67}}`))
 	})
@@ -178,6 +183,9 @@ func TestGetCosts(t *testing.T) {
 
 func TestGetCostsAppliesUpstreamRechargeMultiplier(t *testing.T) {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/usage/stats", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":14.4}}`))
+	})
 	mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"today_actual_cost":14.4,"total_actual_cost":72}}`))
 	})
@@ -202,6 +210,80 @@ func TestGetCostsAppliesUpstreamRechargeMultiplier(t *testing.T) {
 	}
 	if res.TotalCost != 10 {
 		t.Fatalf("total cost = %v, want 10", res.TotalCost)
+	}
+}
+
+func TestGetCostsBeijingDay(t *testing.T) {
+	for _, tc := range []struct{ at, day string }{
+		{"2026-10-08T16:00:00Z", "2026-10-09"},
+		{"2026-10-09T04:59:59Z", "2026-10-09"},
+		{"2026-10-09T05:00:00Z", "2026-10-09"},
+		{"2026-10-09T15:59:59Z", "2026-10-09"},
+		{"2026-10-09T16:00:00Z", "2026-10-10"},
+	} {
+		t.Run(tc.at, func(t *testing.T) {
+			at, err := time.Parse(time.RFC3339, tc.at)
+			require.NoError(t, err)
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/usage/stats", func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.day, r.URL.Query().Get("start_date"))
+				assert.Equal(t, tc.day, r.URL.Query().Get("end_date"))
+				assert.Equal(t, "Asia/Shanghai", r.URL.Query().Get("timezone"))
+				_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":600}}`))
+			})
+			mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"today_actual_cost":200,"total_actual_cost":900}}`))
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			c := New()
+			clockCalls := 0
+			c.now = func() time.Time { clockCalls++; return at.In(time.FixedZone("provider", -5*3600)) }
+			one := 1.0
+			res, err := c.GetCosts(context.Background(), &connector.Channel{SiteURL: srv.URL, RechargeMultiplier: &one}, &connector.AuthSession{})
+			require.NoError(t, err)
+			assert.Equal(t, 600.0, res.TodayCost)
+			assert.Equal(t, 900.0, res.TotalCost)
+			assert.Equal(t, tc.day, res.SampledAt.Format("2006-01-02"))
+			assert.True(t, res.SampledAt.Equal(at))
+			assert.Equal(t, 1, clockCalls, "the reporting day must be captured once")
+		})
+	}
+}
+
+func TestGetCostsRejectsUnavailableDailyStats(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		status     int
+		valid      bool
+	}{
+		{"zero", `{"total_actual_cost":0}`, 200, true},
+		{"missing", `{}`, 200, false},
+		{"null", `{"total_actual_cost":null}`, 200, false},
+		{"negative", `{"total_actual_cost":-1}`, 200, false},
+		{"malformed", `{"total_actual_cost":"oops"}`, 200, false},
+		{"unsupported", `{}`, 404, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/usage/stats" {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(`{"code":0,"data":` + tc.data + `}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"code":0,"data":{"today_actual_cost":200,"total_actual_cost":900}}`))
+			}))
+			defer srv.Close()
+			one := 1.0
+			res, err := New().GetCosts(context.Background(), &connector.Channel{SiteURL: srv.URL, RechargeMultiplier: &one}, &connector.AuthSession{})
+			if tc.valid {
+				require.NoError(t, err)
+				assert.Zero(t, res.TodayCost)
+			} else {
+				require.Error(t, err)
+				assert.Nil(t, res, "never substitute the provider-local counter or zero")
+			}
+		})
 	}
 }
 

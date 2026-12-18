@@ -1,0 +1,86 @@
+package downstream
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/nativedata"
+	"github.com/bejix/upstream-ops/backend/storage"
+)
+
+func nativeHealthLog(row nativedata.Log) HealthLog {
+	return HealthLog{ID: row.ID, Type: row.Type, UserID: fmt.Sprint(row.UserID), CreatedAt: time.Unix(row.CreatedAt, 0), ChannelID: row.ChannelID, GroupName: row.Group, ModelName: row.ModelName, RequestID: row.RequestID, StatusCode: row.StatusCode, PromptTokens: row.PromptTokens, CompletionTokens: row.CompletionTokens, CacheTokens: row.CacheTokens, FirstTokenMS: row.FirstTokenMS, TotalLatencyMS: row.TotalLatencyMS, ErrorClass: row.ErrorClass, HealthOutcome: row.HealthOutcome, GenerationMS: row.GenerationMS, TextMetrics: row.TextMetrics}
+}
+
+// StartNativeLogEvents precedes scheduled readers. Only the log feed is new;
+// supplier cost/reconciliation/probes retain the existing scheduler.
+func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) (func(), error) {
+	if s.native == nil {
+		return func() {}, nil
+	}
+	caps, err := s.native.Capabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !caps.LogEventsEnabled {
+		return func() {}, nil
+	}
+	reader, ok := s.native.(nativedata.EventsReader)
+	if !ok || !reader.CanAckLogEvents() || repo == nil || ingest == nil {
+		return nil, errors.New("native event protocol unavailable")
+	}
+	s.nativeLogsRepo = repo
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			page, err := reader.LogEvents(ctx)
+			if err == nil {
+				err = s.consumeNativeLogEvents(ctx, reader, repo, page, ingest)
+			}
+			if err == nil {
+				err = repo.Prune(ctx)
+			}
+			if err != nil {
+				repo.Block(ctx, s.nativeID)
+				timer := time.NewTimer(2 * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+		}
+	}()
+	return func() { cancel(); <-done }, nil
+}
+
+func (s *Service) consumeNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, page *nativedata.LogEvents, ingest func(context.Context, []HealthLog) error) error {
+	if err := repo.Save(ctx, s.nativeID, page); err != nil {
+		return err
+	}
+	if len(page.Items) == 0 {
+		return nil
+	}
+	logs := make([]HealthLog, 0, len(page.Items))
+	ids := make([]int64, 0, len(page.Items))
+	for _, item := range page.Items {
+		logs = append(logs, nativeHealthLog(item.Log))
+		ids = append(ids, item.ID)
+	}
+	if err := ingest(ctx, logs); err != nil {
+		return err
+	}
+	if err := reader.AckLogEvents(ctx, page.SourceID, ids); err != nil {
+		return err
+	}
+	// A final nonempty batch is complete at the host's read snapshot too. Do
+	// not require an idle stream: sustained traffic might never yield an empty page.
+	if !page.More {
+		return repo.MarkDrained(ctx, s.nativeID, page.SourceID)
+	}
+	return nil
+}

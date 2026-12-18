@@ -3,6 +3,8 @@
 import { useAuth } from "@/lib/auth-context"
 import { LoginPage } from "@/components/auth/login-page"
 import type { ReactNode } from "react"
+import { Button } from '@/components/ui/button'
+import { notifyNativeParent } from '@/lib/native-auth'
 
 /**
  * AuthGate 把根渲染分成三态：
@@ -11,7 +13,7 @@ import type { ReactNode } from "react"
  *   authenticated 已登录 — 显示业务内容
  */
 export function AuthGate({ children }: { children: ReactNode }) {
-  const { status } = useAuth()
+  const { status, authProvider, nativeSessionExpired } = useAuth()
 
   if (status === "loading") {
     return (
@@ -21,6 +23,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
     )
   }
   if (status === "anonymous") {
+    if (authProvider === 'newapi') {
+      return <div className="flex min-h-screen flex-col items-center justify-center gap-4 text-sm text-muted-foreground">
+        <p>{nativeSessionExpired ? 'NewAPI 会话已失效，请在父页面重新登录。' : 'NewAPI 连接暂时不可用，请稍后重试。'}</p>
+        <Button variant="outline" onClick={() => notifyNativeParent('upstreamops.session.expired')}>重新连接 NewAPI</Button>
+      </div>
+    }
     return <LoginPage />
   }
   return <>{children}</>

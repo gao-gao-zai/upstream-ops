@@ -1,6 +1,7 @@
 package api
 
 import (
+	"github.com/bejix/upstream-ops/backend/storage"
 	"net/http"
 	"strconv"
 
@@ -19,7 +20,13 @@ func registerMonitorLogs(g *gin.RouterGroup, d *Deps) {
 			channelID = uint(id)
 		}
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "100"))
-		list, err := d.MonLogs.List(channelID, limit)
+		var list []storage.MonitorLog
+		var err error
+		if p := nativeScopedPrincipal(c); p != nil {
+			list, err = d.MonLogs.ListScoped(p.ChannelIDs, channelID, limit)
+		} else {
+			list, err = d.MonLogs.List(channelID, limit)
+		}
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return

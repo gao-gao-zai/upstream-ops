@@ -17,8 +17,11 @@ import (
 	_ "github.com/bejix/upstream-ops/backend/connector/newapi"
 	_ "github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -40,6 +43,137 @@ func openTestDB(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return db
+}
+
+func TestCostCollectionFailurePreservesLastSample(t *testing.T) {
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	rates := storage.NewRates(db)
+	logs := storage.NewMonitorLogs(db)
+	cipher, err := crypto.NewCipher("test-cost-reporting")
+	require.NoError(t, err)
+	var unavailable atomic.Bool
+	unavailable.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"balance":50}}`))
+		case "/api/v1/usage/stats":
+			if unavailable.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":600}}`))
+		case "/api/v1/usage/dashboard/stats":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"today_actual_cost":200,"total_actual_cost":900}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	one := 1.0
+	ch := &storage.Channel{
+		Name: "cost-reporting", Type: storage.ChannelTypeSub2API, SiteURL: srv.URL,
+		CredentialMode: storage.CredentialModeToken, RechargeMultiplier: &one,
+		PasswordCipher: mustEncrypt(t, cipher, `{"access_token":"test"}`),
+	}
+	require.NoError(t, channels.Create(ch))
+	ctx := context.Background()
+	require.NoError(t, channels.RecordCosts(ctx, ch.ID, 500, 800, time.Now().Add(-time.Hour)))
+	channelSvc := channel.NewService(channels, storage.NewAuthSessions(db), storage.NewCaptchas(db), rates, logs, cipher)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dispatcher := notify.NewDispatcher(storage.NewNotifications(db), cipher, logger, notify.Policy{SendMaxAttempts: 1})
+	svc := NewService(channels, storage.NewUpstreamAnnouncements(db), rates, logs, channelSvc, dispatcher, logger)
+	require.Error(t, svc.RefreshBalance(ctx, ch))
+	stored, err := channels.FindByID(ch.ID)
+	require.NoError(t, err)
+	assert.Contains(t, stored.LastError, "北京时间消费采集失败")
+	require.NotNil(t, stored.TodayCost)
+	assert.Equal(t, 500.0, *stored.TodayCost)
+	var snapshots []storage.CostSnapshot
+	require.NoError(t, db.Order("id").Find(&snapshots).Error)
+	require.Len(t, snapshots, 1)
+	assert.Equal(t, 500.0, snapshots[0].TodayCost)
+
+	unavailable.Store(false)
+	require.NoError(t, svc.RefreshBalance(ctx, ch))
+	stored, err = channels.FindByID(ch.ID)
+	require.NoError(t, err)
+	assert.Empty(t, stored.LastError)
+	require.NotNil(t, stored.TodayCost)
+	assert.Equal(t, 600.0, *stored.TodayCost)
+	require.NoError(t, db.Order("id").Find(&snapshots).Error)
+	require.Len(t, snapshots, 2)
+	assert.Equal(t, *stored.TodayCost, snapshots[1].TodayCost)
+}
+
+func TestRateRefreshPreservesNativeIdentityAndRevokesDisabledKeys(t *testing.T) {
+	db := openTestDB(t)
+	channels, rates, logs := storage.NewChannels(db), storage.NewRates(db), storage.NewMonitorLogs(db)
+	cipher, err := crypto.NewCipher("synthetic-rate-refresh-master")
+	require.NoError(t, err)
+	var ratio atomic.Int64
+	ratio.Store(2)
+	var failKeys, disabled atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"id":1}}`))
+		case "/api/v1/groups/available":
+			_, _ = w.Write([]byte(`{"code":0,"data":[{"id":3,"name":"Plus","rate_multiplier":1}]}`))
+		case "/api/v1/groups/rates":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]int64{"3": ratio.Load()}})
+		case "/api/v1/keys":
+			if r.URL.Query().Get("page") == "1" {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"id":504,"key":"***","status":"active","group_id":3}],"total":2,"pages":2,"page_size":1}}`))
+				return
+			}
+			if failKeys.Load() {
+				http.Error(w, "synthetic list failure", http.StatusServiceUnavailable)
+				return
+			}
+			status := "active"
+			if disabled.Load() {
+				status = "disabled"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{"id": 230, "key": "***", "name": "actual key", "status": status, "group_id": 3}}, "total": 2, "pages": 2, "page_size": 1}})
+		default:
+			t.Errorf("unexpected provider request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	account := &storage.Channel{Name: "native rates", Type: storage.ChannelTypeSub2API, SiteURL: server.URL, CredentialMode: storage.CredentialModeToken, PasswordCipher: mustEncrypt(t, cipher, `{"access_token":"synthetic-token"}`), IgnoreAnnouncements: true}
+	require.NoError(t, channels.Create(account))
+	channelSvc := channel.NewService(channels, storage.NewAuthSessions(db), nil, rates, logs, cipher)
+	channelSvc.NativeKeys = storage.NewNativeKeys(db)
+	until := time.Now().UTC().Add(20 * time.Minute)
+	inventory := storage.NativeKeyInventory{ChannelID: account.ID, KeyID: 230, Epoch: nativedata.FingerprintEpoch(cipher.NativeFingerprintKey()), Fingerprint: nativedata.Fingerprint(cipher.NativeFingerprintKey(), "synthetic-active-relay-key"), AccountVersion: storage.NativeAccountVersion(account), KeyName: "actual key", GroupName: "Plus", Ratio: 1, MetadataReady: true, ObservedAt: time.Now().UTC(), ValidUntil: until}
+	require.NoError(t, channelSvc.NativeKeys.Observe(t.Context(), &inventory))
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dispatcher := notify.NewDispatcher(storage.NewNotifications(db), cipher, logger, notify.Policy{SendMaxAttempts: 1})
+	svc := NewService(channels, storage.NewUpstreamAnnouncements(db), rates, logs, channelSvc, dispatcher, logger)
+	for _, value := range []int64{2, 3} {
+		ratio.Store(value)
+		require.NoError(t, svc.RefreshRates(t.Context(), account))
+		current, err := channelSvc.NativeKeys.Candidates(t.Context(), inventory.Epoch)
+		require.NoError(t, err)
+		require.Len(t, current, 1, "periodic rate refresh must not create an inventory gap")
+		assert.Equal(t, float64(value), current[0].Ratio)
+		assert.Equal(t, inventory.Fingerprint, current[0].Fingerprint)
+		assert.WithinDuration(t, until, current[0].ValidUntil, time.Millisecond, "masked metadata must not extend identity expiry")
+	}
+	failKeys.Store(true)
+	require.NoError(t, svc.RefreshRates(t.Context(), account))
+	current, err := channelSvc.NativeKeys.Candidates(t.Context(), inventory.Epoch)
+	require.NoError(t, err)
+	require.Len(t, current, 1, "a failed list must not revoke previously verified keys")
+	failKeys.Store(false)
+	disabled.Store(true)
+	require.NoError(t, svc.RefreshRates(t.Context(), account))
+	current, err = channelSvc.NativeKeys.Candidates(t.Context(), inventory.Epoch)
+	require.NoError(t, err)
+	assert.Empty(t, current, "an explicitly disabled key must still be revoked immediately")
 }
 
 func TestScanChannelsHonorsConcurrency(t *testing.T) {
@@ -328,6 +462,8 @@ func TestRefreshRatesEmitsRateAddedAndRemoved(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/auth/me":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":50}}`))
+		case "/api/v1/usage/stats":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":1}}`))
 		case "/api/v1/usage/dashboard/stats":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":1,"total_actual_cost":2}}`))
 		case "/api/v1/groups/available":
@@ -572,6 +708,8 @@ func TestRateEventSubscriptionFiltersGroups(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/auth/me":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":50}}`))
+		case "/api/v1/usage/stats":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":1}}`))
 		case "/api/v1/usage/dashboard/stats":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":1,"total_actual_cost":2}}`))
 		case "/api/v1/groups/available":
@@ -705,6 +843,8 @@ func TestSubscriptionUsageAlertsAndCooldown(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/auth/me":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":50}}`))
+		case "/api/v1/usage/stats":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"total_actual_cost":1}}`))
 		case "/api/v1/usage/dashboard/stats":
 			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":1,"total_actual_cost":2}}`))
 		case "/api/v1/subscriptions/progress":

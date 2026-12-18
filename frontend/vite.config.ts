@@ -3,13 +3,15 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { rechargeLocales } from './scripts/recharge-locales'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const BACKEND_TARGET = process.env.VITE_BACKEND_URL ?? 'http://localhost:8418'
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  base: process.env.VITE_BASE ?? '/',
+  plugins: [rechargeLocales(), react(), tailwindcss()],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),

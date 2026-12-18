@@ -1,12 +1,17 @@
 package storage
 
 import (
+	"fmt"
 	"math"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -210,6 +215,9 @@ func TestMigrateHealthProbePlansCreatesSharedAndPrivatePlansIdempotently(t *test
 
 func TestHealthProbePlanDeleteUnassignsTargetsAndDisablesLegacyFallback(t *testing.T) {
 	repo := openHealthTestDB(t)
+	if err := repo.db.Create(&Channel{ID: 7, Name: "supplier", Type: ChannelTypeNewAPI, SiteURL: "https://supplier.invalid"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	plan, err := repo.CreateProbePlan(HealthProbePlan{
 		Name: "shared", Enabled: true,
 		UpstreamChannelID: 7, UpstreamKeyID: 70,
@@ -262,6 +270,9 @@ func TestHealthProbePlanDeleteUnassignsTargetsAndDisablesLegacyFallback(t *testi
 
 func TestHealthProbePlanCanBeCreatedDisabled(t *testing.T) {
 	repo := openHealthTestDB(t)
+	if err := repo.db.Create(&Channel{ID: 7, Name: "supplier", Type: ChannelTypeNewAPI, SiteURL: "https://supplier.invalid"}).Error; err != nil {
+		t.Fatal(err)
+	}
 	plan, err := repo.CreateProbePlan(HealthProbePlan{
 		Name: "paused", Enabled: false,
 		UpstreamChannelID: 7, UpstreamKeyID: 70,
@@ -678,4 +689,87 @@ func TestHealthSettingsPersistStructuredThresholdsAndVersionOnlyChangesForPolicy
 			thresholdUpdate.Thresholds.Open.ConsecutiveFailures,
 		)
 	}
+}
+
+func TestProbeKeyNamesRespectUTF8ByteLimitAndKeepStableSuffix(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		account string
+		group   string
+		priorID uint
+	}{
+		{name: "long ASCII", account: strings.Repeat("Supplier", 10), group: strings.Repeat("Premium", 10)},
+		{name: "long Chinese", account: strings.Repeat("星河供应商", 10), group: strings.Repeat("优选分组", 10)},
+		{name: "large sequence", account: strings.Repeat("星河供应商", 10), group: strings.Repeat("优选分组", 10), priorID: 999999999},
+		{name: "compact large sequence", account: strings.Repeat("星河供应商", 10), group: strings.Repeat("优选分组", 10), priorID: 999999999999999999},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := openHealthTestDB(t)
+			account := Channel{Name: test.account, Type: ChannelTypeNewAPI, SiteURL: "https://supplier.invalid"}
+			require.NoError(t, repo.db.Create(&account).Error)
+			if test.priorID > 0 {
+				op := "very-large-sequence"
+				prior := HealthProbeKey{ID: test.priorID, OperationID: &op, Name: "existing", Source: "system", State: "unused", UpstreamChannelID: account.ID}
+				require.NoError(t, repo.db.Create(&prior).Error)
+			}
+			operationID := "name-byte-boundary"
+			record, created, err := repo.BeginProbeKeyCreate(HealthProbeKey{OperationID: &operationID, RequestVersion: "v1", AccountVersion: ProbeAccountVersion(&account), UpstreamChannelID: account.ID, GroupName: test.group}, account.Name)
+			require.NoError(t, err)
+			require.True(t, created)
+			require.LessOrEqual(t, len(record.Name), 50)
+			require.LessOrEqual(t, len([]rune(record.Name)), 30)
+			require.True(t, utf8.ValidString(record.Name))
+			require.True(t, strings.HasPrefix(record.Name, "健康探测"))
+			labels := strings.Split(record.Name, "·")
+			require.Len(t, labels, 4)
+			require.NotEmpty(t, strings.TrimSpace(labels[1]))
+			require.NotEmpty(t, strings.TrimSpace(labels[2]))
+			require.Equal(t, fmt.Sprintf("%03d", record.ID), strings.TrimSpace(labels[3]))
+			replayed, created, err := repo.BeginProbeKeyCreate(HealthProbeKey{OperationID: &operationID, RequestVersion: "v1", AccountVersion: ProbeAccountVersion(&account), UpstreamChannelID: account.ID}, "changed display name")
+			require.NoError(t, err)
+			require.False(t, created)
+			require.Equal(t, record.ID, replayed.ID)
+			require.Equal(t, record.Name, replayed.Name)
+		})
+	}
+}
+func TestConcurrentProbePlanReplacementRetainsExactlyOneCurrentAssignment(t *testing.T) {
+	repo := openHealthTestDB(t)
+	for _, id := range []uint{1, 2, 3} {
+		require.NoError(t, repo.db.Create(&Channel{ID: id, Name: fmt.Sprintf("supplier-%d", id), Type: ChannelTypeNewAPI, SiteURL: "https://supplier.invalid"}).Error)
+	}
+	plan, err := repo.CreateProbePlan(HealthProbePlan{Name: "shared", ProbeOnly: true, Enabled: true, UpstreamChannelID: 1, UpstreamKeyID: 100, Model: "fixture", APIFormat: "openai_chat"})
+	require.NoError(t, err)
+	start := make(chan struct{})
+	errors := make(chan error, 2)
+	var wg sync.WaitGroup
+	for _, accountID := range []uint{2, 3} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			changed := *plan
+			changed.UpstreamChannelID = accountID
+			_, err := repo.UpdateProbePlan(changed)
+			errors <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		require.NoError(t, err)
+	}
+	var current HealthProbePlan
+	require.NoError(t, repo.db.First(&current, plan.ID).Error)
+	var assignments []HealthProbeKeyAssignment
+	require.NoError(t, repo.db.Where("plan_id = ? AND valid_until IS NULL", plan.ID).Find(&assignments).Error)
+	require.Len(t, assignments, 1)
+	var owner HealthProbeKey
+	require.NoError(t, repo.db.First(&owner, assignments[0].ProbeKeyID).Error)
+	require.Equal(t, current.UpstreamChannelID, owner.UpstreamChannelID)
+	require.Equal(t, "in_use", owner.State)
+	var active int64
+	require.NoError(t, repo.db.Model(&HealthProbeKey{}).Where("state = ?", "in_use").Count(&active).Error)
+	require.EqualValues(t, 1, active)
 }

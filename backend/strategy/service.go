@@ -15,12 +15,13 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	healthservice "github.com/bejix/upstream-ops/backend/health"
 	"github.com/bejix/upstream-ops/backend/optimizer"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 13
+const plannerVersion = 19
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -88,6 +89,7 @@ type PolicyUpdate struct {
 	DailyMaxLowerPct         float64                                      `json:"daily_max_lower_pct"`
 	MaxConsecutiveRaises     int                                          `json:"max_consecutive_raises"`
 	MaxConsecutiveLowers     int                                          `json:"max_consecutive_lowers"`
+	ConsecutiveResetMinutes  *int                                         `json:"consecutive_reset_minutes,omitempty"`
 	RaiseToLowerLockMinutes  int                                          `json:"raise_to_lower_lock_minutes"`
 	LowerToRaiseLockMinutes  int                                          `json:"lower_to_raise_lock_minutes"`
 	EmergencyRaiseEnabled    bool                                         `json:"emergency_raise_enabled"`
@@ -125,6 +127,10 @@ type PolicyUpdate struct {
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
 
 func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, error) {
+	if control, ok := s.control.(nativeStrategyControl); ok && control.NativeDataEnabled() {
+		s.executeMu.Lock()
+		defer s.executeMu.Unlock()
+	}
 	floatValues := []float64{
 		input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor, input.TargetDeadband,
 		input.MinRatioChangePct, input.RaiseMinCoverage, input.LowerMinCoverage, input.MinRevenue,
@@ -180,6 +186,9 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	}
 	if input.MaxConsecutiveRaises < 0 || input.MaxConsecutiveRaises > 100 || input.MaxConsecutiveLowers < 0 || input.MaxConsecutiveLowers > 100 {
 		return nil, errors.New("连续同向调整次数必须在 0 到 100 之间")
+	}
+	if input.ConsecutiveResetMinutes != nil && (*input.ConsecutiveResetMinutes < 0 || *input.ConsecutiveResetMinutes > 43200) {
+		return nil, errors.New("连续同向调整计数重置时间必须在 0 到 43200 分钟之间")
 	}
 	if input.RaiseToLowerLockMinutes < 0 || input.RaiseToLowerLockMinutes > 10080 || input.LowerToRaiseLockMinutes < 0 || input.LowerToRaiseLockMinutes > 10080 {
 		return nil, errors.New("反向调价锁定时间必须在 0 到 10080 分钟之间")
@@ -308,6 +317,11 @@ func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, err
 	policy.RaiseMinCoverage, policy.LowerMinCoverage, policy.MinRevenue = input.RaiseMinCoverage, input.LowerMinCoverage, input.MinRevenue
 	policy.DailyMaxRaisePct, policy.DailyMaxLowerPct = input.DailyMaxRaisePct, input.DailyMaxLowerPct
 	policy.MaxConsecutiveRaises, policy.MaxConsecutiveLowers = input.MaxConsecutiveRaises, input.MaxConsecutiveLowers
+	// ConsecutiveResetMinutes is optional: full-object PUTs from older clients
+	// omit it and must keep the stored value instead of disabling the reset.
+	if input.ConsecutiveResetMinutes != nil {
+		policy.ConsecutiveResetMinutes = *input.ConsecutiveResetMinutes
+	}
 	policy.RaiseToLowerLockMinutes, policy.LowerToRaiseLockMinutes = input.RaiseToLowerLockMinutes, input.LowerToRaiseLockMinutes
 	policy.EmergencyRaiseEnabled, policy.EmergencyMargin, policy.EmergencyMaxRaisePct = input.EmergencyRaiseEnabled, input.EmergencyMargin, input.EmergencyMaxRaisePct
 	policy.MaxPrimaryShare, policy.MinPrimaryChannels = input.MaxPrimaryShare, input.MinPrimaryChannels
@@ -374,10 +388,22 @@ type PlanDetail struct {
 }
 
 type Overview struct {
-	Policy           *storage.StrategyPolicy       `json:"policy"`
-	LatestPlan       *PlanDetail                   `json:"latest_plan,omitempty"`
-	PendingApprovals int                           `json:"pending_approvals"`
-	LastExecution    *storage.StrategyExecutionRun `json:"last_execution,omitempty"`
+	Policy                  *storage.StrategyPolicy       `json:"policy"`
+	LatestPlan              *PlanDetail                   `json:"latest_plan,omitempty"`
+	PendingApprovals        int                           `json:"pending_approvals"`
+	LastExecution           *storage.StrategyExecutionRun `json:"last_execution,omitempty"`
+	NativeRoutingReady      bool                          `json:"native_routing_ready"`
+	NativePricingReady      bool                          `json:"native_pricing_ready"`
+	NativePricingAllowed    bool                          `json:"native_pricing_allowed"`
+	NativePricingAutomation *NativeAutomationView         `json:"native_pricing_automation,omitempty"`
+	NativeAutomation        *NativeAutomationView         `json:"native_automation,omitempty"`
+}
+
+// NativeRoutingReady reports transport capabilities without reading shared
+// automation settings or producing global statistics.
+func (s *Service) NativeRoutingReady() bool {
+	control, ok := s.control.(nativeStrategyControl)
+	return ok && control.NativeDataEnabled() && control.ChannelControlsReady()
 }
 
 func (s *Service) Overview() (*Overview, error) {
@@ -390,6 +416,18 @@ func (s *Service) Overview() (*Overview, error) {
 		return nil, err
 	}
 	overview := &Overview{Policy: policy}
+	if control, ok := s.control.(nativeStrategyPricingControl); ok {
+		overview.NativePricingReady = control.StrategyPricingControlsReady()
+	}
+	if control, ok := s.control.(nativeStrategyControl); ok {
+		overview.NativeRoutingReady = control.NativeDataEnabled() && control.ChannelControlsReady()
+		if overview.NativeRoutingReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			overview.NativeAutomation, _ = s.NativeAutomation(ctx)
+			overview.NativePricingAutomation, _ = s.NativePricingAutomation(ctx)
+			cancel()
+		}
+	}
 	for _, plan := range plans {
 		if plan.Status == "approval_required" || plan.Status == "approved" || plan.Status == "partially_applied" || plan.Status == "applied_with_blocks" {
 			overview.PendingApprovals++
@@ -477,6 +515,9 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err != nil {
 		return nil, err
 	}
+	if err := s.recoverNativeAutomation(ctx); err != nil {
+		return nil, err
+	}
 	if !policy.Enabled {
 		return nil, errors.New("策略已停用")
 	}
@@ -495,9 +536,6 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	facts24, err := s.margins.ListFacts(downstreamItem.ID, now.Add(-24*time.Hour), now)
 	if err != nil {
 		return nil, err
-	}
-	if len(facts24) == 0 {
-		return nil, errors.New("最近 24 小时没有可用于策略评估的毛利数据")
 	}
 	facts1, err := s.margins.ListFacts(downstreamItem.ID, now.Add(-time.Hour), now)
 	if err != nil {
@@ -561,7 +599,13 @@ func (s *Service) maybeExecuteAutomatically(ctx context.Context, policy storage.
 		}
 		return detail
 	}
-	if _, err := s.execute(ctx, detail.ID, 0, "scheduler", false, "", true); err != nil {
+	var executeErr error
+	if control, ok := s.control.(nativeStrategyControl); ok && control.NativeDataEnabled() {
+		executeErr = s.executeNativeAutomatically(ctx, policy, detail.ID)
+	} else {
+		_, executeErr = s.execute(ctx, detail.ID, 0, "scheduler", false, "", true)
+	}
+	if err := executeErr; err != nil {
 		if s.log != nil {
 			s.log.Warn("automatic strategy execution failed", "plan", detail.ID, "err", err)
 		}
@@ -652,6 +696,10 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 		signal := channelHealth{state: storage.HealthStateUnknown, rawState: storage.HealthStateUnknown, reason: "暂无健康快照"}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
 			signal.state, signal.rawState, signal.reason = snapshot.State, snapshot.State, snapshot.Reason
+			if baseline := healthservice.RecoveryBaseline(&snapshot); baseline.State != snapshot.State {
+				signal.state = baseline.State
+				signal.reason = "健康证据过期，等待故障恢复验证"
+			}
 		}
 		if !target.Enabled {
 			// Disabling monitoring means health is unknown; it does not disable the

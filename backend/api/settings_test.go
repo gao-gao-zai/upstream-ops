@@ -2,15 +2,22 @@ package api
 
 import (
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetSettingsDoesNotExposeAuthenticationSecrets(t *testing.T) {
@@ -23,7 +30,7 @@ func TestGetSettingsDoesNotExposeAuthenticationSecrets(t *testing.T) {
 	}
 	router := gin.New()
 	registerSettings(router.Group("/api"), &Deps{
-		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
+		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
 	})
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/settings/config", nil))
@@ -65,7 +72,7 @@ func TestSaveSettingsKeepsAppVersion(t *testing.T) {
 	r := gin.New()
 	api := r.Group("/api")
 	registerSettings(api, &Deps{
-		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
+		Runtime: runtimeconfig.New(path, "", nil, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
 	})
 
 	body := `{
@@ -104,4 +111,99 @@ func TestSaveSettingsKeepsAppVersion(t *testing.T) {
 	if got.Upstream.TimeoutSeconds != 45 || got.Upstream.UserAgent != "custom-agent" {
 		t.Fatalf("upstream = %#v", got.Upstream)
 	}
+}
+
+func TestSettingsAndNotificationsDelegationCoordination(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, config.Save(path, &config.Config{}))
+
+	dispatcher := notify.NewDispatcher(nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), notify.Policy{
+		DelegatedEvents: []storage.NotificationEvent{storage.EventBalanceLow},
+	})
+	bridgeEnabled := false
+	ackTime := time.Unix(1796528400, 0)
+	dispatcher.SetNativeBridgeStatusProvider(func() notify.NativeBridgeStatus {
+		if !bridgeEnabled {
+			return notify.NativeBridgeStatus{}
+		}
+		return notify.NativeBridgeStatus{
+			Enabled:   true,
+			Healthy:   true,
+			LastAckAt: ackTime,
+		}
+	})
+
+	deps := &Deps{
+		Runtime:    runtimeconfig.New(path, "", nil, dispatcher, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil),
+		Dispatcher: dispatcher,
+	}
+	r := gin.New()
+	apiGroup := r.Group("/api")
+	registerSettings(apiGroup, deps)
+	registerNotifications(apiGroup, deps)
+
+	// Reject non-delegatable event with 400.
+	badBody := `{
+		"app":{"title":"Ops","notificationPrefix":"[Ops] "},
+		"auth":{"enabled":false,"username":"admin","password":"","tokenSecret":"","sessionTTLHours":168},
+		"scheduler":{"balanceCron":"37 */15 * * * *","rateCron":"13 */30 * * * *","concurrency":4,"retention":{"cron":"0 17 3 * * *"}},
+		"notifications":{"batchRateChanges":true,"balanceLowCooldownMinutes":60,"sendMaxAttempts":3,"delegatedEvents":["balance_low","rate_changed"]}
+	}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/config", strings.NewReader(badBody))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Accept valid delegatable events, deduplicate and canonicalize.
+	goodBody := `{
+		"app":{"title":"Ops","notificationPrefix":"[Ops] "},
+		"auth":{"enabled":false,"username":"admin","password":"","tokenSecret":"","sessionTTLHours":168},
+		"scheduler":{"balanceCron":"37 */15 * * * *","rateCron":"13 */30 * * * *","concurrency":4,"retention":{"cron":"0 17 3 * * *"}},
+		"notifications":{"batchRateChanges":true,"balanceLowCooldownMinutes":60,"sendMaxAttempts":3,"delegatedEvents":["monitor_failed","balance_low","balance_low"]}
+	}`
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/settings/config", strings.NewReader(goodBody))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	saved, err := config.LoadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"balance_low", "monitor_failed"}, saved.Notifications.DelegatedEvents)
+
+	// Bridge disabled: effective_delegated_events is empty on both endpoints.
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/notifications/coordination", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var coordResp struct {
+		Data notifyCoordinationView `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &coordResp))
+	assert.False(t, coordResp.Data.BridgeEnabled)
+	assert.Equal(t, []string{"balance_low", "login_failed", "monitor_failed"}, coordResp.Data.DelegatableEvents)
+	assert.Equal(t, []string{"balance_low"}, coordResp.Data.ConfiguredDelegatedEvents)
+	assert.Empty(t, coordResp.Data.EffectiveDelegatedEvents)
+
+	// Enable bridge and check GET /api/settings/config carries live coordination.
+	bridgeEnabled = true
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings/config", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var cfgResp struct {
+		Data struct {
+			NotifyCoordination notifyCoordinationView `json:"notify_coordination"`
+			Config             struct {
+				Notifications config.NotificationsConfig `json:"notifications"`
+			} `json:"config"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &cfgResp))
+	assert.True(t, cfgResp.Data.NotifyCoordination.BridgeEnabled)
+	assert.True(t, cfgResp.Data.NotifyCoordination.BridgeHealthy)
+	require.NotNil(t, cfgResp.Data.NotifyCoordination.LastAckAt)
+	assert.Equal(t, ackTime.Unix(), *cfgResp.Data.NotifyCoordination.LastAckAt)
+	assert.Equal(t, []string{"balance_low"}, cfgResp.Data.NotifyCoordination.EffectiveDelegatedEvents)
+	assert.Equal(t, []string{"balance_low", "monitor_failed"}, cfgResp.Data.Config.Notifications.DelegatedEvents)
 }
