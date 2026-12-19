@@ -42,12 +42,15 @@ type upstreamUsageSource interface {
 }
 
 type Service struct {
-	repo             *storage.Health
-	downstream       downstreamSource
-	upstream         upstreamUsageSource
-	events           eventbus.Publisher
-	log              *slog.Logger
-	mu               sync.Mutex
+	repo       *storage.Health
+	downstream downstreamSource
+	upstream   upstreamUsageSource
+	events     eventbus.Publisher
+	log        *slog.Logger
+	// Passive ingestion must finish before the host will ACK a log page.
+	// Never hold its lock while fetching probe costs from suppliers.
+	ingestMu         sync.Mutex
+	probeUsageMu     sync.Mutex
 	collectMu        sync.Mutex
 	snapshotMu       sync.Mutex
 	syncMu           sync.Mutex

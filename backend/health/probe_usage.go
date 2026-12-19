@@ -14,8 +14,8 @@ import (
 const probeUsageLookback = 2 * time.Hour
 
 func (s *Service) CollectProbeUsage(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.probeUsageMu.Lock()
+	defer s.probeUsageMu.Unlock()
 
 	if err := s.repo.BackfillProbeKeys(); err != nil {
 		return err

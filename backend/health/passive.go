@@ -87,8 +87,8 @@ func (s *Service) IngestNativeLogs(ctx context.Context, logs []downstream.Health
 	if len(logs) > 128 {
 		return errors.New("native health batch exceeds limit")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.ingestMu.Lock()
+	defer s.ingestMu.Unlock()
 	item, err := s.downstream.Get()
 	if err != nil {
 		return err
