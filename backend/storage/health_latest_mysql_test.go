@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -11,12 +12,12 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Run alone against disposable MySQL 8.4 with TEST_HEALTH_MYSQL_DSN set to
-// health_ops_test?parseTime=true. Never reuse or migrate an existing table.
+// Use a separate disposable MySQL 8.4 database (health_latest_test?parseTime=true).
+// The health package's database matrix can run concurrently in health_ops_test.
 func TestHealthLatestObservationTimesMySQL(t *testing.T) {
-	dsn := os.Getenv("TEST_HEALTH_MYSQL_DSN")
+	dsn := os.Getenv("TEST_HEALTH_LATEST_MYSQL_DSN")
 	if dsn == "" {
-		t.Skip("isolated MySQL not configured")
+		t.Skip("TEST_HEALTH_LATEST_MYSQL_DSN not configured")
 	}
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{Logger: logger.Discard})
 	if err != nil {
@@ -30,13 +31,27 @@ func TestHealthLatestObservationTimesMySQL(t *testing.T) {
 	pool.SetMaxIdleConns(1)
 	var name, version string
 	require.NoError(t, db.Raw("SELECT DATABASE(), VERSION()").Row().Scan(&name, &version))
-	require.Equal(t, "health_ops_test", name, "only disposable databases are permitted")
+	require.Equal(t, "health_latest_test", name, "only the dedicated disposable database is permitted")
 	t.Logf("MySQL %s", version)
 	require.False(t, db.Migrator().HasTable(&HealthObservation{}))
 	require.NoError(t, db.Migrator().CreateTable(&HealthObservation{}))
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&HealthObservation{})) })
 	repo := NewHealth(db)
 	checkLatestObservationCases(t, repo)
+	t.Run("CancelAfterFirstBatch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		trace := &latestBatchTrace{Interface: logger.Discard, cancel: cancel}
+		scoped := NewHealth(db.Session(&gorm.Session{Logger: trace})).WithContext(ctx)
+		ids := make([]uint, 2*latestObservationBatchSize+1)
+		for i := range ids {
+			ids[i] = uint(i + 1)
+		}
+		got, err := scoped.LatestObservationTimes(ids)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got, "partial freshness results must not reach the scheduler")
+		require.Equal(t, []int64{latestObservationBatchSize}, trace.rows)
+	})
 	sparse := seedSparseLatestTargets(t, repo)
 	before := sparseLatestReads(t, repo, sparse)
 	compareLatestObservationPlans(t, repo)
@@ -45,6 +60,20 @@ func TestHealthLatestObservationTimesMySQL(t *testing.T) {
 	// Allow small changes in plan overhead, but no scan of unrelated probes
 	// for each target whose final probe is missing or very old.
 	require.LessOrEqual(t, after, before+16*uint64(len(sparse)))
+}
+
+// GORM traces Scan after consuming and closing the rows, so cancellation
+// happens between batches without relying on query timings.
+type latestBatchTrace struct {
+	logger.Interface
+	cancel context.CancelFunc
+	rows   []int64
+}
+
+func (l *latestBatchTrace) Trace(_ context.Context, _ time.Time, result func() (string, int64), _ error) {
+	_, rows := result()
+	l.rows = append(l.rows, rows)
+	l.cancel()
 }
 
 func checkLatestObservationCases(t *testing.T, repo *Health) {

@@ -461,6 +461,27 @@ func TestBackfillStaleTargetsHotChannelDoesNotSuppressQuietChannel(t *testing.T)
 	}
 }
 
+func TestDueBackfillTargetsCancelsFreshnessQuery(t *testing.T) {
+	repo, db := openBackfillTestRepoWithDB(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var queryCtx context.Context
+	require.NoError(t, db.Callback().Row().Before("gorm:row").Register("test:cancel-freshness", func(tx *gorm.DB) {
+		queryCtx = tx.Statement.Context
+		cancel()
+	}))
+	target := storage.HealthTarget{
+		ID: 1, AutoBackfillEnabled: true, UpstreamChannelID: 7, UpstreamKeyID: 8,
+		BackfillModel: "fixture", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+	}
+	service := &Service{repo: repo}
+	due, err := service.dueBackfillTargets(ctx, []storage.HealthTarget{target}, time.Now(), storage.HealthSettings{})
+	require.NotNil(t, queryCtx)
+	require.ErrorIs(t, queryCtx.Err(), context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, due)
+}
+
 func TestDueBackfillTargetsUsesHealthStateIntervals(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now().Truncate(time.Millisecond)

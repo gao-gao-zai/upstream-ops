@@ -249,6 +249,9 @@ func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealth
 	}
 	if r.db.Dialector.Name() == "mysql" {
 		for ids := range slices.Chunk(targetIDs, latestObservationBatchSize) {
+			if err := r.db.Statement.Context.Err(); err != nil {
+				return nil, err
+			}
 			var rows []struct {
 				TargetID                     uint
 				LatestHealthObservationTimes `gorm:"embedded"`

@@ -118,7 +118,8 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	snapshots, err := s.repo.ListSnapshots()
+	repo := s.repo.WithContext(ctx)
+	snapshots, err := repo.ListSnapshots()
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +139,7 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 	if len(eligible) == 0 {
 		return nil, nil
 	}
-	latest, err := s.repo.LatestObservationTimes(storage.SortedTargetIDs(eligible))
+	latest, err := repo.LatestObservationTimes(storage.SortedTargetIDs(eligible))
 	if err != nil {
 		return nil, err
 	}
