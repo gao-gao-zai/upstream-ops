@@ -84,6 +84,12 @@ func TestMarginSettlementDatabaseMatrix(t *testing.T) {
 					}
 				}
 				check(8, 3, 8)
+				foreign := replacement
+				foreign.DownstreamID = 2
+				for _, invalid := range []MarginFact{outside, foreign} {
+					require.Error(t, repo.ReplaceStandaloneFacts(1, start, end, []MarginFact{replacement, invalid}))
+					check(8, 3, 8)
+				}
 				require.NoError(t, repo.ReplaceStandaloneFacts(1, start, end, []MarginFact{replacement}))
 				check(17, 8)
 				require.NoError(t, repo.ReplaceStandaloneFacts(1, start, end, nil))

@@ -108,6 +108,11 @@ func (r *Margins) ActivePriceSnapshot(sourceType string, sourceID uint) (*Margin
 }
 
 func (r *Margins) AppendKeyUsage(snapshot *MarginKeyUsageSnapshot) error {
+	if r.db.Dialector.Name() == "sqlite" {
+		// SQLite orders timestamps as text. Match the collector's historical
+		// time.Now() location even when importing a sample in another zone.
+		snapshot.SampledAt = snapshot.SampledAt.Local()
+	}
 	return r.db.Clauses(clause.OnConflict{DoNothing: true}).Create(snapshot).Error
 }
 
@@ -115,6 +120,9 @@ func (r *Margins) AppendKeyUsage(snapshot *MarginKeyUsageSnapshot) error {
 // sample on either side if the boundary itself was not sampled. Keep both index
 // lookups in the same statement so a concurrent collection cannot split a read.
 func (r *Margins) KeyUsageWindow(upstreamChannelID uint, upstreamKeyID int64, start, end time.Time) ([]MarginKeyUsageSnapshot, error) {
+	if r.db.Dialector.Name() == "sqlite" {
+		start, end = start.Local(), end.Local()
+	}
 	key := func() *gorm.DB {
 		return r.db.Model(&MarginKeyUsageSnapshot{}).
 			Where("upstream_channel_id = ? AND upstream_key_id = ?", upstreamChannelID, upstreamKeyID)
@@ -128,6 +136,9 @@ func (r *Margins) KeyUsageWindow(upstreamChannelID uint, upstreamKeyID int64, st
 }
 
 func (r *Margins) KeyUsageAround(upstreamChannelID uint, upstreamKeyID int64, start, end time.Time) (*MarginKeyUsageSnapshot, *MarginKeyUsageSnapshot, error) {
+	if r.db.Dialector.Name() == "sqlite" {
+		start, end = start.Local(), end.Local()
+	}
 	var before, after MarginKeyUsageSnapshot
 	errBefore := r.db.Where("upstream_channel_id = ? AND upstream_key_id = ? AND sampled_at <= ?", upstreamChannelID, upstreamKeyID, start).
 		Order("sampled_at DESC").First(&before).Error
@@ -172,6 +183,11 @@ func (r *Margins) DeleteFactsForBucket(downstreamID uint, start, end time.Time) 
 // ReplaceStandaloneFacts replaces the entire window, including settled v1
 // hours. Only native settlement treats those hours as immutable imports.
 func (r *Margins) ReplaceStandaloneFacts(downstreamID uint, start, end time.Time, facts []MarginFact) error {
+	for _, fact := range facts {
+		if fact.DownstreamID != downstreamID || fact.BucketStart.Before(start) || !fact.BucketStart.Before(end) {
+			return errors.New("结算记录超出替换范围")
+		}
+	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		repo := NewMargins(tx)
 		if err := repo.DeleteFactsForBucket(downstreamID, start, end); err != nil {
