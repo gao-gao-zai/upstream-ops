@@ -70,3 +70,31 @@ func TestSelectedHealthReadsRetainScopeAndAvoidEmptyScans(t *testing.T) {
 	_, err = scoped.WithContext(ctx).SnapshotStates(ids)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestSelectedHealthReadsPreserveLegacyOverridesBeforeMigration(t *testing.T) {
+	repo := openHealthTestDB(t)
+	require.NoError(t, repo.db.Delete(&HealthSettings{}, 1).Error)
+	legacy := HealthTarget{DownstreamID: 1, DownstreamChannelID: 9, Name: "legacy", BackfillDelaySeconds: 120, StaleAfterSeconds: 900, AvailabilityDegraded: 0.91, AvailabilityOpen: 0.72, TTFTDegradedMS: 9500, PollIntervalSeconds: 70}
+	require.NoError(t, repo.db.Create(&legacy).Error)
+	read, _, err := repo.ReadOnly().LoadHealthTargets(false, -1, nil)
+	require.NoError(t, err)
+	require.Len(t, read, 1)
+	require.Equal(t, 900, read[0].EffectiveThresholds.Unknown.StaleAfterSeconds)
+	require.NotNil(t, read[0].BackfillDelaySecondsOverride)
+	require.NotNil(t, read[0].PollIntervalSecondsOverride)
+	var count int64
+	require.NoError(t, repo.db.Model(&HealthSettings{}).Count(&count).Error)
+	require.Zero(t, count)
+	var raw HealthTarget
+	require.NoError(t, repo.db.First(&raw, legacy.ID).Error)
+	require.Nil(t, raw.StaleAfterSecondsOverride)
+	_, err = repo.Settings()
+	require.NoError(t, err)
+	migrated, err := repo.ListTargets(false)
+	require.NoError(t, err)
+	require.Len(t, migrated, 1)
+	// Migration also updates UpdatedAt; compare only the actual policy.
+	require.Equal(t, migrated[0].EffectiveThresholds, read[0].EffectiveThresholds)
+	require.Equal(t, migrated[0].BackfillDelaySecondsOverride, read[0].BackfillDelaySecondsOverride)
+	require.Equal(t, migrated[0].PollIntervalSecondsOverride, read[0].PollIntervalSecondsOverride)
+}

@@ -212,11 +212,55 @@ func hydrateHealthTarget(target *HealthTarget, settings HealthSettings) {
 	ApplyHealthTargetThresholdLegacyFields(target)
 }
 
+// Before the first settings migration the legacy columns hold per-channel
+// overrides. A read-only projection must show exactly what migration would keep.
+func legacyHealthOverrides(target *HealthTarget, settings HealthSettings) map[string]any {
+	overrides := map[string]any{}
+	if target.BackfillDelaySeconds != settings.BackfillDelaySeconds {
+		value := target.BackfillDelaySeconds
+		target.BackfillDelaySecondsOverride = &value
+		overrides["backfill_delay_seconds_override"] = &value
+	}
+	if target.StaleAfterSeconds != settings.StaleAfterSeconds {
+		value := target.StaleAfterSeconds
+		target.StaleAfterSecondsOverride = &value
+		overrides["stale_after_seconds_override"] = &value
+	}
+	if target.AvailabilityDegraded != settings.AvailabilityDegraded {
+		value := target.AvailabilityDegraded
+		target.AvailabilityDegradedOverride = &value
+		overrides["availability_degraded_override"] = &value
+	}
+	if target.AvailabilityOpen != settings.AvailabilityOpen {
+		value := target.AvailabilityOpen
+		target.AvailabilityOpenOverride = &value
+		overrides["availability_open_override"] = &value
+	}
+	if target.TTFTDegradedMS != settings.TTFTDegradedMS {
+		value := target.TTFTDegradedMS
+		target.TTFTDegradedMSOverride = &value
+		overrides["ttft_degraded_ms_override"] = &value
+	}
+	if target.PollIntervalSeconds != settings.PollIntervalSeconds {
+		value := target.PollIntervalSeconds
+		target.PollIntervalSecondsOverride = &value
+		overrides["poll_interval_seconds_override"] = &value
+	}
+	return overrides
+}
+
 func (r *Health) Settings() (*HealthSettings, error) {
+	return r.settingsForTargets(nil)
+}
+
+func (r *Health) settingsForTargets(selected []HealthTarget) (*HealthSettings, error) {
 	var settings HealthSettings
 	err := r.db.First(&settings, 1).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		settings = defaultHealthSettings()
+		for i := range selected {
+			legacyHealthOverrides(&selected[i], settings)
+		}
 		if r.readOnly {
 			return &settings, nil
 		}
@@ -229,31 +273,7 @@ func (r *Health) Settings() (*HealthSettings, error) {
 				return err
 			}
 			for _, target := range targets {
-				overrides := map[string]any{}
-				if target.BackfillDelaySeconds != settings.BackfillDelaySeconds {
-					value := target.BackfillDelaySeconds
-					overrides["backfill_delay_seconds_override"] = &value
-				}
-				if target.StaleAfterSeconds != settings.StaleAfterSeconds {
-					value := target.StaleAfterSeconds
-					overrides["stale_after_seconds_override"] = &value
-				}
-				if target.AvailabilityDegraded != settings.AvailabilityDegraded {
-					value := target.AvailabilityDegraded
-					overrides["availability_degraded_override"] = &value
-				}
-				if target.AvailabilityOpen != settings.AvailabilityOpen {
-					value := target.AvailabilityOpen
-					overrides["availability_open_override"] = &value
-				}
-				if target.TTFTDegradedMS != settings.TTFTDegradedMS {
-					value := target.TTFTDegradedMS
-					overrides["ttft_degraded_ms_override"] = &value
-				}
-				if target.PollIntervalSeconds != settings.PollIntervalSeconds {
-					value := target.PollIntervalSeconds
-					overrides["poll_interval_seconds_override"] = &value
-				}
+				overrides := legacyHealthOverrides(&target, settings)
 				if len(overrides) > 0 {
 					if err := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(overrides).Error; err != nil {
 						return err
@@ -473,7 +493,7 @@ func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) (
 	if err := q.Find(&list).Error; err != nil {
 		return nil, nil, err
 	}
-	settings, err := r.Settings()
+	settings, err := r.settingsForTargets(list)
 	if err != nil {
 		return nil, nil, err
 	}
