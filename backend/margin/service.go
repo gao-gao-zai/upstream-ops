@@ -220,28 +220,35 @@ func (s *Service) Refresh(ctx context.Context) error {
 	return s.Settle(ctx, now.Truncate(time.Hour), now, false)
 }
 
+// Both modes replace hourly facts. Re-read complete historical hours and only
+// the elapsed part of the current hour, using the same location as BucketStart.
+func settlementWindow(start, end, now time.Time) (time.Time, time.Time) {
+	start, end = start.In(shanghai), end.In(shanghai)
+	if !end.After(start) || !start.Before(now) {
+		return start, start
+	}
+	start = start.Truncate(time.Hour)
+	if rounded := end.Truncate(time.Hour); !rounded.Equal(end) {
+		end = rounded.Add(time.Hour)
+	}
+	if end.After(now) {
+		end = now.In(shanghai)
+	}
+	return start, end
+}
+
 func (s *Service) settle(ctx context.Context, start, end time.Time, backfill bool) error {
 	item, err := s.downstream.Get()
 	if err != nil {
 		return err
 	}
+	start, end = settlementWindow(start, end, time.Now())
 	if !item.Enabled || !end.After(start) {
 		return nil
 	}
 	pricing, err := s.downstream.MarginPricing(ctx)
 	if err != nil {
 		return err
-	}
-	if s.nativeEnabled() {
-		// Facts are hourly. Read complete historical buckets so a partial
-		// requested window cannot replace the rest of an already settled hour.
-		start = start.In(shanghai).Truncate(time.Hour)
-		if rounded := end.In(shanghai).Truncate(time.Hour); !rounded.Equal(end) {
-			end = rounded.Add(time.Hour)
-			if now := time.Now(); end.After(now) {
-				end = now
-			}
-		}
 	}
 	logs, err := s.downstream.MarginLogs(ctx, start, end)
 	if err != nil {

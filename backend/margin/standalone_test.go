@@ -93,6 +93,42 @@ func TestSettlementSnapshotStandaloneMissingUsage(t *testing.T) {
 		require.Zero(t, summary.CoverageRate)
 		require.Nil(t, summary.Cost)
 	})
+	t.Run("missing downstream price during backfill", func(t *testing.T) {
+		f := newSettlementSnapshot(t, false)
+		f.down.pricing.GroupRatios = nil
+		summary, rows := f.settle(t, 2*time.Hour, true)
+		for _, row := range rows {
+			require.Equal(t, storage.MarginQualityIncomplete, row.Quality)
+			require.Zero(t, row.ExpectedRevenue)
+			require.Zero(t, row.ExpectedCost)
+		}
+		require.Nil(t, summary.Cost)
+	})
+	t.Run("observations without downstream price", func(t *testing.T) {
+		f := newSettlementSnapshot(t, false)
+		f.down.pricing.GroupRatios = nil
+		f.up.result = &connector.MarginUsageResult{QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{
+			{CreatedAt: f.start, Quota: 60}, {CreatedAt: f.start.Add(time.Hour), Quota: 90},
+		}}
+		summary, _ := f.settle(t, 2*time.Hour, false)
+		require.Zero(t, summary.ExpectedCost)
+		require.Equal(t, storage.MarginQualityExact, summary.Quality)
+		checkSnapshotProfit(t, summary, 0.5, 3.5, 0.875)
+	})
+	t.Run("positive charge without revenue", func(t *testing.T) {
+		f := newSettlementSnapshot(t, false)
+		f.down.logs[0].Quota = 0
+		f.up.result = &connector.MarginUsageResult{QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{
+			{CreatedAt: f.start, Quota: 60}, {CreatedAt: f.start.Add(time.Hour), Quota: 0},
+		}}
+		end := f.start.Add(2 * time.Hour)
+		require.NoError(t, f.svc.Settle(context.Background(), f.start, end, false))
+		rows, err := f.svc.repo.ListFacts(1, f.start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		require.Equal(t, storage.MarginQualityIncomplete, rows[0].Quality)
+		require.Equal(t, storage.MarginQualityExact, rows[1].Quality)
+	})
 	t.Run("shared key", func(t *testing.T) {
 		f := newSettlementSnapshot(t, false)
 		require.NoError(t, f.db.Create(&storage.DownstreamKeyBinding{
