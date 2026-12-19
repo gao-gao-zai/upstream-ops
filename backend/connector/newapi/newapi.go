@@ -350,16 +350,16 @@ func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, 
 }
 
 type marginLog struct {
-	RequestID        string  `json:"request_id"`
-	ID               int64   `json:"id"`
-	CreatedAt        int64   `json:"created_at"`
-	ModelName        string  `json:"model_name"`
-	Group            string  `json:"group"`
-	Quota            float64 `json:"quota"`
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	TokenID          int64   `json:"token_id"`
-	Other            string  `json:"other"`
+	RequestID        string   `json:"request_id"`
+	ID               int64    `json:"id"`
+	CreatedAt        int64    `json:"created_at"`
+	ModelName        string   `json:"model_name"`
+	Group            string   `json:"group"`
+	Quota            *float64 `json:"quota"`
+	PromptTokens     int64    `json:"prompt_tokens"`
+	CompletionTokens int64    `json:"completion_tokens"`
+	TokenID          int64    `json:"token_id"`
+	Other            string   `json:"other"`
 }
 
 // readMarginUsage 分页读取同一账号的消费日志。只为调用方选中的 Key 保留记录。
@@ -451,6 +451,18 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			if result == nil {
 				continue
 			}
+			var quota float64
+			if item.Quota != nil {
+				quota = *item.Quota
+			} else if !probeBatch {
+				// NewAPI can include the end second. An out-of-window row
+				// cannot invalidate a margin window or supply its cost.
+				at := time.Unix(item.CreatedAt, 0)
+				if item.CreatedAt != 0 && (at.Before(start) || !end.IsZero() && !at.Before(end)) {
+					continue
+				}
+				return 0, errors.New("newapi margin logs missing quota")
+			}
 			if probeBatch && item.RequestID != "" {
 				key := requestKey{item.TokenID, item.RequestID}
 				if prior := requestPages[key]; prior != 0 && prior != page {
@@ -464,7 +476,7 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			_ = json.Unmarshal([]byte(item.Other), &other)
 			result.Records = append(result.Records, connector.MarginUsageRecord{
 				RemoteID: item.ID, CreatedAt: time.Unix(item.CreatedAt, 0), ModelName: item.ModelName,
-				GroupName: item.Group, Quota: item.Quota, PromptTokens: item.PromptTokens,
+				GroupName: item.Group, Quota: quota, PromptTokens: item.PromptTokens,
 				CompletionTokens: item.CompletionTokens, CacheTokens: other.CacheTokens,
 			})
 		}

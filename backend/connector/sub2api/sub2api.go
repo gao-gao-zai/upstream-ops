@@ -344,7 +344,7 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 				ID                  int64     `json:"id"`
 				CreatedAt           time.Time `json:"created_at"`
 				Model               string    `json:"model"`
-				ActualCost          float64   `json:"actual_cost"`
+				ActualCost          *float64  `json:"actual_cost"`
 				InputTokens         int64     `json:"input_tokens"`
 				OutputTokens        int64     `json:"output_tokens"`
 				CacheCreationTokens int64     `json:"cache_creation_tokens"`
@@ -363,13 +363,16 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 			if item.CreatedAt.Before(query.Start) || !item.CreatedAt.Before(query.End) {
 				continue
 			}
+			if item.ActualCost == nil {
+				return nil, errors.New("sub2api margin usage missing actual_cost")
+			}
 			groupName := ""
 			if item.Group != nil {
 				groupName = item.Group.Name
 			}
 			records = append(records, connector.MarginUsageRecord{
 				RemoteID: item.ID, CreatedAt: item.CreatedAt, ModelName: item.Model, GroupName: groupName,
-				Quota: item.ActualCost, PromptTokens: item.InputTokens, CompletionTokens: item.OutputTokens,
+				Quota: *item.ActualCost, PromptTokens: item.InputTokens, CompletionTokens: item.OutputTokens,
 				CacheTokens: item.CacheCreationTokens + item.CacheReadTokens,
 			})
 		}
@@ -387,12 +390,15 @@ func (c *Client) getCumulativeMarginUsage(ctx context.Context, ch *connector.Cha
 		return nil, err
 	}
 	var raw struct {
-		QuotaUsed float64 `json:"quota_used"`
+		QuotaUsed *float64 `json:"quota_used"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-	return &connector.MarginUsageResult{QuotaPerUnit: 1, CumulativeUsage: &raw.QuotaUsed}, nil
+	if raw.QuotaUsed == nil {
+		return nil, errors.New("sub2api cumulative margin usage missing quota_used")
+	}
+	return &connector.MarginUsageResult{QuotaPerUnit: 1, CumulativeUsage: raw.QuotaUsed}, nil
 }
 
 func (c *Client) rechargeMultiplier(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) *float64 {

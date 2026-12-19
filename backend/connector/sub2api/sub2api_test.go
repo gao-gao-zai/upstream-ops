@@ -340,6 +340,47 @@ func TestGetMarginUsageFallsBackToCumulativeUsage(t *testing.T) {
 	}
 }
 
+func TestGetMarginUsageRequiresExplicitCosts(t *testing.T) {
+	for _, tc := range []struct {
+		name, detail, counter string
+		wantError             bool
+	}{
+		{"missing detail", "", `{"quota_used":0}`, false},
+		{"null detail", `,"actual_cost":null`, `{"quota_used":0}`, false},
+		{"missing counter", "", `{}`, true},
+		{"null counter", "", `{"quota_used":null}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/usage", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"items":[
+					{"created_at":"2026-07-14T00:05:00Z","actual_cost":2},
+					{"created_at":"2026-07-14T00:15:00Z"` + tc.detail + `}
+				]}}`))
+			})
+			mux.HandleFunc("/api/v1/keys/1470", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"data":` + tc.counter + `}`))
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			start := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
+			result, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, connector.MarginUsageQuery{
+				Start: start, End: start.Add(time.Hour), KeyID: 1470,
+			})
+			if tc.wantError {
+				require.ErrorContains(t, err, "missing actual_cost")
+				require.ErrorContains(t, err, "missing quota_used")
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, result.Records)
+			require.NotNil(t, result.CumulativeUsage)
+			require.Zero(t, *result.CumulativeUsage)
+		})
+	}
+}
+
 func TestGetBalanceAppliesManualRechargeMultiplier(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {

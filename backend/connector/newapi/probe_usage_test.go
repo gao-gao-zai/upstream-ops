@@ -162,6 +162,42 @@ func TestMarginUsageWithoutTotalAndWithOptionalKey(t *testing.T) {
 	}
 }
 
+func TestMarginUsageRequiresExplicitQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+	}{
+		{"zero", `,"quota":0`},
+		{"missing", ""},
+		{"null", `,"quota":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"success":true,"data":{}}`))
+			})
+			mux.HandleFunc("/api/log/self", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"success":true,"data":{"items":[
+					{"token_id":8,"created_at":1000},{"token_id":7,"created_at":2000},
+					{"token_id":7,"created_at":1001,"quota":2},{"token_id":7,"created_at":1002` + tc.field + `}
+				]}}`))
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			result, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, connector.MarginUsageQuery{
+				Start: time.Unix(1000, 0), End: time.Unix(2000, 0), KeyID: 7,
+			})
+			if tc.name != "zero" {
+				require.ErrorContains(t, err, "missing quota")
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, result.Records, 2)
+			require.Zero(t, result.Records[1].Quota)
+		})
+	}
+}
+
 // Ordinary margin readers have a live end time and may see a growing total.
 func TestMarginUsageAllowsLiveWindowToGrow(t *testing.T) {
 	mux := http.NewServeMux()
