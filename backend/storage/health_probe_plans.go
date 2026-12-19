@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -252,7 +254,9 @@ func (r *Health) IsProbeKeyReserved(accountID uint, keyID int64) (bool, error) {
 
 func (r *Health) BackfillProbeKeys() error {
 	var plans []HealthProbePlan
-	if err := r.db.Where("probe_only = ?", true).Order("id ASC").Find(&plans).Error; err != nil {
+	if err := r.nativeScope.upstream(r.db, "upstream_channel_id", false).
+		Select("id", "upstream_channel_id", "upstream_key_id", "upstream_key_name", "created_at").
+		Where("probe_only = ?", true).Order("id ASC").Find(&plans).Error; err != nil {
 		return err
 	}
 	byKey := map[string][]HealthProbePlan{}
@@ -262,15 +266,34 @@ func (r *Health) BackfillProbeKeys() error {
 			byKey[ref] = append(byKey[ref], plan)
 		}
 	}
+	if len(byKey) == 0 {
+		return nil
+	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		// Once backfilled, avoid re-reading accounts and attempting a write
+		// per key. Keep OnConflict below for concurrent first-time inserts.
+		for refs := range slices.Chunk(slices.Collect(maps.Keys(byKey)), 500) {
+			var existing []string
+			if err := tx.Model(&HealthProbeKey{}).Where("key_ref IN ?", refs).Pluck("key_ref", &existing).Error; err != nil {
+				return err
+			}
+			for _, ref := range existing {
+				delete(byKey, ref)
+			}
+		}
+		ids := make(map[uint]struct{})
+		for _, owners := range byKey {
+			ids[owners[0].UpstreamChannelID] = struct{}{}
+		}
+		versions, err := probeAccountVersions(tx, ids)
+		if err != nil {
+			return err
+		}
 		for ref, owners := range byKey {
 			first := owners[0]
-			var account Channel
-			if err := tx.First(&account, first.UpstreamChannelID).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					continue
-				}
-				return err
+			version, ok := versions[first.UpstreamChannelID]
+			if !ok {
+				continue
 			}
 			state := "in_use"
 			var owner *uint
@@ -281,7 +304,7 @@ func (r *Health) BackfillProbeKeys() error {
 				state = "conflict"
 			}
 			record := HealthProbeKey{KeyRef: &ref, UpstreamChannelID: first.UpstreamChannelID, UpstreamKeyID: first.UpstreamKeyID,
-				Name: first.UpstreamKeyName, Source: "legacy", AccountVersion: ProbeAccountVersion(&account), State: state, ProbePlanID: owner, CreatedAt: first.CreatedAt}
+				Name: first.UpstreamKeyName, Source: "legacy", AccountVersion: version, State: state, ProbePlanID: owner, CreatedAt: first.CreatedAt}
 			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&record)
 			if result.Error != nil {
 				return result.Error
@@ -296,19 +319,51 @@ func (r *Health) BackfillProbeKeys() error {
 	})
 }
 
+func probeAccountVersions(db *gorm.DB, ids map[uint]struct{}) (map[uint]string, error) {
+	versions := make(map[uint]string, len(ids))
+	for batch := range slices.Chunk(slices.Collect(maps.Keys(ids)), 500) {
+		var accounts []Channel
+		if err := db.Select("id", "type", "site_url", "relay_urls", "username", "credential_mode", "probe_identity_epoch").
+			Where("id IN ?", batch).Find(&accounts).Error; err != nil {
+			return nil, err
+		}
+		for i := range accounts {
+			versions[accounts[i].ID] = ProbeAccountVersion(&accounts[i])
+		}
+	}
+	return versions, nil
+}
+
 func (r *Health) ListProbeKeys() ([]HealthProbeKey, error) {
 	var list []HealthProbeKey
 	err := r.nativeScope.upstream(r.db, "upstream_channel_id", false).Order("id ASC").Find(&list).Error
 	if err != nil {
 		return nil, err
 	}
+	ids := make(map[uint]struct{})
 	for i := range list {
-		var account Channel
-		if err := r.db.First(&account, list[i].UpstreamChannelID).Error; err != nil || list[i].AccountVersion != ProbeAccountVersion(&account) {
+		ids[list[i].UpstreamChannelID] = struct{}{}
+	}
+	versions, err := probeAccountVersions(r.db, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if version, ok := versions[list[i].UpstreamChannelID]; !ok || list[i].AccountVersion != version {
 			list[i].State = "review"
 		}
 	}
 	return list, err
+}
+
+// ProbeKeysForUsage returns all lifecycle states for one account version.
+// The caller checks the current account identity separately before writing.
+func (r *Health) ProbeKeysForUsage(channelID uint, version string) ([]HealthProbeKey, error) {
+	var keys []HealthProbeKey
+	err := r.nativeScope.upstream(r.db, "upstream_channel_id", false).
+		Where("upstream_channel_id = ? AND account_version = ?", channelID, version).
+		Order("id ASC").Find(&keys).Error
+	return keys, err
 }
 
 // BeginProbeKeyCreate durably claims an operation before any provider mutation.
