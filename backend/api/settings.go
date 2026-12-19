@@ -75,7 +75,11 @@ func registerSettings(g *gin.RouterGroup, d *Deps) {
 }
 
 func getSettingsConfig(c *gin.Context, d *Deps) {
-	cfg, err := config.LoadFile(d.Runtime.ConfigPath())
+	stable := c.Query("stable") == "true"
+	cfg, err := d.Runtime.ReadSettingsFile(stable)
+	if settingsConflict(c, err) {
+		return
+	}
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -91,7 +95,9 @@ func getSettingsConfig(c *gin.Context, d *Deps) {
 	}
 	// 多用户模式：Enabled 反映运行态；Username/Password 降级为"引导管理员凭据"，
 	// 已配置时向界面展示"引导凭据已设置"状态，不再作为登录账号本身。
-	if d.Runtime.AuthEnabled() {
+	// Conflict review must show the draft, even when the running service
+	// still has authentication enabled and the file would disable it.
+	if !stable && d.Runtime.AuthEnabled() {
 		authView.Enabled = true
 		authView.PasswordConfigured = cfg.Auth.Password != "" || authView.PasswordConfigured
 	}

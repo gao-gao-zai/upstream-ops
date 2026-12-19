@@ -26,7 +26,7 @@ type SchedulerFactory func(config.SchedulerConfig, config.ProxyConfig) *schedule
 type Manager struct {
 	// Serialize edits. Shutdown only waits for in-memory publication, never
 	// for the idle window, filesystem or identity database work.
-	updateMu         sync.Mutex
+	updateMu         sync.RWMutex
 	mu               sync.RWMutex
 	configPath       string
 	statFile         func(string) (os.FileInfo, error)
@@ -229,6 +229,18 @@ var (
 	ErrRead            = errors.New("read settings")
 	ErrWrite           = errors.New("write settings")
 )
+
+// ReadSettingsFile optionally excludes overlapping updates by this Manager.
+// A stable read is for conflict review. It does not reserve the next write.
+func (m *Manager) ReadSettingsFile(stable bool) (*config.Config, error) {
+	if stable {
+		if !m.updateMu.TryRLock() {
+			return nil, ErrBusy
+		}
+		defer m.updateMu.RUnlock()
+	}
+	return config.LoadFile(m.ConfigPath())
+}
 
 func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	return m.UpdateFile(context.Background(), nil, true)

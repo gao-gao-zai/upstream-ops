@@ -612,7 +612,12 @@ func registerExternalSettings(g *gin.RouterGroup, d *Deps) {
 			externalJSONError(c, http.StatusServiceUnavailable, "settings_unavailable", "运行时设置服务不可用", nil)
 			return
 		}
-		cfg, err := config.LoadFile(d.Runtime.ConfigPath())
+		cfg, err := d.Runtime.ReadSettingsFile(c.Query("stable") == "true")
+		if errors.Is(err, runtimeconfig.ErrBusy) {
+			c.Header("Retry-After", "5")
+			externalJSONError(c, http.StatusConflict, "settings_busy", "配置正在写入，请稍后重新读取", nil)
+			return
+		}
 		if err != nil {
 			externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取设置失败", nil)
 			return

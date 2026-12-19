@@ -219,8 +219,10 @@ Accept: application/json
 `PUT /v1/settings/config` 和 `POST /v1/settings/apply` 的冲突响应按 `error.code` 区分。原幂等键在 24 小时内仍会重放旧的 409。
 
 - `settings_busy` 表示另一个请求正在更新设置、调度任务繁忙或提交前等待超时。此次请求未提交变更，首次响应包含 `Retry-After: 5`。其他写入可能在等待期间完成。等待 5 秒后先重新读取并核对配置，合并修改后再使用新幂等键提交。禁止自动重试。
-- `settings_changed` 表示本次请求读取后检测到文件版本变化，未覆盖文件或切换运行配置。禁止自动重试。先用 `GET /v1/settings/config` 重新读取，合并需要保留的改动并核对完整分区，再用新键提交或应用。
+- `settings_changed` 表示本次请求读取后检测到文件版本变化，未覆盖文件或切换运行配置。禁止自动重试。先用 `GET /v1/settings/config?stable=true` 重新读取，合并需要保留的改动并核对完整分区，再用新键提交或应用。
 - `settings_saved_not_applied` 表示 `PUT` 已成功替换配置文件，但超时、取消或停机阻止了运行态切换。禁止自动重试或盲目回写旧文件。重读并核对文件后，若仍需应用，请用新键请求 `POST /v1/settings/apply`。
+
+冲突后使用 `GET /v1/settings/config?stable=true`（需要 `settings:read`）读取脱敏草稿。若当前 Worker 仍有更新正在进行，读取会返回 409，请等待后再读。读取成功不会锁定下一次提交。
 
 后两类冲突均不提供 `Retry-After` 或自动重试标志。其他冲突或请求结果未知时，请先核对原请求状态。
 

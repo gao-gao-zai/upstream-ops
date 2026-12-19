@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/auth"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/externalapi"
 	"github.com/bejix/upstream-ops/backend/notify"
@@ -21,6 +22,40 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGetSettingsStableReviewUsesDraftAndRejectsConcurrentWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, config.Save(path, &config.Config{Auth: config.AuthConfig{Enabled: false}}))
+	mgr := runtimeconfig.New(path, "", nil, nil, nil, &auth.Signer{}, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, nil)
+	router := gin.New()
+	registerSettings(router.Group("/api"), &Deps{Runtime: mgr})
+	read := func(suffix string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings/config"+suffix, nil))
+		return rec
+	}
+	const stable = "?stable=true"
+	_, err := mgr.UpdateFile(t.Context(), func(cfg *config.Config) {
+		cfg.App.Title = "next draft"
+		busy := read(stable)
+		require.Equal(t, http.StatusConflict, busy.Code)
+		require.Contains(t, busy.Body.String(), "settings_busy")
+		require.Equal(t, http.StatusOK, read("").Code)
+	}, false)
+	require.NoError(t, err)
+	for _, suffix := range []string{"", stable} {
+		rec := read(suffix)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var payload struct {
+			Data struct {
+				Config settingsConfigView
+			}
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		require.Equal(t, "next draft", payload.Data.Config.App.Title)
+		require.Equal(t, suffix == "", payload.Data.Config.Auth.Enabled)
+	}
+}
 
 func TestGetSettingsDoesNotExposeAuthenticationSecrets(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -215,7 +250,7 @@ func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
 	t.Setenv("AUTH_ENABLED", "false")
 	db := openTestDB(t)
 	auth := externalapi.NewAuthenticator(storage.NewExternalAPIClients(db), externalapi.DefaultCatalog())
-	credential, err := auth.Create(externalapi.ClientInput{Name: "settings", Enabled: true, Scopes: []string{externalapi.ScopeSettingsManage}})
+	credential, err := auth.Create(externalapi.ClientInput{Name: "settings", Enabled: true, Scopes: []string{externalapi.ScopeSettingsManage, externalapi.ScopeSettingsRead}})
 	require.NoError(t, err)
 	for _, tc := range []struct{ method, path, body string }{
 		{http.MethodPut, "/v1/settings/config", `{"app":{"title":"updated"}}`},
@@ -312,9 +347,15 @@ func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
 			case err := <-written:
 				t.Fatalf("draft writer returned early: %v", err)
 			}
+			review := request(http.MethodGet, "/v1/settings/config?stable=true", "", "read")
 			pending := send("during-save")
 			close(finish)
 			require.NoError(t, <-written)
+			require.Equal(t, http.StatusConflict, review.Code)
+			require.Contains(t, review.Body.String(), "settings_busy")
+			fresh := request(http.MethodGet, "/v1/settings/config?stable=true", "", "read")
+			require.Equal(t, http.StatusOK, fresh.Code)
+			require.Contains(t, fresh.Body.String(), "concurrent draft")
 			require.Equal(t, http.StatusConflict, pending.Code)
 			require.Contains(t, pending.Body.String(), "reread_required")
 			require.NotContains(t, pending.Body.String(), "retry_with_new_idempotency_key")
