@@ -154,9 +154,12 @@ func scenarioResultsPassed(results []simulator.Result) bool {
 	return true
 }
 
-// A floor repair can be smaller than half a tick. Use the same numerical
-// tolerance for detecting the breach and for verifying the repair or rollback.
-const costFloorTolerance = 1e-9
+// A fixed absolute tolerance can hide a failing shock scenario at low prices.
+// Allow only floating-point roundoff relative to the target, well below the
+// simulator's margin tolerance. Apply this to both repairs and rollbacks.
+func matchesFloorRatio(actual, target float64) bool {
+	return math.Abs(actual-target) <= 1e-14*math.Abs(target)
+}
 
 func ratioEqualAtPrecision(left, right float64, precision int) bool {
 	precision = optimizer.NormalizeRatioPrecision(precision)
@@ -171,7 +174,11 @@ func ceilToPrecision(value float64, precision int) float64 {
 	}
 	precision = optimizer.NormalizeRatioPrecision(precision)
 	scale := math.Pow10(precision)
-	return math.Ceil(value*scale-1e-9) / scale
+	nearest := math.Round(value*scale) / scale
+	if matchesFloorRatio(value, nearest) {
+		return nearest
+	}
+	return math.Ceil(value*scale) / scale
 }
 
 // costFloorRaise 在“当前价格低于成本底线”时，求把价格拉回底线的最小
@@ -184,7 +191,7 @@ func costFloorRaise(routes []simulator.Route, routesByModel map[string][]simulat
 	passes := modelSafeRatioEvaluator(routes, routesByModel, hardFloor, maxPrimaryShare)
 	// 从底线起向上逐格搜索，找到第一个通过全部场景的价格。网格有界，
 	// 因此不会无限扩张。
-	start := int64(math.Ceil(floorRatio*scale - 1e-9))
+	start := int64(math.Round(ceilToPrecision(floorRatio, precision) * scale))
 	for step := int64(0); step <= 64; step++ {
 		candidate := float64(start+step) / scale
 		if results, ok := passes(candidate); ok {

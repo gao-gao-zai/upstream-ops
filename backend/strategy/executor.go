@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -319,6 +318,9 @@ func (s *Service) validateAutomaticRatioActions(actions []storage.Recommendation
 		if (direction == "raise" && !control.AutoRaisePrice) || (direction == "lower" && !control.AutoLowerPrice) {
 			return fmt.Errorf("分组 %s 未明确允许该方向的自动调价", action.ScopeID)
 		}
+		if direction == "raise" && !withinRaiseLimit((after-before)/before, raiseLimit(policy, control, emergency)) {
+			return fmt.Errorf("分组 %s 的涨价超过单次自动涨幅上限", action.ScopeID)
+		}
 		if impact["pricing_evidence_source"] == "contract" {
 			control = contractPricingControl(control)
 		}
@@ -540,7 +542,7 @@ func verifyActionValues(action storage.RecommendationAction, state *downstream.C
 		}
 		matches := ratioEqualAtPrecision(actual, expected, precision)
 		if action.ReasonCode == "cost_floor_breach" || impact["cost_floor_breach"] == true {
-			matches = math.Abs(actual-expected) <= costFloorTolerance
+			matches = matchesFloorRatio(actual, expected)
 		}
 		if !valid || !exists || !matches {
 			return errors.New("分组倍率读回验证失败")

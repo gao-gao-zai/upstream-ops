@@ -296,10 +296,7 @@ func (s *Service) NativePricingAutomation(ctx context.Context) (*NativeAutomatio
 		priceControl := storage.EffectiveStrategyPriceControlForGroup(*policy, group)
 		limit := nativedata.PricingLimit{}
 		if priceControl.AutoRaisePrice {
-			limit.MaxRaisePct = policy.MaxRaisePct
-			if priceControl.EmergencyRaiseEnabled {
-				limit.MaxRaisePct = math.Max(limit.MaxRaisePct, priceControl.EmergencyMaxRaisePct)
-			}
+			limit.MaxRaisePct = raiseLimit(*policy, priceControl, true)
 		}
 		if priceControl.AutoLowerPrice {
 			limit.MaxLowerPct = policy.MaxLowerPct

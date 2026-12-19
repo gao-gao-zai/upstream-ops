@@ -9,6 +9,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/nativedata"
+	"github.com/bejix/upstream-ops/backend/simulator"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +36,8 @@ func floorRepairFixture(current float64) (storage.StrategyPolicy, downstream.Con
 }
 
 func TestBuildPlanCostFloorGrid(t *testing.T) {
+	require.Equal(t, 0.15, ceilToPrecision(0.14+1e-12, 2), "a real shortfall must round up")
+	require.Equal(t, 0.14, ceilToPrecision(math.Nextafter(0.14, 1), 2))
 	repo, _, _, _, _, _ := openStrategyTestDB(t)
 	svc := &Service{repo: repo}
 	health := map[int64]channelHealth{1: {state: storage.HealthStateHealthy}}
@@ -49,7 +52,7 @@ func TestBuildPlanCostFloorGrid(t *testing.T) {
 		{"half tick", 0.135, 2, true},
 		{"subtick", 0.139, 2, true},
 		{"four decimals", 0.13999, 4, true},
-		{"above numerical tolerance", 0.14 - 2e-9, 2, true},
+		{"just below shock floor", 0.14 - 5e-10, 2, true},
 		{"roundoff", math.Nextafter(0.14, 0), 2, false},
 		{"at floor", 0.14, 2, false},
 		{"ordinary subtick raise", 0.149, 2, false},
@@ -83,7 +86,15 @@ func TestBuildPlanCostFloorGrid(t *testing.T) {
 			a := actions[0]
 			require.Equal(t, "set_group_ratio", a.ActionType)
 			require.Equal(t, "cost_floor_breach", a.ReasonCode)
-			require.True(t, a.AutoEligible, a.ImpactJSON)
+			if tc.current <= 0.135 {
+				require.False(t, a.AutoEligible, a.ImpactJSON)
+				require.Empty(t, a.BlockedReason)
+				require.Equal(t, "approval_required", plan.Status)
+				require.Contains(t, a.ImpactJSON, "单次自动涨幅上限")
+				require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now), "单次自动涨幅上限")
+			} else {
+				require.True(t, a.AutoEligible, a.ImpactJSON)
+			}
 			require.Equal(t, tc.current, decodeMap(a.BeforeJSON)["ratio"])
 			require.Equal(t, want, decodeMap(a.AfterJSON)["ratio"])
 			impact := decodeMap(a.ImpactJSON)
@@ -95,6 +106,79 @@ func TestBuildPlanCostFloorGrid(t *testing.T) {
 			require.NoError(t, verifyAction(a, &state))
 			require.Error(t, verifyActionValues(a, &state, decodeMap(a.BeforeJSON)), "a missed rollback must fail readback")
 		})
+	}
+}
+
+func TestCostFloorAutoRaiseAuthorization(t *testing.T) {
+	repo, _, _, _, _, _ := openStrategyTestDB(t)
+	p, state := floorRepairFixture(0.139)
+	p.MaxRaisePct = 0.005
+	p.EmergencyRaiseEnabled, p.EmergencyMaxRaisePct = true, 0.1
+	control := &nativeStrategyFixture{fakeControl: fakeControl{state: state}, commands: map[string]bool{}, pricing: true}
+	svc := &Service{repo: repo, control: control}
+	now := time.Now()
+	health := map[int64]channelHealth{1: {state: storage.HealthStateHealthy}}
+	plan, actions, scenarios, err := svc.buildPlan(p, &state, nil, nil, health, healthSummary{used: true}, "test", now)
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	require.False(t, actions[0].AutoEligible, "an unused emergency allowance must not expand ordinary raises")
+	require.Empty(t, actions[0].BlockedReason)
+	require.Equal(t, "approval_required", plan.Status)
+	_, err = selectExecutionActions(actions, 0, false, true)
+	require.Error(t, err)
+	require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now), "单次自动涨幅上限")
+	restricted := p
+	restricted.DailyMaxRaisePct = 0.001
+	guardedPlan, guarded, _, err := svc.buildPlan(restricted, &state, nil, nil, health, healthSummary{used: true}, "test", now)
+	require.NoError(t, err)
+	require.Equal(t, "blocked", guardedPlan.Status)
+	require.Len(t, guarded, 1)
+	require.NotEmpty(t, guarded[0].BlockedReason)
+	require.NoError(t, repo.SavePolicy(&p))
+	require.NoError(t, repo.CreatePlan(plan, actions, scenarios))
+	ctx := t.Context()
+	prepared, err := svc.PrepareNativeExecution(ctx, plan.ID, actions[0].ID, "newapi:1")
+	require.NoError(t, err)
+	require.True(t, prepared.Pricing)
+	require.False(t, prepared.Override)
+	require.Zero(t, control.writes)
+
+	p.MaxRaisePct = (0.14 - 0.139) / 0.139
+	require.NoError(t, svc.validateAutomaticRatioActions(actions, p, now), "the exact limit is allowed")
+	p.MaxRaisePct = 0
+	require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now), "单次自动涨幅上限")
+	require.False(t, withinRaiseLimit(5e-10, 0))
+}
+
+func TestCostFloorModelOnlyFailureBlocksRouting(t *testing.T) {
+	p, state := floorRepairFixture(0.139)
+	p.MinRatioChangePct, p.MinPrimaryChannels = 0, 2
+	p.AutoWeight, p.AutoPriority = true, true
+	state.Channels = append(state.Channels, downstream.RemoteChannel{
+		ID: 2, Name: "cheaper", Status: 1, Models: "b", Groups: []string{"Plus"}, Priority: 10, Weight: 90,
+		Binding: &storage.DownstreamKeyBinding{DownstreamChannelID: 2, UpstreamChannelID: 9, UpstreamKeyID: 10, UpstreamKeyGroup: "plus", UpstreamRatio: 0.10},
+	})
+	state.Hash = downstream.NativeRoutingStateHash(&state, nil)
+	health := map[int64]channelHealth{1: {state: storage.HealthStateHealthy}, 2: {state: storage.HealthStateHealthy}}
+	plan, actions, scenarios, err := (&Service{}).buildPlan(p, &state, nil, nil, health, healthSummary{used: true}, "test", time.Now())
+	require.NoError(t, err)
+	require.NotEmpty(t, scenarios)
+	for _, row := range scenarios {
+		require.True(t, row.Passed, "the aggregate price already covers both routes")
+	}
+	model := []simulator.Route{{ChannelID: 1, Share: 1, CostBase: 0.12}}
+	require.False(t, scenarioResultsPassed(simulator.Evaluate(model, 0.139, p.HardFloor, 1)))
+	require.True(t, scenarioResultsPassed(simulator.Evaluate(model, 0.14, p.HardFloor, 1)))
+	group := decodeMap(plan.SummaryJSON)["groups"].([]any)[0].(map[string]any)
+	require.Equal(t, 0.139, group["proposed_ratio"])
+	require.Equal(t, true, group["ratio_quantization_blocked"])
+	require.Equal(t, false, group["passed"])
+	require.Equal(t, true, group["blocked"])
+	require.NotEmpty(t, actions)
+	for _, a := range actions {
+		require.Equal(t, "set_group_routing", a.ActionType)
+		require.Equal(t, "scenario_failed", a.ReasonCode)
+		require.False(t, a.AutoEligible)
 	}
 }
 
