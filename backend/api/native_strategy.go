@@ -104,6 +104,7 @@ func registerNativeStrategy(g *gin.RouterGroup, d *Deps) {
 	if g.BasePath() != "/api" {
 		return
 	}
+	g.GET("/strategy/automation-status", func(c *gin.Context) { nativeAutomationStatusRequest(c, d) })
 	g.GET("/strategy/native-pricing-automation", func(c *gin.Context) { nativeAutomationRequest(c, d, false, true) })
 	g.POST("/strategy/native-pricing-automation", func(c *gin.Context) { nativeAutomationRequest(c, d, true, true) })
 	g.GET("/strategy/native-automation", func(c *gin.Context) { nativeAutomationRequest(c, d, false) })

@@ -20,6 +20,7 @@ interface ConfirmOptions {
   confirmLabel?: string
   cancelLabel?: string
   destructive?: boolean
+  hideCancel?: boolean
 }
 
 interface ConfirmState extends ConfirmOptions {
@@ -37,6 +38,7 @@ interface ConfirmState extends ConfirmOptions {
  */
 export function useConfirm() {
   const [state, setState] = useState<ConfirmState>({ open: false, title: "" })
+  const actionRef = useRef<HTMLButtonElement>(null)
   const resolverRef = useRef<((ok: boolean) => void) | null>(null)
 
   const confirm = useCallback((opts: ConfirmOptions) => {
@@ -61,7 +63,12 @@ export function useConfirm() {
         if (!o) finish(false)
       }}
     >
-      <AlertDialogContent>
+      <AlertDialogContent onOpenAutoFocus={(event) => {
+        if (state.hideCancel) {
+          event.preventDefault()
+          actionRef.current?.focus()
+        }
+      }}>
         <AlertDialogHeader>
           <AlertDialogTitle>{state.title}</AlertDialogTitle>
           {state.description ? (
@@ -69,10 +76,11 @@ export function useConfirm() {
           ) : null}
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel onClick={() => finish(false)}>
+          {!state.hideCancel ? <AlertDialogCancel onClick={() => finish(false)}>
             {state.cancelLabel ?? "取消"}
-          </AlertDialogCancel>
+          </AlertDialogCancel> : null}
           <AlertDialogAction
+            ref={actionRef}
             className={cn(
               state.destructive && buttonVariants({ variant: "destructive" }),
             )}

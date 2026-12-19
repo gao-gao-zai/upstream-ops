@@ -1,5 +1,6 @@
 "use client"
 
+import { NativeAutomationWarningProvider } from '@/components/auth/native-automation-warning'
 import { useAuth } from "@/lib/auth-context"
 import { LoginPage } from "@/components/auth/login-page"
 import type { ReactNode } from "react"
@@ -13,7 +14,7 @@ import { notifyNativeParent } from '@/lib/native-auth'
  *   authenticated 已登录 — 显示业务内容
  */
 export function AuthGate({ children }: { children: ReactNode }) {
-  const { status, authProvider, nativeSessionExpired } = useAuth()
+  const { status, authProvider, nativeSessionExpired, can } = useAuth()
 
   if (status === "loading") {
     return (
@@ -30,6 +31,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
       </div>
     }
     return <LoginPage />
+  }
+  if (authProvider === 'newapi' && can('strategy:read')) {
+    return <NativeAutomationWarningProvider>{children}</NativeAutomationWarningProvider>
   }
   return <>{children}</>
 }

@@ -1,5 +1,6 @@
 "use client"
 
+import { useNativeAutomationCheck } from '@/components/auth/native-automation-warning'
 import { useAuth } from "@/lib/auth-context"
 import { useTranslation } from "react-i18next"
 import { rechargeI18n } from "@/lib/i18n"
@@ -776,6 +777,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
 }
 
 export default function StrategyPage() {
+  const checkAutomation = useNativeAutomationCheck()
   const { t } = useTranslation(undefined, { i18n: rechargeI18n })
   const [currentGroups, setCurrentGroups] = useState<Set<string> | null>(null)
   const { nativePartialScope, can, status: authStatus } = useAuth()
@@ -908,6 +910,7 @@ export default function StrategyPage() {
       if (!accepted) return
       await apiFetch("/strategy/native-pricing-automation", { method: "POST", body: selectedBody })
       toast.success(enabled ? "自动调价已授权" : "自动调价已停用")
+      checkAutomation()
       refreshAll()
     } catch (error) { toast.error((error as Error).message || "自动调价授权失败"); refreshAll() }
     finally { setAuthorizingPricingAutomation(false) }
@@ -930,6 +933,7 @@ export default function StrategyPage() {
       if (!accepted) return
       await apiFetch("/strategy/native-automation", {method:"POST", body: selectedBody})
       toast.success(enabled ? "自动路由已授权" : "自动路由已停用")
+      checkAutomation()
       refreshAll()
     } catch (error) { toast.error((error as Error).message || "自动路由授权失败"); refreshAll() }
     finally { setAuthorizingAutomation(false) }
@@ -1189,7 +1193,7 @@ export default function StrategyPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <PolicySheet policy={policy} discoveredGroups={discoveredGroups} open={policyOpen} onOpenChange={setPolicyOpen} onSaved={refreshAll} />
+      <PolicySheet policy={policy} discoveredGroups={discoveredGroups} open={policyOpen} onOpenChange={setPolicyOpen} onSaved={() => { refreshAll(); checkAutomation() }} />
       {dialog}
     </div>
   )

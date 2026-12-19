@@ -36,6 +36,7 @@ export function rechargeLocales(): Plugin {
         'app/health-page.tsx',
         'components/health/health-settings-sheet.tsx',
         'app/downstream-page.tsx',
+        'components/auth/native-automation-warning.tsx',
         'app/strategy-page.tsx',
       ]) {
         const file = path.join(frontend, name)

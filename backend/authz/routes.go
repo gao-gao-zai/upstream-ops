@@ -160,6 +160,7 @@ var routeRules = []RouteRule{
 
 	// ---------- 策略 ----------
 	{Method: http.MethodGet, Pattern: "/api/strategy/overview", Perm: PermStrategyRead},
+	{Method: http.MethodGet, Pattern: "/api/strategy/automation-status", Perm: PermStrategyRead},
 	{Method: http.MethodGet, Pattern: "/api/strategy/policy", Perm: PermStrategyRead},
 	{Method: http.MethodGet, Pattern: "/api/strategy/native-pricing-automation", Perm: PermStrategyRead},
 	{Method: http.MethodPost, Pattern: "/api/strategy/native-pricing-automation", Perm: PermStrategyManage, Elevated: true},

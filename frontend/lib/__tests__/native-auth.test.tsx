@@ -785,7 +785,20 @@ it('uses explicit NewAPI grants and partial scope without elevating an administr
     await screen.findByText('restricted / channels / no settings / partial')
   ).toBeVisible()
 })
+// These tests exercise auth/native commands. Keep the independent app-entry
+// status read out of their ordered command-response fixtures.
+function mockAutomationStatus() {
+  const originalFetch = globalThis.fetch
+  vi.stubGlobal('fetch', (input: string | URL | Request, options?: RequestInit) => {
+    if (String(input).endsWith('/strategy/automation-status')) {
+      return Promise.resolve(response(200, { data: { routing_enabled: true, pricing_enabled: true } }))
+    }
+    return originalFetch(input, options)
+  })
+}
+
 function mount() {
+  mockAutomationStatus()
   return render(
     <AuthProvider>
       <AuthGate>
@@ -796,6 +809,7 @@ function mount() {
 }
 
 function mountEvents() {
+  mockAutomationStatus()
   return render(
     <AuthProvider>
       <AuthGate>
