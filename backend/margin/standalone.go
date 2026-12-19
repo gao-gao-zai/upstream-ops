@@ -17,7 +17,7 @@ func (s *Service) settleStandalone(ctx context.Context, downstreamID uint, prici
 	if err != nil {
 		return err
 	}
-	byChannel, usageByChannel := s.standaloneBindings(ctx, bindings, start, end, backfill)
+	byChannel, usageByChannel := s.standaloneBindings(ctx, bindings, start, end)
 	facts := standaloneRevenue(downstreamID, pricing, logs, byChannel, end)
 	type channelHour struct {
 		channelID int64
@@ -46,13 +46,10 @@ func (s *Service) settleStandalone(ctx context.Context, downstreamID uint, prici
 		out = append(out, *fact)
 	}
 	storage.SortMarginFactsForStableOutput(out)
-	if err := s.repo.DeleteFactsForBucket(downstreamID, start, end); err != nil {
-		return err
-	}
-	return s.repo.UpsertFacts(out)
+	return s.repo.ReplaceStandaloneFacts(downstreamID, start, end, out)
 }
 
-func (s *Service) standaloneBindings(ctx context.Context, bindings []storage.DownstreamKeyBinding, start, end time.Time, backfill bool) (map[int64]*storage.DownstreamKeyBinding, map[int64]bindingUsage) {
+func (s *Service) standaloneBindings(ctx context.Context, bindings []storage.DownstreamKeyBinding, start, end time.Time) (map[int64]*storage.DownstreamKeyBinding, map[int64]bindingUsage) {
 	byChannel := make(map[int64]*storage.DownstreamKeyBinding, len(bindings))
 	keyCounts := make(map[usageKey]int)
 	for i := range bindings {
@@ -68,7 +65,7 @@ func (s *Service) standaloneBindings(ctx context.Context, bindings []storage.Dow
 			continue
 		}
 		query := connector.MarginUsageQuery{Start: start, End: end, KeyID: binding.UpstreamKeyID}
-		usage := s.standaloneUsage(ctx, channel, query, backfill)
+		usage := s.standaloneUsage(ctx, channel, query)
 		if keyCounts[usageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}] > 1 {
 			usage.quality = storage.MarginQualityUnavailable
 		}
@@ -77,7 +74,7 @@ func (s *Service) standaloneBindings(ctx context.Context, bindings []storage.Dow
 	return byChannel, usageByChannel
 }
 
-func (s *Service) standaloneUsage(ctx context.Context, channel *storage.Channel, query connector.MarginUsageQuery, backfill bool) bindingUsage {
+func (s *Service) standaloneUsage(ctx context.Context, channel *storage.Channel, query connector.MarginUsageQuery) bindingUsage {
 	result, err := s.upstream.GetMarginUsage(ctx, channel.ID, query)
 	if err != nil || result == nil {
 		return bindingUsage{quality: storage.MarginQualityIncomplete}
@@ -95,6 +92,9 @@ func (s *Service) standaloneUsage(ctx context.Context, channel *storage.Channel,
 
 // Standalone usage rounds each individual charge before grouping.
 func standaloneRecords(result *connector.MarginUsageResult, channel *storage.Channel) bindingUsage {
+	if len(result.Records) == 0 {
+		return bindingUsage{quality: storage.MarginQualityIncomplete}
+	}
 	usage := bindingUsage{byBucket: make(map[time.Time]hourlyCharge), quality: storage.MarginQualityExact}
 	for _, record := range result.Records {
 		cost := record.Quota / math.Max(result.QuotaPerUnit, 1)
@@ -132,6 +132,7 @@ func (s *Service) setStandaloneExpectation(fact *storage.MarginFact, binding sto
 }
 
 func allocateStandaloneCost(fact *storage.MarginFact, total float64, usage bindingUsage, backfill bool) {
+	usage = usage.forBucket(fact.BucketStart, backfill)
 	charge, observed := usage.byBucket[fact.BucketStart]
 	if observed {
 		share := 0.0
@@ -140,7 +141,11 @@ func allocateStandaloneCost(fact *storage.MarginFact, total float64, usage bindi
 		}
 		fact.Cost = charge.cost * share
 		fact.UpstreamQuota = charge.quota * share
-	} else if usage.allowsEstimate() && fact.ExpectedCost > 0 {
+	} else if usage.allowsEstimate() {
+		if fact.ExpectedRevenue != fact.Revenue {
+			fact.Quality = storage.MarginQualityIncomplete
+			return
+		}
 		fact.Cost = fact.ExpectedCost
 	}
 	fact.Quality = usage.quality
