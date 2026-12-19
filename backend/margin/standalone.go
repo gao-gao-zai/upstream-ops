@@ -18,7 +18,7 @@ func (s *Service) settleStandalone(ctx context.Context, downstreamID uint, prici
 		return err
 	}
 	byChannel, usageByChannel := s.standaloneBindings(ctx, bindings, start, end)
-	facts := standaloneRevenue(downstreamID, pricing, logs, byChannel, end)
+	facts := standaloneRevenue(downstreamID, pricing, logs, byChannel, start, end)
 	type channelHour struct {
 		channelID int64
 		bucket    time.Time
@@ -87,16 +87,19 @@ func (s *Service) standaloneUsage(ctx context.Context, channel *storage.Channel,
 		}
 		return cumulativeUsage(samples, query.Start, query.End)
 	}
-	return standaloneRecords(result, channel)
+	return standaloneRecords(result, channel, query.Start, query.End)
 }
 
 // Standalone usage rounds each individual charge before grouping.
-func standaloneRecords(result *connector.MarginUsageResult, channel *storage.Channel) bindingUsage {
+func standaloneRecords(result *connector.MarginUsageResult, channel *storage.Channel, start, end time.Time) bindingUsage {
 	if len(result.Records) == 0 {
 		return bindingUsage{quality: storage.MarginQualityIncomplete}
 	}
 	usage := bindingUsage{byBucket: make(map[time.Time]hourlyCharge), quality: storage.MarginQualityExact}
 	for _, record := range result.Records {
+		if record.CreatedAt.Before(start) || !record.CreatedAt.Before(end) {
+			continue
+		}
 		cost := record.Quota / math.Max(result.QuotaPerUnit, 1)
 		cost = connector.ApplyRechargeMultiplier(cost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
 		usage.addRecord(record.CreatedAt, cost, record.Quota)
@@ -104,9 +107,13 @@ func standaloneRecords(result *connector.MarginUsageResult, channel *storage.Cha
 	return usage
 }
 
-func standaloneRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []downstream.MarginLog, bindings map[int64]*storage.DownstreamKeyBinding, end time.Time) map[factKey]*storage.MarginFact {
+func standaloneRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []downstream.MarginLog, bindings map[int64]*storage.DownstreamKeyBinding, start, end time.Time) map[factKey]*storage.MarginFact {
 	facts := make(map[factKey]*storage.MarginFact)
 	for _, entry := range logs {
+		// A downstream log API can include the exact end timestamp.
+		if entry.CreatedAt.Before(start) || !entry.CreatedAt.Before(end) {
+			continue
+		}
 		key := logFactKey(entry)
 		fact := facts[key]
 		if fact == nil {
@@ -119,8 +126,8 @@ func standaloneRevenue(downstreamID uint, pricing *downstream.MarginPricing, log
 }
 
 func (s *Service) setStandaloneExpectation(fact *storage.MarginFact, binding storage.DownstreamKeyBinding, downRatio float64) {
-	if downRatio <= 0 {
-		downRatio = 1
+	if !finiteNonNegative(downRatio) || downRatio == 0 {
+		return
 	}
 	if upRatio := s.upstreamGroupRatio(binding); upRatio > 0 {
 		fact.ExpectedRevenue = fact.Revenue
@@ -138,11 +145,15 @@ func allocateStandaloneCost(fact *storage.MarginFact, total float64, usage bindi
 		share := 0.0
 		if total > 0 {
 			share = fact.Revenue / total
+		} else if usage.quality != storage.MarginQualityUnavailable && (charge.cost > 0 || charge.quota > 0) {
+			// A positive charge cannot be allocated by revenue in a free hour.
+			fact.Quality = storage.MarginQualityIncomplete
+			return
 		}
 		fact.Cost = charge.cost * share
 		fact.UpstreamQuota = charge.quota * share
 	} else if usage.allowsEstimate() {
-		if fact.ExpectedRevenue != fact.Revenue {
+		if fact.ExpectedRevenue <= 0 || fact.ExpectedRevenue != fact.Revenue {
 			fact.Quality = storage.MarginQualityIncomplete
 			return
 		}
