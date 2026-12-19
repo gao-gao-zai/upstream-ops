@@ -162,14 +162,20 @@ go test -count=1 -v -run '^TestNativeStrategyExecutionDatabaseMatrix$' ./backend
 
 第一组测试使用固定数据，可把三个新增测试文件分别复制到重构前的源码上对照运行。第二组使用模拟宿主和隔离数据库，配置上一节所列的两个 DSN，确保 MySQL 和 PostgreSQL 实际运行。策略矩阵会创建表并写测试数据，须使用空白临时库。
 
-### 仍需单独处理的边界
+### 小时结算与成本底线的修复
 
-以下行为在重构前后的离线样例中一致。修改它们会影响结算、写入失败时的恢复或策略动作，需单独验收。
+- 独立版与原生版按累计快照之间的实际时间跨度线性估算各小时的成本。整点快照 10 → 10.5 → 11.25 分别计入 0.5 和 0.75。相邻窗口只取各自的重叠部分。快照缺边、计数重置或非法值不能证明该时段成本为零。
+- 分摊只使用同一小时、同一归属的收入。若两小时累计增量为 4，仅后一小时有下游记录，则只归集后半段的 2。收入覆盖率仅表示有成本依据的收入占比，不能用它证明上游总扣费已对齐。未归因部分不能转嫁到其他小时。
+- 逐条用量中明确的零成本仍为有效观测。没有记录的小时不再沿用相邻小时的精确标记。NewAPI 缺少 quota 时拒绝采用该用量，Sub2API 缺少 actual_cost 时沿用既有累计回退，缺少 quota_used 时不能建立累计快照。独立版读取快照异常时沿用缺失处理，原生版存储读取失败时中止替换。
+- 历史重算覆盖所选小时的完整区间，含起点、不含终点。独立版当前小时只结算已完成的秒，下游 NewAPI 必须返回 items 数组和 total 总数。缺页、总数变化、重复日志 ID 会中止本次替换。独立版在同一事务中删除和写入，写失败时旧行仍在。原生版继续保留旧版兼容行。
+- 精度为两位、现价为 0.139、底线为 0.14 时，成本修复产生实际调价动作。超单次自动涨幅上限时保留人工建议。执行记录中的微小非零幅度计入冷却与连续次数。审批界面保留现价精度，显示转人工原因。
 
-- 跨小时累计快照从 10 增至 11.25 时，末小时记入完整差额 1.25，前一小时还可能计入预估成本 0.25。该例合计为 1.50。应核对时间窗口内的总成本守恒。
-- 独立版收到逐条用量后，空白小时也会沿用精确标记，可能把缺失用量计为零成本。原生版在同一样例中将其标记为不完整。
-- 独立版先删除旧结算再写入。模拟写入失败后旧行丢失，原生版的事务替换会保留旧行。
-- 策略精度为两位、当前倍率为 0.139、成本底线为 0.14 时，计划按 0.14 模拟，但因差额小于半格而没有生成调价动作。应核对场景使用的倍率与实际可执行动作是否一致。
+本次没有迁移或重算历史数据。以下回归使用本地模拟源，外部数据库矩阵需分别将 MARGIN_TEST_MYSQL_DSN 和 MARGIN_TEST_POSTGRES_DSN 指向空白临时库 `margin_ops_test`。未提供对应变量时须检查跳过项。
+
+```sh
+go test -count=1 -run '^Test(SettlementSnapshot|MarginLogs|MarginUsageRequiresExplicitQuota|GetMarginUsageRequiresExplicitCosts|BuildPlanCostFloorGrid|CostFloor)' ./backend/margin ./backend/downstream ./backend/connector/newapi ./backend/connector/sub2api ./backend/strategy
+go test -count=1 -v -run '^TestMarginSettlementDatabaseMatrix$' ./backend/storage
+```
 
 ## 后续批次的并行边界
 
