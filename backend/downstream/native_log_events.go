@@ -4,18 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
+const (
+	nativeLogPruneInterval        = time.Second
+	nativeLogCatchUpPruneInterval = 100 * time.Millisecond
+	nativeLogPruneTimeout         = time.Second
+	nativeLogPruneBatchSize       = 128 // One storage.NativeLogs.Prune batch.
+)
+
 func nativeHealthLog(row nativedata.Log) HealthLog {
 	return HealthLog{ID: row.ID, Type: row.Type, UserID: fmt.Sprint(row.UserID), CreatedAt: time.Unix(row.CreatedAt, 0), ChannelID: row.ChannelID, GroupName: row.Group, ModelName: row.ModelName, RequestID: row.RequestID, StatusCode: row.StatusCode, PromptTokens: row.PromptTokens, CompletionTokens: row.CompletionTokens, CacheTokens: row.CacheTokens, FirstTokenMS: row.FirstTokenMS, TotalLatencyMS: row.TotalLatencyMS, ErrorClass: row.ErrorClass, HealthOutcome: row.HealthOutcome, GenerationMS: row.GenerationMS, TextMetrics: row.TextMetrics}
 }
 
-// StartNativeLogEvents precedes scheduled readers. Only the log feed is new;
-// supplier cost/reconciliation/probes retain the existing scheduler.
+// StartNativeLogEvents starts the log feed before the scheduled readers.
 func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) (func(), error) {
 	if s.native == nil {
 		return func() {}, nil
@@ -36,26 +43,54 @@ func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.Native
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for ctx.Err() == nil {
-			page, err := reader.LogEvents(ctx)
-			if err == nil {
-				err = s.consumeNativeLogEvents(ctx, reader, repo, page, ingest)
-			}
-			if err == nil {
-				err = repo.Prune(ctx)
-			}
-			if err != nil {
-				repo.Block(ctx, s.nativeID)
-				timer := time.NewTimer(2 * time.Second)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-				case <-timer.C:
-				}
-			}
-		}
+		s.runNativeLogEvents(ctx, reader, repo, ingest)
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) {
+	lastPrune := time.Now()
+	pruneFailed := false
+	eventsPendingPrune := 0
+	for ctx.Err() == nil {
+		page, err := reader.LogEvents(ctx)
+		if err == nil {
+			err = s.consumeNativeLogEvents(ctx, reader, repo, page, ingest)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			repo.Block(ctx, s.nativeID)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+
+		// Keep cleanup between successful pages so SQLite writes stay serialized
+		// and an expired batch awaiting replay keeps its persisted inbox evidence.
+		eventsPendingPrune += len(page.Items)
+		interval := nativeLogPruneInterval
+		if !pruneFailed && (page.More || eventsPendingPrune >= nativeLogPruneBatchSize) {
+			interval = nativeLogCatchUpPruneInterval
+		}
+		if time.Since(lastPrune) < interval {
+			continue
+		}
+		pruneCtx, cancel := context.WithTimeout(ctx, nativeLogPruneTimeout)
+		pruneErr := repo.Prune(pruneCtx)
+		cancel()
+		lastPrune = time.Now()
+		pruneFailed = pruneErr != nil
+		if !pruneFailed {
+			eventsPendingPrune = max(eventsPendingPrune-nativeLogPruneBatchSize, 0)
+		} else if ctx.Err() == nil {
+			slog.WarnContext(ctx, "native log inbox cleanup failed", "downstream_id", s.nativeID, "error_type", fmt.Sprintf("%T", pruneErr), "timeout", errors.Is(pruneErr, context.DeadlineExceeded))
+		}
+	}
 }
 
 func (s *Service) consumeNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, page *nativedata.LogEvents, ingest func(context.Context, []HealthLog) error) error {
