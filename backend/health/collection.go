@@ -158,10 +158,22 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 // Reconciliation and probes run even when no passive poll is due. Their
 // failures are best effort; snapshot refresh determines collection success.
 func (s *Service) finishCollection(ctx context.Context, targets []storage.HealthTarget, now time.Time, settings storage.HealthSettings) error {
-	if err := s.reconcilePending(ctx, targets, now); err != nil && s.log != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Leave a quarter of the remaining round (at most 15s) to age quiet
+	// channels and evaluate passive evidence. Never extend a caller deadline.
+	optional := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		reserve := min(15*time.Second, time.Until(deadline)/4)
+		var cancel context.CancelFunc
+		optional, cancel = context.WithDeadline(ctx, deadline.Add(-reserve))
+		defer cancel()
+	}
+	if err := s.reconcilePending(optional, targets, now); err != nil && s.log != nil {
 		s.log.Warn("health upstream reconciliation failed", "err", err)
 	}
-	if err := s.backfillStaleTargets(ctx, targets, s.now(), settings); err != nil && s.log != nil {
+	if err := s.backfillStaleTargets(optional, targets, s.now(), settings); err != nil && s.log != nil {
 		s.log.Warn("health stale target backfill failed", "err", err)
 	}
 	return s.refreshSnapshots(ctx, s.now())
