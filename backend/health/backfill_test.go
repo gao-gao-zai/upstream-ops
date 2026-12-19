@@ -675,7 +675,7 @@ func TestProbeRetriesOneHealthVerdict(t *testing.T) {
 			upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
 				{StartedAt: now, StatusCode: 503, PromptTokens: &tokens},
 				{StartedAt: now.Add(time.Millisecond), StatusCode: 502, PromptTokens: &tokens},
-				{StartedAt: now.Add(2*time.Millisecond), StatusCode: tc.code, Success: tc.success, PromptTokens: &tokens},
+				{StartedAt: now.Add(2 * time.Millisecond), StatusCode: tc.code, Success: tc.success, PromptTokens: &tokens},
 			}}
 			service := &Service{repo: repo, upstream: upstream}
 			require.NoError(t, service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}))
@@ -708,6 +708,15 @@ func TestProbeRetriesOneHealthVerdict(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, recovery, 1)
 			assert.Equal(t, tc.success, recovery[0].Success)
+			assert.False(t, halfOpenFailureLimitReached(recovery, 2), "one probe cannot exhaust a two-failure recovery budget")
+			assert.Equal(t, metrics.FailureCount, consecutiveFailures(recovery))
+			target := targets[0]
+			target.Enabled = true
+			snapshot := evaluateTargetWithPolicy(target, rows, nil, start, now.Add(5 * time.Second), storage.DefaultHealthThresholdPolicy())
+			assert.Equal(t, 1, snapshot.RequestCount)
+			assert.Equal(t, 1, snapshot.UpstreamCount)
+			assert.Equal(t, metrics.FailureCount, snapshot.FailureCount)
+
 			physical, err := repo.ProbeConsumptionObservations(start, end)
 			require.NoError(t, err)
 			require.Len(t, physical, 3)
@@ -716,7 +725,7 @@ func TestProbeRetriesOneHealthVerdict(t *testing.T) {
 			assert.Equal(t, int64(21), cost.Total.TotalTokens)
 
 			// A separate invocation with the same timestamp is a new probe.
-			upstream.result = &connector.HealthProbeResult{StartedAt: now, Success: true, StatusCode: 200}
+			upstream.result = &connector.HealthProbeResult{StartedAt: rows[0].StartedAt, Success: true, StatusCode: 200}
 			require.NoError(t, service.backfillStaleTargets(context.Background(), targets, now.Add(5*time.Minute), storage.HealthSettings{}))
 			rows, err = repo.MetricObservations(ids, start, end)
 			require.NoError(t, err)
