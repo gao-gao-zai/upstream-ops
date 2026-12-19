@@ -1,0 +1,148 @@
+package health
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/require"
+)
+
+func TestProbeBudgetCountsPhysicalGroups(t *testing.T) {
+	plan := uint(9)
+	base := storage.HealthTarget{ID: 1, ProbePlanID: &plan, UpstreamChannelID: 7, UpstreamKeyID: 8,
+		BackfillModel: "model", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat}
+	shared, limited, reasoning := base, base, base
+	shared.ID, shared.BackfillProbeGroup = 2, "ignored-for-plan"
+	limited.ID, limited.ProbeMaxOutputTokens = 3, 100
+	reasoning.ID, reasoning.ProbeReasoningEffort = 4, "high"
+	targets := []storage.HealthTarget{base, limited, shared, reasoning}
+	groups := groupBackfillProbeTargets(targets)
+	require.Len(t, groups, 3)
+	require.Equal(t, []storage.HealthTarget{base, shared}, groups[0].targets)
+	require.Equal(t, 100, groups[1].key.request.MaxOutputTokens)
+	require.Equal(t, "high", groups[2].key.request.ReasoningEffort)
+	svc := &Service{}
+	settings := storage.HealthSettings{ProbeConcurrency: 2, ProbeTimeoutSeconds: 15}
+	require.Zero(t, svc.probeRoundDuration(nil, settings))
+	require.Equal(t, 15*time.Second, svc.probeRoundDuration(targets[:3], settings))
+	require.Equal(t, 30*time.Second, svc.probeRoundDuration(targets, settings))
+}
+
+type budgetProbe struct {
+	fakeHealthUpstream
+	call func() (*connector.HealthProbeResult, error)
+}
+
+func (p *budgetProbe) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
+	return p.call()
+}
+
+func TestProbeBudgetCancelStopsQueueWithoutWaitingForSupplier(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release, returned := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}, 2)
+	upstream := &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+		started <- struct{}{}
+		<-release // Deliberately ignore cancellation.
+		returned <- struct{}{}
+		return &connector.HealthProbeResult{Success: true}, nil
+	}}
+	svc := &Service{upstream: upstream}
+	watchdog, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	defer close(release)
+	results := svc.runBackfillProbes(ctx, []storage.HealthTarget{{ID: 1}, {ID: 2}}, storage.HealthSettings{ProbeConcurrency: 1})
+	select {
+	case <-started:
+	case <-watchdog.Done():
+		t.Fatal("supplier did not start")
+	}
+	cancel()
+	select {
+	case _, ok := <-results:
+		require.False(t, ok, "no result was delivered before cancellation")
+	case <-watchdog.Done():
+		t.Fatal("cancelled dispatch waited for the supplier")
+	}
+	require.Empty(t, started, "queued supplier call escaped cancellation")
+	require.Empty(t, returned)
+}
+
+func TestProbeBudgetCancellationDoesNotCreateSupplierFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tokens := int64(7)
+	calls := 0
+	svc := &Service{upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+		calls++
+		cancel()
+		return &connector.HealthProbeResult{StatusCode: 503, PromptTokens: &tokens}, nil
+	}}}
+	group := groupBackfillProbeTargets([]storage.HealthTarget{{ID: 1, BackfillProbeGroup: "shared"}, {ID: 2, BackfillProbeGroup: "shared"}})[0]
+	outcome := svc.runProbeGroup(ctx, group, time.Minute)
+	require.ErrorIs(t, outcome.err, context.Canceled)
+	require.True(t, outcome.interrupted)
+	require.Len(t, outcome.probes, 1)
+	rows := svc.probeObservations(outcome)
+	require.Len(t, rows, 2)
+	require.NotEmpty(t, rows[0].ProbeRequestID)
+	require.Equal(t, rows[0].ProbeRequestID, rows[1].ProbeRequestID)
+	for _, row := range rows {
+		require.Equal(t, storage.ProbeRetryAttempt, row.MatchConfidence)
+		require.Equal(t, &tokens, row.PromptTokens)
+	}
+	// Already cancelled on entry: no request, invented ID or observation.
+	attempts, err := svc.probeWithRetry(ctx, group.targets[0], group.key.request)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, attempts)
+	require.Equal(t, 1, calls)
+}
+
+func TestProbeBudgetSuccessfulResponseAtCancellationRemainsFinal(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	svc := &Service{upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+		cancel()
+		return &connector.HealthProbeResult{Success: true, StatusCode: 200}, nil
+	}}}
+	group := groupBackfillProbeTargets([]storage.HealthTarget{{ID: 1}})[0]
+	outcome := svc.runProbeGroup(ctx, group, time.Minute)
+	require.NoError(t, outcome.err)
+	rows := svc.probeObservations(outcome)
+	require.Len(t, rows, 1)
+	require.True(t, rows[0].Success)
+	require.Equal(t, "active_probe", rows[0].MatchConfidence)
+}
+
+func TestProbeBudgetSharedRetriesChargeOncePerAttempt(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	svc := &Service{repo: repo}
+	tokens := int64(7)
+	outcome := backfillProbeOutcome{
+		targets: []storage.HealthTarget{{ID: 1, UpstreamChannelID: 7}, {ID: 2, UpstreamChannelID: 7}},
+		probes: []backfillProbeAttempt{
+			{requestID: "first", result: &connector.HealthProbeResult{StartedAt: now, StatusCode: 503, PromptTokens: &tokens}},
+			{requestID: "last", result: &connector.HealthProbeResult{StartedAt: now, StatusCode: 200, Success: true, PromptTokens: &tokens}},
+		},
+	}
+	_, err := repo.UpsertObservations(svc.probeObservations(outcome))
+	require.NoError(t, err)
+	start, end := now.Add(-time.Minute), now.Add(time.Minute)
+	for _, target := range outcome.targets {
+		rows, err := repo.Observations([]uint{target.ID}, start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.True(t, rows[0].Success)
+		require.Equal(t, "last", rows[0].ProbeRequestID)
+	}
+	physical, err := repo.ProbeConsumptionObservations(start, end)
+	require.NoError(t, err)
+	require.Len(t, physical, 4)
+	total := aggregateProbeConsumptionAggregates(physical, nil, nil).Total
+	require.Equal(t, 2, total.RequestCount)
+	require.Equal(t, int64(14), total.TotalTokens)
+}
