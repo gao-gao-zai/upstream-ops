@@ -1,8 +1,11 @@
 package runtimeconfig
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -20,6 +23,9 @@ import (
 type SchedulerFactory func(config.SchedulerConfig, config.ProxyConfig) *scheduler.Scheduler
 
 type Manager struct {
+	// Serialize edits. Shutdown only waits for the final commit, never for
+	// the idle window, config parsing or identity database work.
+	updateMu         sync.Mutex
 	mu               sync.RWMutex
 	configPath       string
 	securitySecret   string
@@ -211,38 +217,163 @@ func unauthorized(c *gin.Context) {
 	c.AbortWithStatusJSON(401, gin.H{"error": "authentication required"})
 }
 
+var (
+	ErrBusy  = scheduler.ErrBusy
+	ErrRead  = errors.New("read settings")
+	ErrWrite = errors.New("write settings")
+)
+
 func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
+	return m.UpdateFile(context.Background(), nil, true)
+}
+
+// UpdateFile serializes edits with reloads. The Web UI can save a draft;
+// the external API edits and applies in a single transaction.
+func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), apply bool) (result *ApplyResult, err error) {
+	if !m.updateMu.TryLock() {
+		return nil, ErrBusy
+	}
+	defer m.updateMu.Unlock()
+	// Leave time for the HTTP response within the default 10s write timeout.
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	defer func() {
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", ErrBusy, err)
+		}
+	}()
 	m.mu.RLock()
-	path := m.configPath
-	secret := m.securitySecret
-	dispatcher := m.dispatcher
-	channelSvc := m.channelSvc
-	factory := m.schedulerFactory
-	oldScheduler := m.scheduler
-	oldIdentity := m.identitySvc
+	stopped, path, oldScheduler := m.schedulerStopped, m.configPath, m.scheduler
 	m.mu.RUnlock()
+	if stopped {
+		return nil, errors.New("runtime config is shutting down")
+	}
 
-	cfg, err := config.Load(path)
+	var staged *config.StagedFile
+	var cfg *config.Config
+	initial, statErr := os.Stat(path)
+	if edit == nil {
+		cfg, err = config.Load(path)
+	} else {
+		draft, readErr := config.LoadFile(path)
+		if readErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrRead, readErr)
+		}
+		edit(draft)
+		staged, err = config.Stage(ctx, path, draft)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrWrite, err)
+		}
+		defer staged.Close()
+		if apply {
+			cfg, err = staged.Load()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	newSigner, err := buildSigner(cfg.Auth, secret)
+	var rename func() error
+	prepare := func() error {
+		if staged != nil {
+			var err error
+			rename, err = staged.PrepareCommit(ctx)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrWrite, err)
+			}
+		}
+		return nil
+	}
+	commit := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if m.schedulerStopped {
+			return errors.New("runtime config is shutting down")
+		}
+		if path != "" {
+			current, err := os.Stat(path)
+			if !sameFile(initial, statErr, current, err) {
+				return ErrBusy
+			}
+		}
+		if rename != nil {
+			if err := rename(); err != nil {
+				return fmt.Errorf("%w: %w", ErrWrite, err)
+			}
+		}
+		return nil
+	}
+	if !apply {
+		if err := prepare(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return nil, commit()
+	}
+	newSigner, err := buildSigner(cfg.Auth, m.securitySecret)
 	if err != nil {
 		return nil, err
 	}
-
-	if factory == nil {
-		return nil, fmt.Errorf("scheduler factory is nil")
+	if m.schedulerFactory == nil {
+		return nil, errors.New("scheduler factory is nil")
 	}
-	newScheduler := factory(cfg.Scheduler, cfg.Proxy)
+	newScheduler := m.schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if newScheduler == nil {
-		return nil, fmt.Errorf("scheduler factory returned nil")
+		return nil, errors.New("scheduler factory returned nil")
 	}
-	if err := newScheduler.Start(); err != nil {
+	err = newScheduler.StartReplacing(ctx, oldScheduler, prepare, func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if err := commit(); err != nil {
+			return err
+		}
+		m.applyServices(cfg)
+		m.signer = newSigner
+		m.scheduler = newScheduler
+		m.proxyConfig = cfg.Proxy
+		m.upstreamConfig = cfg.Upstream.WithDefaults()
+		m.schedulerConfig = cfg.Scheduler
+		return nil
+	})
+	if err != nil {
+		if newScheduler != oldScheduler {
+			newScheduler.Stop()
+		}
 		return nil, err
 	}
 
+	// Best effort after commit. Database work must not reopen a shutdown
+	// race or block readers of the runtime snapshot.
+	if newSigner != nil && m.identitySvc != nil {
+		if err := m.identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil && m.log != nil {
+			m.log.Error("开启鉴权后确认引导管理员失败", "err", err)
+		}
+	}
+
+	if m.log != nil {
+		m.log.Info("runtime config applied",
+			"sections", []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream"},
+			"config_path", path,
+		)
+	}
+
+	return &ApplyResult{
+		AppliedSections: []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream"},
+		Message:         "app、auth、scheduler、notifications、retention、proxy、upstream 已立即生效",
+	}, nil
+}
+
+func sameFile(a os.FileInfo, aErr error, b os.FileInfo, bErr error) bool {
+	if os.IsNotExist(aErr) && os.IsNotExist(bErr) {
+		return true
+	}
+	return aErr == nil && bErr == nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (m *Manager) applyServices(cfg *config.Config) {
+	dispatcher, channelSvc := m.dispatcher, m.channelSvc
 	if dispatcher != nil {
 		dispatcher.UpdatePolicy(notify.Policy{
 			NotificationPrefix:                       cfg.App.NotificationPrefix,
@@ -263,45 +394,6 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		channelSvc.UpdateProxyConfig(cfg.Proxy)
 		channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	}
-
-	m.mu.Lock()
-	if m.schedulerStopped {
-		m.mu.Unlock()
-		newScheduler.Stop()
-		return nil, fmt.Errorf("runtime config is shutting down")
-	}
-	m.signer = newSigner
-	// 鉴权从关到开的边界：确认库里仍有可用的超级管理员，避免开启后无人能登录。
-	// identitySvc 是启动时创建的（依赖 DB），热重载不重建。
-	if newSigner != nil && m.identitySvc != nil && m.identitySvc == oldIdentity {
-		identitySvc := m.identitySvc
-		m.mu.Unlock()
-		if err := identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil && m.log != nil {
-			m.log.Error("开启鉴权后确认引导管理员失败", "err", err)
-		}
-		m.mu.Lock()
-	}
-	m.scheduler = newScheduler
-	m.proxyConfig = cfg.Proxy
-	m.upstreamConfig = cfg.Upstream.WithDefaults()
-	m.schedulerConfig = cfg.Scheduler
-	m.mu.Unlock()
-
-	if oldScheduler != nil {
-		oldScheduler.Stop()
-	}
-
-	if m.log != nil {
-		m.log.Info("runtime config applied",
-			"sections", []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream"},
-			"config_path", path,
-		)
-	}
-
-	return &ApplyResult{
-		AppliedSections: []string{"app", "auth", "scheduler", "notifications", "retention", "proxy", "upstream"},
-		Message:         "app、auth、scheduler、notifications、retention、proxy、upstream 已立即生效",
-	}, nil
 }
 
 // buildSigner 依据配置构造签名器。Enabled=false 返回 nil（鉴权关闭）。

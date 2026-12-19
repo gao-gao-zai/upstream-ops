@@ -350,22 +350,42 @@ func load(path string, withEnv bool) (*Config, string, error) {
 }
 
 func Save(path string, cfg *Config) error {
-	if err := egress.CheckClusterLease(context.Background()); err != nil {
+	staged, err := Stage(context.Background(), path, cfg)
+	if err != nil {
 		return err
 	}
+	defer staged.Close()
+	commit, err := staged.PrepareCommit(context.Background())
+	if err != nil {
+		return err
+	}
+	return commit()
+}
+
+// StagedFile keeps the current file visible until Commit. Close discards a
+// rejected candidate without writing back an old copy over another edit.
+type StagedFile struct{ path, temp string }
+
+func (f *StagedFile) Close()                 { _ = os.Remove(f.temp) }
+func (f *StagedFile) Load() (*Config, error) { return Load(f.temp) }
+
+func Stage(ctx context.Context, path string, cfg *Config) (*StagedFile, error) {
+	if err := egress.CheckClusterLease(ctx); err != nil {
+		return nil, err
+	}
 	if path == "" {
-		return fmt.Errorf("config path is empty")
+		return nil, fmt.Errorf("config path is empty")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("mkdir config dir: %w", err)
+		return nil, fmt.Errorf("mkdir config dir: %w", err)
 	}
 	saved := *cfg
 	if err := managedSecrets(&saved, true); err != nil {
-		return err
+		return nil, err
 	}
 	body, err := yaml.Marshal(&saved)
 	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
+		return nil, fmt.Errorf("marshal config: %w", err)
 	}
 	mode := os.FileMode(0o644)
 	if os.Getenv("MANAGED_MODE") == "true" {
@@ -373,28 +393,41 @@ func Save(path string, cfg *Config) error {
 	}
 	// Atomic replacement also prevents a failover candidate from reading a
 	// partially written configuration on the shared configuration volume.
-	file, err := os.CreateTemp(filepath.Dir(path), ".upstreamops-config-*")
+	file, err := os.CreateTemp(filepath.Dir(path), ".upstreamops-config-*.yaml")
 	if err != nil {
-		return fmt.Errorf("create config: %w", err)
+		return nil, fmt.Errorf("create config: %w", err)
 	}
-	defer os.Remove(file.Name())
+
 	if err := file.Chmod(mode); err != nil {
 		_ = file.Close()
-		return fmt.Errorf("restrict config permissions: %w", err)
+		_ = os.Remove(file.Name())
+		return nil, fmt.Errorf("restrict config permissions: %w", err)
 	}
 	_, writeErr := file.Write(body)
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return fmt.Errorf("write config: %w", err)
+		_ = os.Remove(file.Name())
+		return nil, fmt.Errorf("write config: %w", err)
 	}
-	if err := egress.CheckClusterLease(context.Background()); err != nil {
-		return err
+	return &StagedFile{path: path, temp: file.Name()}, nil
+}
+
+// PrepareCommit verifies the lease before entering the scheduler's admission
+// lock. Invoke the returned rename immediately or discard the candidate.
+func (f *StagedFile) PrepareCommit(ctx context.Context) (func() error, error) {
+	if err := egress.CheckClusterLease(ctx); err != nil {
+		return nil, err
 	}
-	if err := os.Rename(file.Name(), path); err != nil {
-		return fmt.Errorf("replace config: %w", err)
-	}
-	return nil
+	return func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := os.Rename(f.temp, f.path); err != nil {
+			return fmt.Errorf("replace config: %w", err)
+		}
+		return nil
+	}, nil
 }
 
 // The gateway supplies the master key through the environment. Keep secrets

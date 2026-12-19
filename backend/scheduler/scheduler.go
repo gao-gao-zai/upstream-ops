@@ -32,6 +32,8 @@ type Scheduler struct {
 	mu      sync.RWMutex
 	cron    *cron.Cron
 	stopped bool
+	active  int
+	idle    chan struct{} // closed when the last callback finishes publishing
 
 	cfg             config.SchedulerConfig
 	log             *slog.Logger
@@ -169,12 +171,28 @@ type scheduledJob struct {
 // Start registers all enabled jobs before starting cron. Concurrent starts on
 // the same scheduler share one registration. Create a new scheduler after Stop.
 func (s *Scheduler) Start() error {
+	return s.StartReplacing(context.Background(), nil, nil, nil)
+}
+
+var ErrBusy = errors.New("scheduler busy; retry configuration update")
+
+// StartReplacing registers a new engine before touching the live scheduler.
+// prepare may perform I/O while old jobs keep running. commit must be brief:
+// it runs only after all old callbacks finish and admissions are fenced.
+// It must not call either scheduler. Failure leaves the old scheduler live.
+func (s *Scheduler) StartReplacing(ctx context.Context, old *Scheduler, prepare, commit func() error) error {
+	if old == s {
+		return errors.New("cannot replace scheduler with itself")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
 		return errors.New("scheduler is stopped")
 	}
 	if s.cron != nil {
+		if old != nil || prepare != nil || commit != nil {
+			return errors.New("replacement scheduler already running")
+		}
 		return nil
 	}
 
@@ -200,6 +218,29 @@ func (s *Scheduler) Start() error {
 			return fmt.Errorf("register scheduler job %s: %w", job.name, err)
 		}
 	}
+	if old != nil {
+		if err := old.waitIdle(ctx); err != nil {
+			return err
+		}
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	if old != nil {
+		// A job may have started while verifying the cluster lease.
+		// Never wait on I/O in the admission critical section.
+		if err := old.retire(ctx, commit); err != nil {
+			return err
+		}
+		s.temporaryRatioSucceeded = old.temporaryRatioSucceeded
+		old.Stop()
+	} else if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
 	s.cron = engine
 	engine.Start()
 	s.log.Info(
@@ -217,6 +258,71 @@ func (s *Scheduler) Start() error {
 	return nil
 }
 
+// Continue scheduling while waiting for a quiet point. Timeout leaves
+// the current tasks and their contexts intact, even if a job is stuck.
+func (s *Scheduler) waitIdle(ctx context.Context) error {
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			return errors.New("scheduler is stopped")
+		}
+		if s.active == 0 {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.idle == nil {
+			s.idle = make(chan struct{})
+		}
+		idle := s.idle
+		s.mu.Unlock()
+		select {
+		case <-idle:
+		case <-wait.Done():
+			return fmt.Errorf("%w: %w", ErrBusy, wait.Err())
+		}
+	}
+}
+
+func (s *Scheduler) retire(ctx context.Context, commit func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return errors.New("scheduler is stopped")
+	}
+	if s.active != 0 {
+		return ErrBusy
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	s.stopped = true
+	return nil
+}
+
+func (s *Scheduler) wakeWaiters() {
+	if s.idle != nil {
+		close(s.idle)
+		s.idle = nil
+	}
+}
+
+func (s *Scheduler) finishJob() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active--
+	if s.active == 0 {
+		s.wakeWaiters()
+	}
+}
+
 // wrapJob keeps the overlap guard until the callback returns, even if its
 // deadline has already passed.
 func (s *Scheduler) wrapJob(job scheduledJob) func() {
@@ -230,12 +336,14 @@ func (s *Scheduler) wrapJob(job scheduledJob) func() {
 			defer running.Store(false)
 		}
 
-		s.mu.RLock()
-		stopped := s.stopped
-		s.mu.RUnlock()
-		if stopped {
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
 			return
 		}
+		s.active++
+		s.mu.Unlock()
+		defer s.finishJob()
 		ctx := s.ctx
 		if job.timeout > 0 {
 			var cancel context.CancelFunc
@@ -275,6 +383,7 @@ func (s *Scheduler) Stop() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.stopped = true
+		s.wakeWaiters()
 		engine := s.cron
 		s.mu.Unlock()
 
