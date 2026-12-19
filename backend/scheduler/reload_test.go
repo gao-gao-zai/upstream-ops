@@ -24,6 +24,23 @@ func (p *blockedPublisher) Publish(ctx context.Context, event eventbus.Event) er
 	return p.recordingPublisher.Publish(ctx, event)
 }
 
+func TestInitialHandoffCancellationSkipsPersistence(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	next := newSchedulerForTest(config.SchedulerConfig{}, nil)
+	defer next.Stop()
+	unexpected := func() error {
+		t.Fatal("cancelled initial handoff must not save or publish")
+		return nil
+	}
+	err := next.StartReplacingWithPersistence(ctx, nil, func() error {
+		cancel()
+		return nil
+	}, unexpected, unexpected)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, next.cron)
+}
+
 func TestHandoffWaitsThroughEventDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := config.SchedulerConfig{HealthCollectCron: "@every 1s"}

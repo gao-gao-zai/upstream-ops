@@ -245,6 +245,9 @@ func (s *Scheduler) StartReplacingWithPersistence(ctx context.Context, old *Sche
 		s.temporaryRatioSucceeded = old.temporaryRatioSucceeded
 		old.Stop()
 	} else {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if persist != nil {
 			if err := persist(); err != nil {
 				return err
