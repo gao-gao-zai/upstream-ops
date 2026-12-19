@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -152,14 +153,116 @@ func TestSettlementSnapshotCumulativeEvidence(t *testing.T) {
 			f.sample(t, 2*time.Hour, 11.25)
 			f.sample(t, 3*time.Hour, 20)
 			summary, rows := f.settle(t, 2*time.Hour, false)
-			// The first hour uses its expected cost. The last gets the entire
-			// 11.25 - 10 delta, with no second application of the multiplier.
-			require.Equal(t, 0.25, rows[0].Cost)
-			require.Equal(t, 1.25, rows[1].Cost)
+			// Each hour receives only its own counter delta. The snapshots
+			// already include the recharge multiplier.
+			require.Equal(t, 0.5, rows[0].Cost)
+			require.Equal(t, 0.75, rows[1].Cost)
 			require.Equal(t, storage.MarginQualityEstimated, summary.Quality)
 			require.Equal(t, 1.0, summary.CoverageRate)
-			checkSnapshotProfit(t, summary, 1.5, 2.5, 0.625)
+			checkSnapshotProfit(t, summary, 1.25, 2.75, 0.6875)
 		})
+	}
+}
+
+func TestSettlementSnapshotSparseCounter(t *testing.T) {
+	for _, mode := range []string{"standalone", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSettlementSnapshot(t, mode == "native")
+			f.sample(t, -30*time.Minute, 10)
+			f.sample(t, 30*time.Minute, 12)
+			f.sample(t, 150*time.Minute, 14)
+			for _, k := range []usageKey{{2, 21}, {3, 20}} {
+				require.NoError(t, f.svc.repo.AppendKeyUsage(&storage.MarginKeyUsageSnapshot{
+					UpstreamChannelID: k.account, UpstreamKeyID: k.key, SampledAt: f.start, CumulativeUsage: 42,
+				}))
+			}
+			reads := 0
+			require.NoError(t, f.db.Callback().Query().Before("gorm:query").Register("count_counter_reads", func(tx *gorm.DB) {
+				if !tx.DryRun && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "margin_key_usage_snapshots" {
+					reads++
+				}
+			}))
+			summary, rows := f.settle(t, 2*time.Hour, false)
+			require.Equal(t, 1, reads)
+			// Only half of the first interval and three quarters of the
+			// second lie inside [10:00, 12:00).
+			require.Equal(t, 1.5, rows[0].Cost)
+			require.Equal(t, 1.0, rows[1].Cost)
+			checkSnapshotProfit(t, summary, 2.5, 1.5, 0.375)
+
+			// Re-read the two independent windows. The shared interval
+			// straddles 11:00 and must not be charged in full to either.
+			for _, row := range rows {
+				samples, err := f.svc.repo.KeyUsageWindow(2, 20, row.BucketStart, row.BucketEnd)
+				require.NoError(t, err)
+				usage := cumulativeUsage(samples, row.BucketStart, row.BucketEnd)
+				require.Equal(t, row.Cost, usage.byBucket[row.BucketStart.In(shanghai)].cost)
+			}
+		})
+	}
+}
+
+func TestSettlementSnapshotPartialCounter(t *testing.T) {
+	for _, mode := range []string{"standalone", "native"} {
+		t.Run(mode+"/missing_end", func(t *testing.T) {
+			f := newSettlementSnapshot(t, mode == "native")
+			f.sample(t, 0, 10)
+			f.sample(t, time.Hour, 10)
+			f.sample(t, 90*time.Minute, 12)
+			summary, rows := f.settle(t, 2*time.Hour, false)
+			require.Equal(t, storage.MarginQualityEstimated, rows[0].Quality)
+			require.Zero(t, rows[0].Cost)
+			require.Equal(t, storage.MarginQualityIncomplete, rows[1].Quality)
+			require.Equal(t, 0.25, summary.CoverageRate)
+			checkSnapshotProfit(t, summary, 0, 1, 1)
+		})
+		t.Run(mode+"/missing_start", func(t *testing.T) {
+			f := newSettlementSnapshot(t, mode == "native")
+			f.sample(t, 30*time.Minute, 10)
+			f.sample(t, 2*time.Hour, 13)
+			summary, rows := f.settle(t, 2*time.Hour, false)
+			require.Equal(t, storage.MarginQualityIncomplete, rows[0].Quality)
+			require.Equal(t, storage.MarginQualityEstimated, rows[1].Quality)
+			require.Equal(t, 0.75, summary.CoverageRate)
+			checkSnapshotProfit(t, summary, 2, 1, 1.0/3)
+		})
+		t.Run(mode+"/reset_then_recovery", func(t *testing.T) {
+			f := newSettlementSnapshot(t, mode == "native")
+			f.sample(t, 0, 10)
+			f.sample(t, 15*time.Minute, 12)
+			f.sample(t, 30*time.Minute, 1)
+			f.sample(t, time.Hour, 13)
+			f.sample(t, 2*time.Hour, 13.5)
+			summary, rows := f.settle(t, 2*time.Hour, true)
+			require.Equal(t, 0.25, rows[0].Cost)
+			require.Equal(t, 0.5, rows[1].Cost)
+			require.Equal(t, storage.MarginQualityBackfilledEstimate, summary.Quality)
+			checkSnapshotProfit(t, summary, 0.75, 3.25, 0.8125)
+		})
+	}
+}
+
+func TestSettlementSnapshotCounterBoundaries(t *testing.T) {
+	start := time.Date(2025, 6, 1, 10, 0, 0, 0, shanghai)
+	samples := []storage.MarginKeyUsageSnapshot{
+		{SampledAt: start.UTC(), CumulativeUsage: 10},
+		{SampledAt: start.Add(30 * time.Minute), CumulativeUsage: 11},
+		{SampledAt: start.Add(time.Hour), CumulativeUsage: 12},
+		{SampledAt: start.Add(2 * time.Hour), CumulativeUsage: 13},
+	}
+	usage := cumulativeUsage(samples, start.Add(15*time.Minute).UTC(), start.Add(90*time.Minute))
+	require.Equal(t, 1.5, usage.byBucket[start].cost)
+	require.Equal(t, 0.5, usage.byBucket[start.Add(time.Hour)].cost)
+
+	// Neither an invalid sample nor a reset may be hidden by an increase
+	// between the outer boundaries. The next complete hour remains usable.
+	for _, value := range []float64{-1, 5, math.Inf(1), math.Inf(-1), math.NaN()} {
+		samples[1].CumulativeUsage = value
+		usage := cumulativeUsage(samples, start, start.Add(2*time.Hour))
+		require.NotContains(t, usage.byBucket, start)
+		require.Equal(t, storage.MarginQualityIncomplete, usage.forBucket(start, false).quality)
+		require.Equal(t, storage.MarginQualityBackfilledEstimate, usage.forBucket(start, true).quality)
+		require.Equal(t, 1.0, usage.byBucket[start.Add(time.Hour)].cost)
 	}
 }
 

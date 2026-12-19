@@ -84,11 +84,11 @@ func (s *Service) standaloneUsage(ctx context.Context, channel *storage.Channel,
 	}
 	if result.CumulativeUsage != nil {
 		// Standalone settlement treats an unreadable snapshot as missing.
-		left, right, err := s.repo.KeyUsageAround(channel.ID, query.KeyID, query.Start, query.End)
+		samples, err := s.repo.KeyUsageWindow(channel.ID, query.KeyID, query.Start, query.End)
 		if err != nil {
-			left, right = nil, nil
+			samples = nil
 		}
-		return cumulativeUsage(left, right, query.End, backfill)
+		return cumulativeUsage(samples, query.Start, query.End)
 	}
 	return standaloneRecords(result, channel)
 }

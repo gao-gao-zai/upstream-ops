@@ -3,7 +3,6 @@ package margin
 import (
 	"context"
 	"errors"
-	"math"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -58,10 +57,6 @@ func nativeCollectionBindings(id uint, channels []downstream.RemoteChannel) []st
 	return out
 }
 
-func nativeFinite(value float64) bool {
-	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
-}
-
 const nativeCalculationVersion = 2
 
 func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time, backfill bool) error {
@@ -75,7 +70,7 @@ func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pr
 			usageByKey[key] = bindingUsage{quality: storage.MarginQualityUnavailable}
 			continue
 		}
-		usage, err := s.nativeUsage(ctx, key, start, end, backfill)
+		usage, err := s.nativeUsage(ctx, key, start, end)
 		if err != nil {
 			return err
 		}
@@ -95,7 +90,7 @@ type nativeRequests struct {
 }
 
 func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time) (*nativeRequests, error) {
-	if pricing == nil || !nativeFinite(pricing.QuotaPerUnit) || pricing.QuotaPerUnit <= 0 {
+	if pricing == nil || !finiteNonNegative(pricing.QuotaPerUnit) || pricing.QuotaPerUnit <= 0 {
 		return nil, errors.New("原生毛利计费单位不可用")
 	}
 	requests := &nativeRequests{
@@ -108,7 +103,7 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		if entry.CreatedAt.Before(start) || !entry.CreatedAt.Before(end) {
 			continue
 		}
-		if !nativeFinite(entry.Quota) {
+		if !finiteNonNegative(entry.Quota) {
 			return nil, errors.New("原生毛利日志配额无效")
 		}
 		partial = partial || !entry.NativeCoverageComplete
@@ -131,9 +126,9 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 			requests.facts[key] = fact
 		}
 		revenue := addRevenue(fact, entry, pricing.QuotaPerUnit)
-		if binding != nil && nativeFinite(binding.UpstreamRatio) && entry.NativeGroupRatio != nil && nativeFinite(*entry.NativeGroupRatio) && *entry.NativeGroupRatio > 0 {
+		if binding != nil && finiteNonNegative(binding.UpstreamRatio) && entry.NativeGroupRatio != nil && finiteNonNegative(*entry.NativeGroupRatio) && *entry.NativeGroupRatio > 0 {
 			cost := connector.ApplyRechargeMultiplier(revenue*binding.UpstreamRatio / *entry.NativeGroupRatio, entry.NativeRechargeMultiplier, entry.NativeRechargeMode)
-			if nativeFinite(cost) {
+			if finiteNonNegative(cost) {
 				fact.ExpectedRevenue += revenue
 				fact.ExpectedCost += cost
 			}
@@ -146,7 +141,7 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 	return requests, nil
 }
 
-func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time, backfill bool) (bindingUsage, error) {
+func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time) (bindingUsage, error) {
 	incomplete := bindingUsage{quality: storage.MarginQualityIncomplete}
 	// Deleted accounts leave revenue visible without calling the provider.
 	if _, err := s.channels.FindByID(key.account); err != nil {
@@ -159,18 +154,15 @@ func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time
 	if result.CumulativeUsage == nil {
 		return nativeRecords(result, start, end), nil
 	}
-	left, right, err := s.repo.KeyUsageAround(key.account, key.key, start, end)
+	samples, err := s.repo.KeyUsageWindow(key.account, key.key, start, end)
 	if err != nil {
 		return bindingUsage{}, err
 	}
-	if (left != nil && !nativeFinite(left.CumulativeUsage)) || (right != nil && !nativeFinite(right.CumulativeUsage)) {
-		left, right = nil, nil
-	}
-	return cumulativeUsage(left, right, end, backfill), nil
+	return cumulativeUsage(samples, start, end), nil
 }
 
 func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bindingUsage {
-	if !nativeFinite(result.QuotaPerUnit) || result.QuotaPerUnit <= 0 {
+	if !finiteNonNegative(result.QuotaPerUnit) || result.QuotaPerUnit <= 0 {
 		return bindingUsage{quality: storage.MarginQualityIncomplete}
 	}
 	usage := bindingUsage{byBucket: make(map[time.Time]hourlyCharge), quality: storage.MarginQualityExact}
@@ -178,7 +170,7 @@ func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bi
 		if record.CreatedAt.Before(start) || !record.CreatedAt.Before(end) {
 			continue
 		}
-		if !nativeFinite(record.Quota) {
+		if !finiteNonNegative(record.Quota) {
 			usage.quality = storage.MarginQualityIncomplete
 			continue
 		}
@@ -223,7 +215,7 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 
 	out := make([]storage.MarginFact, 0, len(requests.facts))
 	for _, fact := range requests.facts {
-		if !nativeFinite(fact.Revenue) || !nativeFinite(fact.ExpectedCost) || !nativeFinite(fact.Cost) {
+		if !finiteNonNegative(fact.Revenue) || !finiteNonNegative(fact.ExpectedCost) || !finiteNonNegative(fact.Cost) {
 			return nil, errors.New("原生毛利数值超出范围")
 		}
 		out = append(out, *fact)
@@ -233,6 +225,7 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 }
 
 func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge nativeRecharge, unknownHour, backfill bool) {
+	usage = usage.forBucket(rows[0].BucketStart, backfill)
 	if usage.quality == storage.MarginQualityUnavailable {
 		for _, fact := range rows {
 			fact.Quality = usage.quality
@@ -246,7 +239,7 @@ func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge
 		cost = connector.ApplyRechargeMultiplier(cost, recharge.multiplier, recharge.mode)
 	}
 	total := bucketRevenue(rows)
-	if unknownHour || recharge.conflict || !nativeFinite(cost) || total <= 0 {
+	if unknownHour || recharge.conflict || !finiteNonNegative(cost) || total <= 0 {
 		return
 	}
 	for _, fact := range rows {

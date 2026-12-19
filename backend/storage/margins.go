@@ -111,6 +111,22 @@ func (r *Margins) AppendKeyUsage(snapshot *MarginKeyUsageSnapshot) error {
 	return r.db.Clauses(clause.OnConflict{DoNothing: true}).Create(snapshot).Error
 }
 
+// KeyUsageWindow returns the ordered samples inside the window and the closest
+// sample on either side if the boundary itself was not sampled. Keep both index
+// lookups in the same statement so a concurrent collection cannot split a read.
+func (r *Margins) KeyUsageWindow(upstreamChannelID uint, upstreamKeyID int64, start, end time.Time) ([]MarginKeyUsageSnapshot, error) {
+	key := func() *gorm.DB {
+		return r.db.Model(&MarginKeyUsageSnapshot{}).
+			Where("upstream_channel_id = ? AND upstream_key_id = ?", upstreamChannelID, upstreamKeyID)
+	}
+	left := key().Select("MAX(sampled_at)").Where("sampled_at <= ?", start)
+	right := key().Select("MIN(sampled_at)").Where("sampled_at >= ?", end)
+	var samples []MarginKeyUsageSnapshot
+	err := key().Where("sampled_at BETWEEN COALESCE((?), ?) AND COALESCE((?), ?)", left, start, right, end).
+		Order("sampled_at ASC").Find(&samples).Error
+	return samples, err
+}
+
 func (r *Margins) KeyUsageAround(upstreamChannelID uint, upstreamKeyID int64, start, end time.Time) (*MarginKeyUsageSnapshot, *MarginKeyUsageSnapshot, error) {
 	var before, after MarginKeyUsageSnapshot
 	errBefore := r.db.Where("upstream_channel_id = ? AND upstream_key_id = ? AND sampled_at <= ?", upstreamChannelID, upstreamKeyID, start).
