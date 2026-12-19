@@ -53,6 +53,7 @@ type Service struct {
 	ingestMu         sync.Mutex
 	probeUsageMu     sync.Mutex
 	collectMu        sync.Mutex
+	reconcileBusy    atomic.Bool // A supplier lookup can outlive its collection.
 	snapshotMu       sync.Mutex
 	syncMu           sync.Mutex
 	clock            func() time.Time
@@ -176,7 +177,11 @@ func calculateOutputSpeed(observation *storage.HealthObservation) {
 }
 
 func (s *Service) reconcilePending(ctx context.Context, targets []storage.HealthTarget, now time.Time) error {
-	pending, err := s.repo.PendingObservations(now.Add(-30*time.Second), 200)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	repo := s.repo.WithContext(ctx)
+	pending, err := repo.PendingObservations(now.Add(-30*time.Second), 200)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
@@ -190,6 +195,9 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 	}
 	grouped := make(map[uint][]storage.HealthObservation)
 	for _, observation := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		target, ok := targetByID[observation.TargetID]
 		if !ok || !target.AutoBackfillEnabled ||
 			observation.StartedAt.After(now.Add(-time.Duration(target.BackfillDelaySeconds)*time.Second)) {
@@ -197,7 +205,7 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 		}
 		if !observation.Success || !healthRelevantObservation(observation, target.EffectiveThresholds) {
 			observation.ReconcileStatus = "not_applicable"
-			if err := s.repo.SaveObservation(&observation); err != nil {
+			if err := repo.SaveObservation(&observation); err != nil {
 				return err
 			}
 			continue
@@ -205,15 +213,18 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 		grouped[target.ID] = append(grouped[target.ID], observation)
 	}
 	for targetID, items := range grouped {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		target := targetByID[targetID]
 		if target.UpstreamChannelID == 0 || target.UpstreamKeyID == 0 {
-			if err := s.finishUnmatched(items, "unavailable", now); err != nil {
+			if err := finishUnmatched(repo, items, "unavailable", now); err != nil {
 				return err
 			}
 			continue
 		}
 		if shared[[2]int64{int64(target.UpstreamChannelID), target.UpstreamKeyID}] > 1 {
-			if err := s.finishUnmatched(items, "ambiguous", now); err != nil {
+			if err := finishUnmatched(repo, items, "ambiguous", now); err != nil {
 				return err
 			}
 			continue
@@ -227,7 +238,7 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 				end = item.StartedAt
 			}
 		}
-		usage, usageErr := s.upstream.GetMarginUsage(ctx, target.UpstreamChannelID, connector.MarginUsageQuery{
+		usage, usageErr := s.reconciliationUsage(ctx, target.UpstreamChannelID, connector.MarginUsageQuery{
 			Start: start.Add(-matchWindow), End: end.Add(matchWindow), KeyID: target.UpstreamKeyID,
 		})
 		if usageErr != nil {
@@ -239,6 +250,9 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 		}
 		used := make(map[int64]struct{})
 		for i := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			match := closestUsageRecord(items[i], records, used)
 			if match == nil {
 				items[i].ReconcileAttempts++
@@ -247,14 +261,14 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 					reconciledAt := now
 					items[i].ReconciledAt = &reconciledAt
 				}
-				if err := s.repo.SaveObservation(&items[i]); err != nil {
+				if err := repo.SaveObservation(&items[i]); err != nil {
 					return err
 				}
 				continue
 			}
 			used[match.RemoteID] = struct{}{}
 			mergeUpstreamRecord(&items[i], *match, now)
-			if err := s.repo.SaveObservation(&items[i]); err != nil {
+			if err := repo.SaveObservation(&items[i]); err != nil {
 				return err
 			}
 		}
@@ -262,13 +276,44 @@ func (s *Service) reconcilePending(ctx context.Context, targets []storage.Health
 	return nil
 }
 
-func (s *Service) finishUnmatched(items []storage.HealthObservation, status string, now time.Time) error {
+// A connector may block on its session lock even after cancellation. Keep the
+// single lookup slot until it returns. Only the collecting goroutine writes
+// observations, so a late response cannot update a later round.
+func (s *Service) reconciliationUsage(ctx context.Context, channelID uint, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	if !s.reconcileBusy.CompareAndSwap(false, true) {
+		return nil, errors.New("previous health reconciliation lookup still running")
+	}
+	type response struct {
+		usage *connector.MarginUsageResult
+		err   error
+	}
+	done := make(chan response, 1)
+	go func() {
+		result := response{err: ctx.Err()}
+		if result.err == nil {
+			result.usage, result.err = s.upstream.GetMarginUsage(ctx, channelID, query)
+		}
+		s.reconcileBusy.Store(false)
+		done <- result
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return result.usage, result.err
+	}
+}
+
+func finishUnmatched(repo *storage.Health, items []storage.HealthObservation, status string, now time.Time) error {
 	for i := range items {
 		items[i].ReconcileStatus = status
 		items[i].MatchConfidence = status
 		items[i].ReconcileAttempts++
 		items[i].ReconciledAt = &now
-		if err := s.repo.SaveObservation(&items[i]); err != nil {
+		if err := repo.SaveObservation(&items[i]); err != nil {
 			return err
 		}
 	}
