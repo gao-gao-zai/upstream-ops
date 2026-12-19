@@ -380,7 +380,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		// 上游申报倍率之下（0.12 → 0.11），根因就是缺少这道不变量。
 		costFloor := simulator.RatioFloor(routes, policy.HardFloor, policy.MaxPrimaryShare)
 		costFloorGrid := ceilToPrecision(costFloor, ratioPrecision)
-		costFloorBreach := costFloorGrid > 0 && currentRatio+1e-9 < costFloorGrid
+		costFloorBreach := costFloorGrid > 0 && currentRatio+costFloorTolerance < costFloorGrid
 		rawProposedRatio := optimizer.ProposeRatioRaw(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: pricingMargin, WeightedCost: weightedCostBase,
 			TargetMargin: targetMargin, BandLow: controlLow, BandHigh: controlHigh,
@@ -407,11 +407,18 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if currentRatio > 0 {
 			ratioMovePct = math.Abs(proposedRatio-currentRatio) / currentRatio
 		}
-		if !emergencyRaise && !costFloorBreach && ratioMovePct+1e-12 < priceControl.MinRatioChangePct {
+		// Resolve no-ops before recording scenarios so they always describe
+		// the price that will be in effect. A floor repair must survive both
+		// ordinary half-tick suppression and the minimum move threshold.
+		sameTick := ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision)
+		tooSmall := !emergencyRaise && ratioMovePct+1e-12 < priceControl.MinRatioChangePct
+		if !costFloorBreach && proposedRatio != currentRatio && (sameTick || tooSmall) {
 			proposedRatio = currentRatio
 			results = simulator.Evaluate(routes, currentRatio, policy.HardFloor, policy.MaxPrimaryShare)
 			ratioMovePct = 0
 		}
+		ratioChanged := proposedRatio != currentRatio
+		quantizationBlocked := !ratioChanged && math.Abs(rawProposedRatio-currentRatio) > 1e-9
 		rawResults := simulator.Evaluate(routes, rawProposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		rawProposedMargin := rawResults[0].Margin
 		rawWorstMargin := simulator.WorstMargin(rawResults)
@@ -482,7 +489,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"ratio_precision": ratioPrecision, "ratio_rounding_delta": proposedRatio - rawProposedRatio,
 			"raw_proposed_margin": rawProposedMargin, "raw_worst_margin": rawWorstMargin,
 			"ratio_margin_delta":         pointerDelta(normalMargin, rawProposedMargin),
-			"ratio_quantization_blocked": math.Abs(rawProposedRatio-currentRatio) > 1e-9 && ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision),
+			"ratio_quantization_blocked": quantizationBlocked,
 			"weight_error":               allocation.Error, "health_auto_eligible": healthAutoEligible,
 			// 成本基准与价格下界的证据链：让“这次定价依据是什么、有多可靠”
 			// 可被事后复盘。过去计划只记录摘要哈希，无法回答这个问题。
@@ -517,7 +524,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 			priorityProposals[channel.ID] = append(priorityProposals[channel.ID], controlProposal{group: group, value: currentMaxPriority - 1, passed: passed})
 		}
-		if !ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision) {
+		if ratioChanged {
 			direction := "lower"
 			evidence := lowerAggregate
 			if proposedRatio > currentRatio {
@@ -651,7 +658,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"current_ratio": currentRatio, "raw_proposed_ratio": rawProposedRatio, "proposed_ratio": proposedRatio,
 			"ratio_precision": ratioPrecision, "ratio_rounding_delta": proposedRatio - rawProposedRatio,
 			"ratio_margin_delta":         pointerDelta(normalMargin, rawProposedMargin),
-			"ratio_quantization_blocked": math.Abs(rawProposedRatio-currentRatio) > 1e-9 && ratioEqualAtPrecision(proposedRatio, currentRatio, ratioPrecision),
+			"ratio_quantization_blocked": quantizationBlocked,
 			"passed":                     passed, "health_auto_eligible": healthAutoEligible, "channels": channelViews,
 		})
 	}

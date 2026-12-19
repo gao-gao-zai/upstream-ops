@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -530,12 +531,18 @@ func verifyActionValues(action storage.RecommendationAction, state *downstream.C
 		}
 		return errors.New("下游渠道不存在")
 	case "set_group_ratio":
-		expected, _ := numberFloat(values["ratio"])
+		expected, valid := numberFloat(values["ratio"])
+		actual, exists := state.GroupRatios[action.ScopeID]
+		impact := decodeMap(action.ImpactJSON)
 		precision := optimizer.DefaultRatioPrecision
-		if configured, ok := numberInt(decodeMap(action.ImpactJSON)["ratio_precision"]); ok {
+		if configured, ok := numberInt(impact["ratio_precision"]); ok {
 			precision = configured
 		}
-		if !ratioEqualAtPrecision(state.GroupRatios[action.ScopeID], expected, precision) {
+		matches := ratioEqualAtPrecision(actual, expected, precision)
+		if action.ReasonCode == "cost_floor_breach" || impact["cost_floor_breach"] == true {
+			matches = math.Abs(actual-expected) <= costFloorTolerance
+		}
+		if !valid || !exists || !matches {
 			return errors.New("分组倍率读回验证失败")
 		}
 	}
