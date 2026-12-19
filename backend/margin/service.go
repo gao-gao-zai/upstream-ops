@@ -20,8 +20,6 @@ import (
 	"gorm.io/gorm"
 )
 
-const calculationVersion = 1
-
 var shanghai = loadLocation()
 
 func loadLocation() *time.Location {
@@ -222,21 +220,6 @@ func (s *Service) Refresh(ctx context.Context) error {
 	return s.Settle(ctx, now.Truncate(time.Hour), now, false)
 }
 
-type factKey struct {
-	bucket    time.Time
-	channelID int64
-	group     string
-	model     string
-}
-
-type bindingUsage struct {
-	records       []connector.MarginUsageRecord
-	quotaPerUnit  float64
-	costByBucket  map[time.Time]float64
-	quotaByBucket map[time.Time]float64
-	quality       storage.MarginQuality
-}
-
 func (s *Service) settle(ctx context.Context, start, end time.Time, backfill bool) error {
 	item, err := s.downstream.Get()
 	if err != nil {
@@ -267,139 +250,7 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 	if s.nativeEnabled() {
 		return s.settleNative(ctx, item, pricing, logs, start, end, backfill)
 	}
-	bindings, err := s.downRepo.ListKeyBindings(item.ID)
-	if err != nil {
-		return err
-	}
-	byChannel := make(map[int64]storage.DownstreamKeyBinding, len(bindings))
-	keyCounts := make(map[[2]int64]int)
-	for _, binding := range bindings {
-		byChannel[binding.DownstreamChannelID] = binding
-		keyCounts[[2]int64{int64(binding.UpstreamChannelID), binding.UpstreamKeyID}]++
-	}
-
-	usageByChannel := make(map[int64]bindingUsage, len(bindings))
-	for _, binding := range bindings {
-		channel, err := s.channels.FindByID(binding.UpstreamChannelID)
-		if err != nil {
-			continue
-		}
-		usage := bindingUsage{costByBucket: map[time.Time]float64{}, quotaByBucket: map[time.Time]float64{}, quality: storage.MarginQualityExact}
-		result, usageErr := s.upstream.GetMarginUsage(ctx, channel.ID, connector.MarginUsageQuery{Start: start, End: end, KeyID: binding.UpstreamKeyID})
-		if usageErr != nil {
-			usage.quality = storage.MarginQualityIncomplete
-		} else if result == nil {
-			usage.quality = storage.MarginQualityIncomplete
-		} else if result.CumulativeUsage == nil {
-			usage.quotaPerUnit = result.QuotaPerUnit
-			for _, record := range result.Records {
-				bucket := record.CreatedAt.In(shanghai).Truncate(time.Hour)
-				cost := record.Quota / maxFloat(result.QuotaPerUnit, 1)
-				cost = connector.ApplyRechargeMultiplier(cost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
-				usage.costByBucket[bucket] += cost
-				usage.quotaByBucket[bucket] += record.Quota
-			}
-		} else {
-			left, right, usageErr := s.repo.KeyUsageAround(channel.ID, binding.UpstreamKeyID, start, end)
-			if usageErr == nil && left != nil && right != nil && right.CumulativeUsage >= left.CumulativeUsage {
-				usage.costByBucket[end.In(shanghai).Add(-time.Nanosecond).Truncate(time.Hour)] = right.CumulativeUsage - left.CumulativeUsage
-				usage.quality = storage.MarginQualityEstimated
-			} else if backfill {
-				usage.quality = storage.MarginQualityBackfilledEstimate
-			} else {
-				usage.quality = storage.MarginQualityIncomplete
-			}
-		}
-		if keyCounts[[2]int64{int64(binding.UpstreamChannelID), binding.UpstreamKeyID}] > 1 {
-			usage.quality = storage.MarginQualityUnavailable
-		}
-		usageByChannel[binding.DownstreamChannelID] = usage
-	}
-
-	factsByKey := make(map[factKey]*storage.MarginFact)
-	for _, entry := range logs {
-		bucket := entry.CreatedAt.In(shanghai).Truncate(time.Hour)
-		key := factKey{bucket: bucket, channelID: entry.ChannelID, group: strings.TrimSpace(entry.GroupName), model: strings.TrimSpace(entry.ModelName)}
-		fact := factsByKey[key]
-		if fact == nil {
-			fact = &storage.MarginFact{
-				BucketStart: bucket, BucketEnd: bucket.Add(time.Hour), DownstreamID: item.ID,
-				DownstreamChannelID: entry.ChannelID, DownstreamGroup: key.group, ModelName: key.model,
-				Quality: storage.MarginQualityIncomplete, SettlementStatus: settlementStatus(bucket.Add(time.Hour), end),
-				CalculationVersion: calculationVersion,
-			}
-			if binding, ok := byChannel[entry.ChannelID]; ok {
-				fact.DownstreamChannelName = binding.DownstreamChannelName
-				fact.UpstreamChannelID = binding.UpstreamChannelID
-				fact.UpstreamChannelName = binding.UpstreamChannelName
-				fact.UpstreamKeyID = binding.UpstreamKeyID
-				fact.UpstreamKeyName = binding.UpstreamKeyName
-			}
-			factsByKey[key] = fact
-		}
-		fact.DownstreamQuota += entry.Quota
-		fact.Revenue += entry.Quota / maxFloat(pricing.QuotaPerUnit, 1)
-		fact.PromptTokens += entry.PromptTokens
-		fact.CompletionTokens += entry.CompletionTokens
-		fact.CacheTokens += entry.CacheTokens
-	}
-
-	channelBuckets := make(map[[2]int64][]*storage.MarginFact)
-	for _, fact := range factsByKey {
-		channelBuckets[[2]int64{fact.DownstreamChannelID, fact.BucketStart.Unix()}] = append(channelBuckets[[2]int64{fact.DownstreamChannelID, fact.BucketStart.Unix()}], fact)
-	}
-	for bucketKey, bucketFacts := range channelBuckets {
-		usage, bound := usageByChannel[bucketKey[0]]
-		binding, hasBinding := byChannel[bucketKey[0]]
-		totalRevenue := 0.0
-		for _, fact := range bucketFacts {
-			totalRevenue += fact.Revenue
-		}
-		bucket := time.Unix(bucketKey[1], 0).In(shanghai)
-		actualCost, costObserved := usage.costByBucket[bucket]
-		upstreamQuota := usage.quotaByBucket[bucket]
-		for _, fact := range bucketFacts {
-			share := 0.0
-			if totalRevenue > 0 {
-				share = fact.Revenue / totalRevenue
-			}
-			downRatio := pricing.GroupRatios[fact.DownstreamGroup]
-			if downRatio <= 0 {
-				downRatio = 1
-			}
-			upRatio := s.upstreamGroupRatio(binding)
-			if upRatio > 0 {
-				fact.ExpectedRevenue = fact.Revenue
-				fact.ExpectedCost = fact.Revenue * upRatio / downRatio
-				if channel, err := s.channels.FindByID(binding.UpstreamChannelID); err == nil {
-					fact.ExpectedCost = connector.ApplyRechargeMultiplier(fact.ExpectedCost, channel.RechargeMultiplier, channel.RechargeMultiplierMode)
-				}
-			}
-			if bound && costObserved {
-				fact.Cost = actualCost * share
-				fact.UpstreamQuota = upstreamQuota * share
-				fact.Quality = usage.quality
-			} else if bound && (usage.quality == storage.MarginQualityEstimated || usage.quality == storage.MarginQualityBackfilledEstimate) && fact.ExpectedCost > 0 {
-				fact.Cost = fact.ExpectedCost
-				fact.Quality = usage.quality
-			} else if hasBinding {
-				fact.Quality = usage.quality
-			}
-			if backfill && (fact.Quality == storage.MarginQualityExact || fact.Quality == storage.MarginQualityEstimated) {
-				fact.Quality = storage.MarginQualityBackfilledEstimate
-			}
-		}
-	}
-
-	facts := make([]storage.MarginFact, 0, len(factsByKey))
-	for _, fact := range factsByKey {
-		facts = append(facts, *fact)
-	}
-	storage.SortMarginFactsForStableOutput(facts)
-	if err := s.repo.DeleteFactsForBucket(item.ID, start, end); err != nil {
-		return err
-	}
-	return s.repo.UpsertFacts(facts)
+	return s.settleStandalone(ctx, item.ID, pricing, logs, start, end, backfill)
 }
 
 func (s *Service) upstreamGroupRatio(binding storage.DownstreamKeyBinding) float64 {
@@ -462,10 +313,6 @@ func settlementStatus(bucketEnd, requestedEnd time.Time) string {
 		return "pending"
 	}
 	return "settled"
-}
-
-func maxFloat(a, b float64) float64 {
-	return math.Max(a, b)
 }
 
 type Summary struct {

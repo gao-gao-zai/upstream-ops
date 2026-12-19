@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -17,16 +16,12 @@ func (s *Service) nativeEnabled() bool {
 	return ok && source.NativeDataEnabled()
 }
 
-type nativeUsageKey struct {
-	account uint
-	key     int64
-}
 type nativeFactKey struct {
 	factKey
-	nativeUsageKey
+	usageKey
 }
 type nativeCostBucket struct {
-	nativeUsageKey
+	usageKey
 	unix int64
 }
 
@@ -34,7 +29,7 @@ type nativeCostBucket struct {
 // never enter the legacy binding table or select a key from an array position.
 func nativeCollectionBindings(id uint, channels []downstream.RemoteChannel) []storage.DownstreamKeyBinding {
 	out := []storage.DownstreamKeyBinding{}
-	seen := map[nativeUsageKey]bool{}
+	seen := map[usageKey]bool{}
 	now := time.Now()
 	for _, channel := range channels {
 		items := []storage.DownstreamKeyBinding{}
@@ -52,7 +47,7 @@ func nativeCollectionBindings(id uint, channels []downstream.RemoteChannel) []st
 			items = append(items, storage.DownstreamKeyBinding{DownstreamID: id, DownstreamChannelID: channel.ID, DownstreamChannelName: channel.Name, UpstreamChannelID: row.UpstreamChannelID, UpstreamChannelName: row.UpstreamChannelName, UpstreamKeyID: row.UpstreamKeyID, UpstreamKeyName: row.UpstreamKeyName, UpstreamKeyGroup: row.GroupName, UpstreamRatio: row.Ratio})
 		}
 		for _, item := range items {
-			key := nativeUsageKey{item.UpstreamChannelID, item.UpstreamKeyID}
+			key := usageKey{item.UpstreamChannelID, item.UpstreamKeyID}
 			if key.account == 0 || key.key <= 0 || seen[key] {
 				continue
 			}
@@ -67,52 +62,75 @@ func nativeFinite(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0
 }
 
+const nativeCalculationVersion = 2
+
 func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time, backfill bool) error {
-	if pricing == nil || !nativeFinite(pricing.QuotaPerUnit) || pricing.QuotaPerUnit <= 0 {
-		return errors.New("原生毛利计费单位不可用")
+	requests, err := nativeRevenue(item.ID, pricing, logs, start, end)
+	if err != nil {
+		return err
 	}
-	facts := map[nativeFactKey]*storage.MarginFact{}
-	keyChannels := map[nativeUsageKey]map[int64]bool{}
-	unknownHours := map[int64]bool{}
+	usageByKey := make(map[usageKey]bindingUsage, len(requests.keyChannels))
+	for key, channels := range requests.keyChannels {
+		if len(channels) > 1 {
+			usageByKey[key] = bindingUsage{quality: storage.MarginQualityUnavailable}
+			continue
+		}
+		usage, err := s.nativeUsage(ctx, key, start, end, backfill)
+		if err != nil {
+			return err
+		}
+		usageByKey[key] = usage
+	}
+	out, err := requests.allocateCosts(usageByKey, nativeRecharges(logs), backfill)
+	if err != nil {
+		return err
+	}
+	return s.repo.ReplaceFacts(item.ID, start, end, out)
+}
+
+type nativeRequests struct {
+	facts        map[nativeFactKey]*storage.MarginFact
+	keyChannels  map[usageKey]map[int64]bool
+	unknownHours map[int64]bool
+}
+
+func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time) (*nativeRequests, error) {
+	if pricing == nil || !nativeFinite(pricing.QuotaPerUnit) || pricing.QuotaPerUnit <= 0 {
+		return nil, errors.New("原生毛利计费单位不可用")
+	}
+	requests := &nativeRequests{
+		facts:        map[nativeFactKey]*storage.MarginFact{},
+		keyChannels:  map[usageKey]map[int64]bool{},
+		unknownHours: map[int64]bool{},
+	}
 	partial := false
-	// Only private, request-time resolved bindings are admissible here. Current
-	// legacy bindings and current group prices cannot establish historical usage.
 	for _, entry := range logs {
 		if entry.CreatedAt.Before(start) || !entry.CreatedAt.Before(end) {
 			continue
 		}
 		if !nativeFinite(entry.Quota) {
-			return errors.New("原生毛利日志配额无效")
-		}
-		bucket := entry.CreatedAt.In(shanghai).Truncate(time.Hour)
-		key := nativeFactKey{factKey: factKey{bucket: bucket, channelID: entry.ChannelID, group: strings.TrimSpace(entry.GroupName), model: strings.TrimSpace(entry.ModelName)}}
-		binding := entry.NativeBinding
-		if binding != nil && binding.DownstreamID == item.ID && binding.DownstreamChannelID == entry.ChannelID && binding.UpstreamChannelID != 0 && binding.UpstreamKeyID > 0 {
-			key.nativeUsageKey = nativeUsageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}
-			if keyChannels[key.nativeUsageKey] == nil {
-				keyChannels[key.nativeUsageKey] = map[int64]bool{}
-			}
-			keyChannels[key.nativeUsageKey][entry.ChannelID] = true
-		} else {
-			binding = nil
-			unknownHours[bucket.Unix()] = true
+			return nil, errors.New("原生毛利日志配额无效")
 		}
 		partial = partial || !entry.NativeCoverageComplete
-		fact := facts[key]
-		if fact == nil {
-			fact = &storage.MarginFact{BucketStart: bucket, BucketEnd: bucket.Add(time.Hour), DownstreamID: item.ID, DownstreamChannelID: entry.ChannelID, DownstreamGroup: key.group, ModelName: key.model, Quality: storage.MarginQualityIncomplete, SettlementStatus: settlementStatus(bucket.Add(time.Hour), end), CalculationVersion: 2}
-			if binding != nil {
-				fact.DownstreamChannelName, fact.UpstreamChannelID, fact.UpstreamChannelName = binding.DownstreamChannelName, binding.UpstreamChannelID, binding.UpstreamChannelName
-				fact.UpstreamKeyID, fact.UpstreamKeyName = binding.UpstreamKeyID, binding.UpstreamKeyName
+		key := nativeFactKey{factKey: logFactKey(entry)}
+		binding := entry.NativeBinding
+		// Only request-time bindings can establish historical usage.
+		if binding != nil && binding.DownstreamID == downstreamID && binding.DownstreamChannelID == entry.ChannelID && binding.UpstreamChannelID != 0 && binding.UpstreamKeyID > 0 {
+			key.usageKey = usageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}
+			if requests.keyChannels[key.usageKey] == nil {
+				requests.keyChannels[key.usageKey] = map[int64]bool{}
 			}
-			facts[key] = fact
+			requests.keyChannels[key.usageKey][entry.ChannelID] = true
+		} else {
+			binding = nil
+			requests.unknownHours[key.bucket.Unix()] = true
 		}
-		revenue := entry.Quota / pricing.QuotaPerUnit
-		fact.Revenue += revenue
-		fact.DownstreamQuota += entry.Quota
-		fact.PromptTokens += entry.PromptTokens
-		fact.CompletionTokens += entry.CompletionTokens
-		fact.CacheTokens += entry.CacheTokens
+		fact := requests.facts[key]
+		if fact == nil {
+			fact = key.newFact(downstreamID, end, nativeCalculationVersion, binding)
+			requests.facts[key] = fact
+		}
+		revenue := addRevenue(fact, entry, pricing.QuotaPerUnit)
 		if binding != nil && nativeFinite(binding.UpstreamRatio) && entry.NativeGroupRatio != nil && nativeFinite(*entry.NativeGroupRatio) && *entry.NativeGroupRatio > 0 {
 			cost := connector.ApplyRechargeMultiplier(revenue*binding.UpstreamRatio / *entry.NativeGroupRatio, entry.NativeRechargeMultiplier, entry.NativeRechargeMode)
 			if nativeFinite(cost) {
@@ -123,114 +141,121 @@ func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pr
 	}
 	// A gap cannot safely replace a previously settled window with partial data.
 	if partial {
-		return errors.New("原生请求日志覆盖不完整，保留原结算结果")
+		return nil, errors.New("原生请求日志覆盖不完整，保留原结算结果")
 	}
-	usageByKey := map[nativeUsageKey]bindingUsage{}
-	for key, channels := range keyChannels {
-		usage := bindingUsage{costByBucket: map[time.Time]float64{}, quotaByBucket: map[time.Time]float64{}, quality: storage.MarginQualityIncomplete}
-		if len(channels) > 1 {
-			usage.quality = storage.MarginQualityUnavailable
-			usageByKey[key] = usage
+	return requests, nil
+}
+
+func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time, backfill bool) (bindingUsage, error) {
+	incomplete := bindingUsage{quality: storage.MarginQualityIncomplete}
+	// Deleted accounts leave revenue visible without calling the provider.
+	if _, err := s.channels.FindByID(key.account); err != nil {
+		return incomplete, nil
+	}
+	result, err := s.upstream.GetMarginUsage(ctx, key.account, connector.MarginUsageQuery{Start: start, End: end, KeyID: key.key})
+	if err != nil || result == nil {
+		return incomplete, nil
+	}
+	if result.CumulativeUsage == nil {
+		return nativeRecords(result, start, end), nil
+	}
+	left, right, err := s.repo.KeyUsageAround(key.account, key.key, start, end)
+	if err != nil {
+		return bindingUsage{}, err
+	}
+	if (left != nil && !nativeFinite(left.CumulativeUsage)) || (right != nil && !nativeFinite(right.CumulativeUsage)) {
+		left, right = nil, nil
+	}
+	return cumulativeUsage(left, right, end, backfill), nil
+}
+
+func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bindingUsage {
+	if !nativeFinite(result.QuotaPerUnit) || result.QuotaPerUnit <= 0 {
+		return bindingUsage{quality: storage.MarginQualityIncomplete}
+	}
+	usage := bindingUsage{byBucket: make(map[time.Time]hourlyCharge), quality: storage.MarginQualityExact}
+	for _, record := range result.Records {
+		if record.CreatedAt.Before(start) || !record.CreatedAt.Before(end) {
 			continue
 		}
-		// Deleted accounts leave revenue visible, without provider calls or a
-		// fabricated exact cost. The collector still uses its original connector.
-		if _, err := s.channels.FindByID(key.account); err != nil {
-			usageByKey[key] = usage
+		if !nativeFinite(record.Quota) {
+			usage.quality = storage.MarginQualityIncomplete
 			continue
 		}
-		result, err := s.upstream.GetMarginUsage(ctx, key.account, connector.MarginUsageQuery{Start: start, End: end, KeyID: key.key})
-		if err == nil && result != nil && result.CumulativeUsage == nil && nativeFinite(result.QuotaPerUnit) && result.QuotaPerUnit > 0 {
-			usage.quality = storage.MarginQualityExact
-			for _, record := range result.Records {
-				if record.CreatedAt.Before(start) || !record.CreatedAt.Before(end) {
-					continue
-				}
-				if !nativeFinite(record.Quota) {
-					usage.quality = storage.MarginQualityIncomplete
-					continue
-				}
-				bucket := record.CreatedAt.In(shanghai).Truncate(time.Hour)
-				usage.costByBucket[bucket] += record.Quota / result.QuotaPerUnit
-				usage.quotaByBucket[bucket] += record.Quota
-			}
-		} else if err == nil && result != nil && result.CumulativeUsage != nil {
-			left, right, err := s.repo.KeyUsageAround(key.account, key.key, start, end)
-			if err != nil {
-				return err
-			}
-			if left != nil && right != nil && nativeFinite(left.CumulativeUsage) && nativeFinite(right.CumulativeUsage) && right.CumulativeUsage >= left.CumulativeUsage {
-				usage.costByBucket[end.In(shanghai).Add(-time.Nanosecond).Truncate(time.Hour)] = right.CumulativeUsage - left.CumulativeUsage
-				// Snapshots already include the original recharge multiplier.
-				usage.quality = storage.MarginQualityEstimated
-			} else if backfill {
-				usage.quality = storage.MarginQualityBackfilledEstimate
-			}
-		}
-		usageByKey[key] = usage
+		usage.addRecord(record.CreatedAt, record.Quota/result.QuotaPerUnit, record.Quota)
 	}
-	byBucket := map[nativeCostBucket][]*storage.MarginFact{}
-	for key, fact := range facts {
-		if key.account != 0 {
-			byBucket[nativeCostBucket{key.nativeUsageKey, key.bucket.Unix()}] = append(byBucket[nativeCostBucket{key.nativeUsageKey, key.bucket.Unix()}], fact)
-		}
-	}
-	// Capture recharge settings for each key/hour. Different settings inside
-	// the same supplier bucket cannot be allocated as an exact dollar amount.
-	type recharge struct {
-		multiplier *float64
-		mode       string
-		conflict   bool
-	}
-	recharges := map[nativeCostBucket]recharge{}
+	return usage
+}
+
+type nativeRecharge struct {
+	multiplier *float64
+	mode       string
+	conflict   bool
+}
+
+// Different settings inside the same supplier bucket preclude exact allocation.
+func nativeRecharges(logs []downstream.MarginLog) map[nativeCostBucket]nativeRecharge {
+	recharges := map[nativeCostBucket]nativeRecharge{}
 	for _, entry := range logs {
-		if entry.NativeBinding == nil {
+		binding := entry.NativeBinding
+		if binding == nil {
 			continue
 		}
-		binding := entry.NativeBinding
-		key := nativeCostBucket{nativeUsageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}, entry.CreatedAt.In(shanghai).Truncate(time.Hour).Unix()}
+		key := nativeCostBucket{usageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}, entry.CreatedAt.In(shanghai).Truncate(time.Hour).Unix()}
 		old, exists := recharges[key]
 		same := old.multiplier == nil && entry.NativeRechargeMultiplier == nil || old.multiplier != nil && entry.NativeRechargeMultiplier != nil && *old.multiplier == *entry.NativeRechargeMultiplier
-		recharges[key] = recharge{entry.NativeRechargeMultiplier, entry.NativeRechargeMode, old.conflict || exists && (!same || old.mode != entry.NativeRechargeMode)}
+		recharges[key] = nativeRecharge{entry.NativeRechargeMultiplier, entry.NativeRechargeMode, old.conflict || exists && (!same || old.mode != entry.NativeRechargeMode)}
 	}
-	for key, bucketFacts := range byBucket {
-		usage := usageByKey[key.nativeUsageKey]
-		bucket := time.Unix(key.unix, 0).In(shanghai)
-		cost, observed := usage.costByBucket[bucket]
-		total := 0.0
-		for _, fact := range bucketFacts {
-			total += fact.Revenue
-		}
-		recharge := recharges[key]
-		if usage.quality == storage.MarginQualityExact {
-			cost = connector.ApplyRechargeMultiplier(cost, recharge.multiplier, recharge.mode)
-		}
-		for _, fact := range bucketFacts {
-			if usage.quality == storage.MarginQualityUnavailable {
-				fact.Quality = usage.quality
-				continue
-			}
-			if unknownHours[key.unix] || recharge.conflict || !nativeFinite(cost) || total <= 0 {
-				continue
-			}
-			if observed && usage.quality != storage.MarginQualityIncomplete {
-				fact.Cost, fact.UpstreamQuota = cost*fact.Revenue/total, usage.quotaByBucket[bucket]*fact.Revenue/total
-				fact.Quality = usage.quality
-			} else if (usage.quality == storage.MarginQualityEstimated || usage.quality == storage.MarginQualityBackfilledEstimate) && fact.ExpectedRevenue == fact.Revenue {
-				fact.Cost, fact.Quality = fact.ExpectedCost, usage.quality
-			}
-			if backfill && (fact.Quality == storage.MarginQualityExact || fact.Quality == storage.MarginQualityEstimated) {
-				fact.Quality = storage.MarginQualityBackfilledEstimate
-			}
+	return recharges
+}
+
+func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsage, recharges map[nativeCostBucket]nativeRecharge, backfill bool) ([]storage.MarginFact, error) {
+	byBucket := map[nativeCostBucket][]*storage.MarginFact{}
+	for key, fact := range requests.facts {
+		if key.account != 0 {
+			bucket := nativeCostBucket{key.usageKey, key.bucket.Unix()}
+			byBucket[bucket] = append(byBucket[bucket], fact)
 		}
 	}
-	out := make([]storage.MarginFact, 0, len(facts))
-	for _, fact := range facts {
+	for key, rows := range byBucket {
+		allocateNativeCost(rows, usageByKey[key.usageKey], recharges[key], requests.unknownHours[key.unix], backfill)
+	}
+
+	out := make([]storage.MarginFact, 0, len(requests.facts))
+	for _, fact := range requests.facts {
 		if !nativeFinite(fact.Revenue) || !nativeFinite(fact.ExpectedCost) || !nativeFinite(fact.Cost) {
-			return errors.New("原生毛利数值超出范围")
+			return nil, errors.New("原生毛利数值超出范围")
 		}
 		out = append(out, *fact)
 	}
 	storage.SortMarginFactsForStableOutput(out)
-	return s.repo.ReplaceFacts(item.ID, start, end, out)
+	return out, nil
+}
+
+func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge nativeRecharge, unknownHour, backfill bool) {
+	if usage.quality == storage.MarginQualityUnavailable {
+		for _, fact := range rows {
+			fact.Quality = usage.quality
+		}
+		return
+	}
+	charge, observed := usage.byBucket[rows[0].BucketStart]
+	cost := charge.cost
+	if usage.quality == storage.MarginQualityExact {
+		// Native records are rounded once per key and hour.
+		cost = connector.ApplyRechargeMultiplier(cost, recharge.multiplier, recharge.mode)
+	}
+	total := bucketRevenue(rows)
+	if unknownHour || recharge.conflict || !nativeFinite(cost) || total <= 0 {
+		return
+	}
+	for _, fact := range rows {
+		if observed && usage.quality != storage.MarginQualityIncomplete {
+			fact.Cost, fact.UpstreamQuota = cost*fact.Revenue/total, charge.quota*fact.Revenue/total
+			fact.Quality = usage.quality
+		} else if usage.allowsEstimate() && fact.ExpectedRevenue == fact.Revenue {
+			fact.Cost, fact.Quality = fact.ExpectedCost, usage.quality
+		}
+		applyBackfillQuality(fact, backfill)
+	}
 }
