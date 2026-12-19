@@ -2,6 +2,8 @@ package health
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -211,4 +213,60 @@ func TestProbeBudgetBackfillCancellationKeepsCompletedRetryUsage(t *testing.T) {
 	total := aggregateProbeConsumptionAggregates(physical, nil, nil).Total
 	require.Equal(t, 1, total.RequestCount)
 	require.Equal(t, tokens, total.TotalTokens)
+}
+
+func TestProbeBudgetCountsBlockedSupplierAcrossRounds(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var calls atomic.Int32
+	svc := &Service{upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release // Outlive the first round.
+		}
+		return &connector.HealthProbeResult{Success: true, StatusCode: 200}, nil
+	}}}
+	targets := []storage.HealthTarget{{ID: 1}}
+	watchdog, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(watchdog)
+	defer cancel()
+	first := svc.runBackfillProbes(ctx, targets, storage.HealthSettings{ProbeConcurrency: 1})
+	select {
+	case <-started:
+	case <-watchdog.Done():
+		t.Fatal("supplier did not start")
+	}
+	cancel()
+	count := func(results <-chan backfillProbeOutcome) int {
+		t.Helper()
+		n := 0
+		for {
+			select {
+			case _, ok := <-results:
+				if !ok {
+					return n
+				}
+				n++
+			case <-watchdog.Done():
+				t.Fatal("round waited for a previous supplier call")
+			}
+		}
+	}
+	require.Zero(t, count(first))
+	round := func(limit int) int {
+		return count(svc.runBackfillProbes(watchdog, targets, storage.HealthSettings{ProbeConcurrency: limit}))
+	}
+	require.Zero(t, round(1))
+	require.EqualValues(t, 1, calls.Load())
+	// A larger live limit admits another call even with a single due group.
+	require.Equal(t, 1, round(2))
+	require.Zero(t, round(1))
+	require.EqualValues(t, 2, calls.Load())
+
+	unblock()
+	require.Eventually(t, func() bool { return svc.probesInFlight.Load() == 0 }, time.Second, time.Millisecond)
+	require.Equal(t, 1, round(1))
+	require.EqualValues(t, 3, calls.Load())
 }
