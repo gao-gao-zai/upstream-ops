@@ -1,9 +1,7 @@
 package storage
 
 import (
-	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -316,71 +314,76 @@ func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealth
 	return result, nil
 }
 
-// RecoveryObservations returns only the recent evidence needed to evaluate a
-// channel recovering from open/half-open. It intentionally bounds the result;
-// the full history remains available through Observations and is never deleted.
+// Match health/evidence.go before choosing a source or applying either LIMIT.
+// The lower bound uses evidence time. Split at the metric query's start time
+// by started_at so even a probe straddling the cutoff is read exactly once.
+func (r *Health) recoveryVerdicts(targetID uint, since, cutoff time.Time, probes bool, filter *HealthObservationFilter) *gorm.DB {
+	query := healthVerdicts(r.db.Model(&HealthObservation{})).
+		Where("target_id = ? AND started_at < ?", targetID, cutoff).
+		Where("failure_origin IS NULL OR failure_origin NOT IN ?", []string{
+			"unknown_outcome", "ignored_outcome", "health_ignored_failure", "probe_unavailable", "probe_key_invalid",
+		})
+	if probes {
+		return query.Where("source = ? AND LOWER(TRIM(match_confidence)) = ?", "upstream", finalProbeAttempt).
+			Where("started_at >= ? OR (match_confidence = ? AND collected_at >= ?)", since, finalProbeAttempt, since).
+			Order(clause.OrderBy{Expression: clause.Expr{
+				SQL:  "CASE WHEN match_confidence = ? AND collected_at > started_at THEN collected_at ELSE started_at END DESC, id DESC",
+				Vars: []any{finalProbeAttempt},
+			}})
+	}
+	query = query.Where("source = ? AND started_at >= ?", "downstream", since)
+	if len(filter.IgnoredStatusCodes) > 0 {
+		query = query.Where("success = ? OR status_code IS NULL OR status_code NOT IN ?", true, filter.IgnoredStatusCodes)
+	}
+	if filter.IgnoreClientCancelled {
+		query = query.Where("success = ? OR error_class IS NULL OR error_class <> ?", true, "client_cancelled")
+	}
+	return query.Order("started_at DESC, id DESC")
+}
+
+// RecoveryObservations retains the latest streak and enough distinct failures
+// to decide whether the half-open circuit must reopen.
 func (r *Health) RecoveryObservations(targetID uint, start, end time.Time, policy HealthThresholdPolicy) ([]HealthObservation, error) {
 	NormalizeHealthThresholdPolicy(&policy)
-	targetVerdicts := func() *gorm.DB {
-		return r.verdictsInWindow(start, end).Where("target_id = ?", targetID)
-	}
-	useActiveProbes := false
-	var probe HealthObservation
-	err := targetVerdicts().Select("id").Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt).
-		Order("started_at DESC").Take(&probe).Error
-	switch {
-	case err == nil:
-		useActiveProbes = true
-	case !errors.Is(err, gorm.ErrRecordNotFound):
-		return nil, err
-	}
-	baseQuery := func() *gorm.DB {
-		query := targetVerdicts()
-		if useActiveProbes {
-			return query.Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt)
-		}
-		query = query.Where("source = ?", "downstream")
-		filter := policy.ObservationFilter
-		if len(filter.IgnoredStatusCodes) > 0 {
-			query = query.Where("success = ? OR status_code NOT IN ?", true, filter.IgnoredStatusCodes)
-		}
-		if filter.IgnoreClientCancelled {
-			query = query.Where("success = ? OR error_class <> ?", true, "client_cancelled")
-		}
-		return query
-	}
-	latestLimit := policy.HalfOpen.ConsecutiveProbeSuccesses + 1
-	if latestLimit < 1 {
-		latestLimit = 1
+	latestLimit := max(1, policy.HalfOpen.ConsecutiveProbeSuccesses+1)
+	failureLimit := max(1, policy.HalfOpen.MaximumFailures) // Zero reopens on the first failure.
+	probes := true
+	query := func() *gorm.DB {
+		return r.recoveryVerdicts(targetID, start, end, probes, policy.ObservationFilter)
 	}
 	var latest []HealthObservation
-	if err := baseQuery().Order("started_at DESC, id DESC").Limit(latestLimit).Find(&latest).Error; err != nil {
+	if err := query().Limit(latestLimit).Find(&latest).Error; err != nil {
 		return nil, err
 	}
-	var failures []HealthObservation
-	if policy.HalfOpen.MaximumFailures > 0 {
-		if err := baseQuery().Where("success = ?", false).
-			Order("started_at DESC, id DESC").
-			Limit(policy.HalfOpen.MaximumFailures).
-			Find(&failures).Error; err != nil {
+	if len(latest) == 0 {
+		probes = false
+		if err := query().Limit(latestLimit).Find(&latest).Error; err != nil {
 			return nil, err
 		}
 	}
-	byID := make(map[uint]HealthObservation, len(latest)+len(failures))
-	for _, row := range append(latest, failures...) {
-		byID[row.ID] = row
-	}
-	list := make([]HealthObservation, 0, len(byID))
-	for _, row := range byID {
-		list = append(list, row)
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].StartedAt.Equal(list[j].StartedAt) {
-			return list[i].ID < list[j].ID
+	seen := make(map[uint]bool, len(latest))
+	failureCount := 0
+	for _, row := range latest {
+		seen[row.ID] = true
+		if !row.Success {
+			failureCount++
 		}
-		return list[i].StartedAt.Before(list[j].StartedAt)
-	})
-	return list, nil
+	}
+	if len(latest) == latestLimit && failureCount < failureLimit {
+		var failures []HealthObservation
+		if err := query().Where("success = ?", false).Limit(failureLimit).Find(&failures).Error; err != nil {
+			return nil, err
+		}
+		// Both queries use the same descending order. Only older failures
+		// can be missing from the latest rows.
+		for _, row := range failures {
+			if !seen[row.ID] {
+				latest = append(latest, row)
+			}
+		}
+	}
+	slices.Reverse(latest)
+	return latest, nil
 }
 
 func (r *Health) ObservationsPage(targetID uint, start, end time.Time, page, pageSize int) ([]HealthObservation, int64, error) {
