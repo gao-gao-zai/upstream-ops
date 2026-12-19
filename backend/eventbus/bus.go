@@ -21,8 +21,8 @@ type Bus struct {
 	repo *storage.Events
 	log  *slog.Logger
 
-	publishMu sync.Mutex
-	memorySeq uint64
+	publishGate chan struct{}
+	memorySeq   uint64
 
 	mu          sync.RWMutex
 	nextID      uint64
@@ -43,6 +43,7 @@ type namedSubscriber struct {
 func New(repo *storage.Events, log *slog.Logger) *Bus {
 	return &Bus{
 		repo:        repo,
+		publishGate: make(chan struct{}, 1),
 		log:         log,
 		subscribers: make(map[uint64]*namedSubscriber),
 	}
@@ -55,8 +56,8 @@ func (b *Bus) Publish(ctx context.Context, event Event) error {
 
 	// 持久化和投递入队必须使用同一把锁，否则并发 Publish 可能按 11、10 的顺序
 	// 进入订阅队列，破坏 Sequence 的顺序语义。
-	b.publishMu.Lock()
-	defer b.publishMu.Unlock()
+	b.publishGate <- struct{}{}
+	defer func() { <-b.publishGate }()
 
 	record, err := prepareRecord(ctx, &event)
 	if err != nil {
@@ -141,9 +142,16 @@ func (p *Batch) Records() ([]storage.EventRecord, error) {
 // CommitBatch serializes the transaction with Publish and ReliableStream.
 // The callback must persist batch.Records() in the same DB as the bus and
 // return only after commit. Subscribers replay from that log after restart.
-func (b *Bus) CommitBatch(commit func(*Batch) error) error {
-	b.publishMu.Lock()
-	defer b.publishMu.Unlock()
+func (b *Bus) CommitBatch(ctx context.Context, commit func(*Batch) error) error {
+	select {
+	case b.publishGate <- struct{}{}:
+		defer func() { <-b.publishGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var batch Batch
 	if err := commit(&batch); err != nil {
 		return err
@@ -160,7 +168,7 @@ func (b *Bus) CommitBatch(commit func(*Batch) error) error {
 
 func (b *Bus) Durable() bool { return b.repo != nil }
 
-// Caller holds publishMu.
+// Caller holds publishGate.
 func (b *Bus) broadcast(event Event) {
 	var overflowed []uint64
 	b.mu.RLock()
@@ -293,8 +301,8 @@ func (b *Bus) ReliableStream(buffer int) (
 	}
 	ch := make(chan Event)
 
-	b.publishMu.Lock()
-	defer b.publishMu.Unlock()
+	b.publishGate <- struct{}{}
+	defer func() { <-b.publishGate }()
 	overflow, cancel = b.subscribe("external-api", buffer, true, func(ctx context.Context, event Event) error {
 		select {
 		case ch <- event:

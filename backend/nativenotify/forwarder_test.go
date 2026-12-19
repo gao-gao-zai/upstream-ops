@@ -542,3 +542,23 @@ func TestForwarderStatusTracksRetryAndAck(t *testing.T) {
 		return st.Enabled && st.Healthy && st.PendingCount == 0 && !st.LastAckAt.IsZero() && st.LastErrorStatus == 0
 	}, eventually, time.Millisecond)
 }
+
+func TestStartSavesOffsetBeforeFirstHealthBatch(t *testing.T) {
+	bus := newFakeBus()
+	bus.publishForwardable(3)
+	f, err := Start(t.Context(), Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: &fakePusher{respond: func(decodedBatch) int { return 503 }}})
+	require.NoError(t, err)
+	defer f.Close()
+	last, found, err := bus.LoadConsumerOffset(Consumer)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 3, last)
+
+	bus.publishForwardable(2)
+	f.Close()
+	require.EqualValues(t, 3, bus.offset())
+	pusher := &fakePusher{}
+	startForwarder(t, bus, pusher)
+	require.Eventually(t, func() bool { return bus.offset() == 5 }, eventually, time.Millisecond)
+	require.Equal(t, []int64{4, 5}, sequences(pusher.batches(t)[0]))
+}

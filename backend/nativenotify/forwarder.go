@@ -129,6 +129,12 @@ func Start(ctx context.Context, options Options) (*Forwarder, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Capture the first-run boundary before the caller starts producing
+	// health events. In particular a saved zero survives an immediate restart.
+	// A transient storage failure still gets the normal background retries.
+	if _, err := forwarder.initialOffset(); err != nil {
+		forwarder.log.Warn("native notify offset unavailable; retrying", "err", err)
+	}
 	forwarder.start(ctx)
 	return forwarder, nil
 }
@@ -306,19 +312,27 @@ func (f *Forwarder) load() (*stream, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load native notify source: %w", err)
 	}
+	last, err := f.initialOffset()
+	if err != nil {
+		return nil, err
+	}
+	return &stream{source: source, last: last, cursor: last, saved: last, lastSave: time.Now()}, nil
+}
+
+func (f *Forwarder) initialOffset() (uint64, error) {
 	last, found, err := f.offsets.LoadConsumerOffset(Consumer)
 	if err != nil {
-		return nil, fmt.Errorf("load native notify offset: %w", err)
+		return 0, fmt.Errorf("load native notify offset: %w", err)
 	}
 	if !found {
 		if last, err = f.offsets.HighWatermark(); err != nil {
-			return nil, fmt.Errorf("load event high watermark: %w", err)
+			return 0, fmt.Errorf("load event high watermark: %w", err)
 		}
 		if err := f.offsets.SaveConsumerOffset(Consumer, last); err != nil {
-			return nil, fmt.Errorf("save native notify offset: %w", err)
+			return 0, fmt.Errorf("save native notify offset: %w", err)
 		}
 	}
-	return &stream{source: source, last: last, cursor: last, saved: last, lastSave: time.Now()}, nil
+	return last, nil
 }
 
 // read projects the next events of the log. It reports whether the log may

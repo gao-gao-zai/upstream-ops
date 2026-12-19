@@ -160,3 +160,26 @@ func TestListFiltersEvents(t *testing.T) {
 		t.Fatalf("events=%#v total=%d", events, total)
 	}
 }
+
+func TestCommitBatchDeadlineBehindPublisher(t *testing.T) {
+	bus := testBus(t)
+	bus.publishGate <- struct{}{}
+	defer func() { <-bus.publishGate }()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- bus.CommitBatch(ctx, func(*Batch) error {
+			t.Error("expired batch reached the database")
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != context.DeadlineExceeded {
+			t.Fatalf("expected deadline, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("batch waited for a blocked publisher")
+	}
+}

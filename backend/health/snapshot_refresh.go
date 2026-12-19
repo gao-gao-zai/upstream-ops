@@ -54,7 +54,7 @@ func (s *Service) refreshSnapshots(ctx context.Context, now time.Time, targetIDs
 // probe timers as well, so a failed event insert can be retried unchanged.
 func (r *snapshotRefresh) commit(ctx context.Context, s *Service, repo *storage.Health, bus *eventbus.Bus) error {
 	staged := &Service{missingProbes: maps.Clone(s.missingProbes)}
-	err := bus.CommitBatch(func(batch *eventbus.Batch) error {
+	err := bus.CommitBatch(ctx, func(batch *eventbus.Batch) error {
 		staged.events = batch
 		_, err := repo.SaveSnapshotsWithEvents(r.snapshots, func(changes map[uint]*storage.HealthStateTransition) ([]storage.EventRecord, error) {
 			if err := r.publish(ctx, staged, changes); err != nil {

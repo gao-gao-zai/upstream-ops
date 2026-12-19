@@ -267,12 +267,6 @@ func main() {
 	marginSvc.SetEventPublisher(events)
 	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)
 	healthSvc.SetEventPublisher(events)
-	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
-	if err != nil {
-		log.Error("native log events initialization failed")
-		os.Exit(1)
-	}
-	defer closeNativeEvents()
 	// The host issues the notification capability only in native mode
 	// with its bridge switched on; delegated events suppress Ops' own channels
 	// only while this forwarder is active.
@@ -314,6 +308,14 @@ func main() {
 	defer func() {
 		strategyEventTriggers.Close()
 	}()
+
+	// Establish consumer offsets before the first passive snapshot can commit.
+	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
+	if err != nil {
+		log.Error("native log events initialization failed")
+		os.Exit(1)
+	}
+	defer closeNativeEvents()
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
 		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, healthSvc, strategySvc, log)
