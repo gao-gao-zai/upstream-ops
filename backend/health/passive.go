@@ -89,6 +89,9 @@ func (s *Service) IngestNativeLogs(ctx context.Context, logs []downstream.Health
 	}
 	s.ingestMu.Lock()
 	defer s.ingestMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	item, err := s.downstream.Get()
 	if err != nil {
 		return err
@@ -102,15 +105,18 @@ func (s *Service) IngestNativeLogs(ctx context.Context, logs []downstream.Health
 		}
 		s.nativeLastSync = s.now()
 	}
-	targets, err := s.repo.ListTargets(false)
+	repo := s.repo.WithContext(ctx)
+	channelIDs := make([]int64, 0, len(logs))
+	for _, entry := range logs {
+		channelIDs = append(channelIDs, entry.ChannelID)
+	}
+	targets, err := repo.LiveTargetsByChannels(item.ID, channelIDs)
 	if err != nil {
 		return err
 	}
 	byChannel := make(map[int64]storage.HealthTarget, len(targets))
 	for _, target := range targets {
-		if target.DownstreamID == item.ID {
-			byChannel[target.DownstreamChannelID] = target
-		}
+		byChannel[target.DownstreamChannelID] = target
 	}
 	now := s.now()
 	rows := make([]storage.HealthObservation, 0, len(logs))
@@ -119,8 +125,10 @@ func (s *Service) IngestNativeLogs(ctx context.Context, logs []downstream.Health
 			rows = append(rows, observationFromDownstream(target, entry, now))
 		}
 	}
-	if _, err := s.repo.UpsertObservations(rows); err != nil {
+	if _, err := repo.UpsertObservations(rows); err != nil {
 		return err
 	}
+	// Replays can correct old evidence without inserting a row. Other
+	// targets can also expire or finish a pending transition on this tick.
 	return s.refreshSnapshots(ctx, now)
 }
