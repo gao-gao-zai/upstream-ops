@@ -48,7 +48,11 @@ func (s *Service) probeRoundDuration(eligible []storage.HealthTarget, settings s
 	for _, target := range eligible {
 		groups[probeKey(target)] = struct{}{}
 	}
-	workers := s.activeProbeConcurrency(settings)
+	// Previous rounds may still occupy slots for the entire planning horizon.
+	workers := s.activeProbeConcurrency(settings) - int(s.probesInFlight.Load())
+	if workers <= 0 {
+		return 0 // No work can start in this round.
+	}
 	waves := (len(groups) + workers - 1) / workers
 	return time.Duration(waves) * s.activeProbeTimeout(settings)
 }
@@ -82,17 +86,28 @@ type probeRun struct {
 	latest atomic.Pointer[backfillProbeOutcome]
 }
 
-// A cancelled round may still have a supplier call in flight. Recheck the
-// current configuration at admission, without resizing a live semaphore.
-func (s *Service) reserveProbeSlot(capacity int) bool {
-	for {
-		n := s.probesInFlight.Load()
-		if n >= int64(capacity) {
-			return false
-		}
-		if s.probesInFlight.CompareAndSwap(n, n+1) {
-			return true
-		}
+// Return nil on admission, otherwise subscribe to the next release from
+// any round. Checking capacity and subscribing together prevents lost wakeups.
+func (s *Service) reserveProbeSlot(capacity int) <-chan struct{} {
+	s.probeSlotMu.Lock()
+	defer s.probeSlotMu.Unlock()
+	if s.probesInFlight.Load() < int64(capacity) {
+		s.probesInFlight.Add(1)
+		return nil
+	}
+	if s.probeSlotFreed == nil {
+		s.probeSlotFreed = make(chan struct{})
+	}
+	return s.probeSlotFreed
+}
+
+func (s *Service) releaseProbeSlot() {
+	s.probeSlotMu.Lock()
+	defer s.probeSlotMu.Unlock()
+	s.probesInFlight.Add(-1)
+	if s.probeSlotFreed != nil {
+		close(s.probeSlotFreed)
+		s.probeSlotFreed = nil
 	}
 }
 
@@ -108,8 +123,9 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 		defer close(results)
 		active := make(map[*probeRun]struct{}, limit)
 		for len(groups) > 0 || len(active) > 0 {
+			var slotFreed <-chan struct{}
 			for len(active) < limit && len(groups) > 0 && ctx.Err() == nil {
-				if !s.reserveProbeSlot(capacity) {
+				if slotFreed = s.reserveProbeSlot(capacity); slotFreed != nil {
 					break
 				}
 				run := &probeRun{group: groups[0]}
@@ -117,7 +133,7 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 				active[run] = struct{}{}
 				go func() {
 					s.runProbeGroup(ctx, run, timeout)
-					s.probesInFlight.Add(-1)
+					s.releaseProbeSlot()
 					finished <- run
 				}()
 			}
@@ -130,6 +146,8 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 				return
 			}
 			select {
+			case <-slotFreed:
+				continue // Recheck capacity even if our own calls are still busy.
 			case run := <-finished:
 				delete(active, run)
 				results <- *run.latest.Load()

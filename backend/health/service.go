@@ -56,7 +56,9 @@ type Service struct {
 	snapshotMu       sync.Mutex
 	syncMu           sync.Mutex
 	clock            func() time.Time
-	probesInFlight   atomic.Int64 // Includes suppliers still returning after round cancellation.
+	probeSlotMu      sync.Mutex
+	probeSlotFreed   chan struct{} // Closed on release under probeSlotMu.
+	probesInFlight   atomic.Int64  // Includes suppliers still returning after round cancellation.
 	probeConcurrency int
 	probeTimeout     time.Duration
 	collectTimeout   time.Duration
