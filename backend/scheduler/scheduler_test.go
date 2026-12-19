@@ -5,13 +5,16 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/monitor"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
@@ -22,9 +25,10 @@ type blockingHealthService struct {
 }
 
 func (s *blockingHealthService) Collect(context.Context) error {
-	s.calls.Add(1)
-	close(s.started)
-	<-s.release
+	if s.calls.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+	}
 	return nil
 }
 
@@ -97,7 +101,7 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
 
-	s.runRetention()
+	s.runRetention(t.Context())
 
 	list, total, err := announcements.ListPage(1, 10)
 	if err != nil {
@@ -109,33 +113,26 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 }
 
 func TestRunHealthCollectSkipsOverlappingRuns(t *testing.T) {
-	health := &blockingHealthService{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	s := New(
-		config.SchedulerConfig{},
-		nil, nil, nil, nil, nil, nil, nil, config.ProxyConfig{},
-		nil, health, nil,
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		health := &blockingHealthService{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		s := newSchedulerForTest(config.SchedulerConfig{HealthCollectCron: "@every 1s"}, health)
+		require.NoError(t, s.Start())
+		defer s.Stop()
+		releaseJob := sync.OnceFunc(func() { close(health.release) })
+		defer releaseJob()
 
-	done := make(chan struct{})
-	go func() {
-		s.runHealthCollect()
-		close(done)
-	}()
-	<-health.started
+		<-health.started
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, health.calls.Load())
+		releaseJob()
+		synctest.Wait()
 
-	s.runHealthCollect()
-	if got := health.calls.Load(); got != 1 {
-		t.Fatalf("health collect calls = %d, want 1", got)
-	}
-
-	close(health.release)
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("first health collect did not finish")
-	}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 2, health.calls.Load(), "a later trigger can run after the first completes")
+	})
 }
