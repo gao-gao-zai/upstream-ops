@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -209,14 +210,62 @@ type LatestHealthObservationTimes struct {
 	Upstream   *time.Time
 }
 
+func (r *Health) freshnessVerdicts() *gorm.DB {
+	return healthVerdicts(r.db.Model(&HealthObservation{})).
+		Where("failure_origin IS NULL OR failure_origin NOT IN ?", []string{"unknown_outcome", "ignored_outcome", "health_ignored_failure"})
+}
+
+const latestObservationBatchSize = 128
+
+// The scheduler supplies eligible IDs. Drive both lookups from those IDs, even
+// for historical observations with no current target row. Filtering before
+// LIMIT lets each index walk back as far as needed to find a valid verdict.
+func (r *Health) mysqlLatestObservationQuery(ids []uint) *gorm.DB {
+	latest := func() *gorm.DB {
+		return r.freshnessVerdicts().Select("started_at").
+			Where("health_observations.target_id = requested.target_id").
+			Order("started_at DESC").Limit(1)
+	}
+	downstream := latest().Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)").
+		Where("source = ?", "downstream")
+	upstream := latest().Table("health_observations FORCE INDEX (idx_health_observation_recovery_probe)").
+		Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt)
+
+	// Bound the number of UNION branches per statement. Only placeholders are
+	// repeated; CAST preserves the unsigned index type on prepared statements.
+	requested := "SELECT CAST(? AS UNSIGNED) AS target_id" + strings.Repeat(" UNION ALL SELECT CAST(? AS UNSIGNED)", len(ids)-1)
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return r.db.Raw("SELECT requested.target_id, (?) AS downstream, (?) AS upstream FROM (?) AS requested",
+		downstream, upstream, gorm.Expr(requested, args...))
+}
+
 func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealthObservationTimes, error) {
 	result := make(map[uint]LatestHealthObservationTimes, len(targetIDs))
 	if len(targetIDs) == 0 {
 		return result, nil
 	}
-	query := healthVerdicts(r.db.Model(&HealthObservation{})).
+	if r.db.Dialector.Name() == "mysql" {
+		for ids := range slices.Chunk(targetIDs, latestObservationBatchSize) {
+			var rows []struct {
+				TargetID                     uint
+				LatestHealthObservationTimes `gorm:"embedded"`
+			}
+			if err := r.mysqlLatestObservationQuery(ids).Scan(&rows).Error; err != nil {
+				return nil, err
+			}
+			for _, row := range rows {
+				if row.Downstream != nil || row.Upstream != nil {
+					result[row.TargetID] = row.LatestHealthObservationTimes
+				}
+			}
+		}
+		return result, nil
+	}
+	query := r.freshnessVerdicts().
 		Where("target_id IN ? AND source IN ?", targetIDs, []string{"downstream", "upstream"}).
-		Where("failure_origin IS NULL OR failure_origin NOT IN ?", []string{"unknown_outcome", "ignored_outcome", "health_ignored_failure"}).
 		Where("source = ? OR match_confidence = ?", "downstream", finalProbeAttempt).
 		Group("target_id, source")
 	if r.db.Dialector.Name() == "sqlite" {
@@ -245,9 +294,6 @@ func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealth
 		TargetID uint
 		Source   string
 		LatestAt time.Time `gorm:"column:latest_at"`
-	}
-	if r.db.Dialector.Name() == "mysql" {
-		query = query.Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)")
 	}
 	err := query.Select("target_id, source, MAX(started_at) AS latest_at").Scan(&rows).Error
 	if err != nil {
