@@ -343,17 +343,9 @@ func TestSettlementSnapshotObservedZeroAndEmptyHour(t *testing.T) {
 			summary, rows := f.settle(t, 2*time.Hour, false)
 			require.Equal(t, storage.MarginQualityExact, rows[0].Quality)
 			require.Zero(t, rows[0].Cost)
-			if mode == "native" {
-				require.Equal(t, storage.MarginQualityIncomplete, rows[1].Quality)
-				require.Equal(t, 0.25, summary.CoverageRate)
-				checkSnapshotProfit(t, summary, 0, 1, 1)
-				return
-			}
-			// Standalone historically propagates the provider result's quality
-			// even to an hour with no records. Keep that distinction visible.
-			require.Equal(t, storage.MarginQualityExact, rows[1].Quality)
-			require.Equal(t, 1.0, summary.CoverageRate)
-			checkSnapshotProfit(t, summary, 0, 4, 1)
+			require.Equal(t, storage.MarginQualityIncomplete, rows[1].Quality)
+			require.Equal(t, 0.25, summary.CoverageRate)
+			checkSnapshotProfit(t, summary, 0, 1, 1)
 		})
 	}
 }

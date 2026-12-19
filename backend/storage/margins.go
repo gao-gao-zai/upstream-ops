@@ -169,6 +169,18 @@ func (r *Margins) DeleteFactsForBucket(downstreamID uint, start, end time.Time) 
 		Delete(&MarginFact{}).Error
 }
 
+// ReplaceStandaloneFacts replaces the entire window, including settled v1
+// hours. Only native settlement treats those hours as immutable imports.
+func (r *Margins) ReplaceStandaloneFacts(downstreamID uint, start, end time.Time, facts []MarginFact) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		repo := NewMargins(tx)
+		if err := repo.DeleteFactsForBucket(downstreamID, start, end); err != nil {
+			return err
+		}
+		return repo.UpsertFacts(facts)
+	})
+}
+
 // Native recomputation replaces a full hourly window atomically. Failed writes
 // preserve previously visible facts, including their coverage information.
 func (r *Margins) ReplaceFacts(downstreamID uint, start, end time.Time, facts []MarginFact) error {
