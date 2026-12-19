@@ -139,7 +139,7 @@ func saveConsumerOffset(tx *gorm.DB, consumer string, sequence uint64) error {
 func (r *Events) Append(record *EventRecord) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		if record.Sequence == 0 {
-			sequence, err := nextEventSequence(tx)
+			sequence, err := reserveEventSequences(tx, 1)
 			if err != nil {
 				return err
 			}
@@ -149,7 +149,23 @@ func (r *Events) Append(record *EventRecord) error {
 	})
 }
 
-func nextEventSequence(tx *gorm.DB) (uint64, error) {
+// appendEventBatch runs inside the transaction that produced the events.
+// All rows have fresh IDs and receive consecutive sequences in emission order.
+func appendEventBatch(tx *gorm.DB, rows []EventRecord) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	first, err := reserveEventSequences(tx, uint64(len(rows)))
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		rows[i].Sequence = first + uint64(i)
+	}
+	return tx.CreateInBatches(&rows, 48).Error
+}
+
+func reserveEventSequences(tx *gorm.DB, count uint64) (uint64, error) {
 	var counter EventSequenceCounter
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		First(&counter, "name = ?", "events").Error
@@ -165,13 +181,14 @@ func nextEventSequence(tx *gorm.DB) (uint64, error) {
 	} else if err != nil {
 		return 0, err
 	}
-	counter.Value++
+	first := counter.Value + 1
+	counter.Value += count
 	if err := tx.Model(&EventSequenceCounter{}).
 		Where("name = ?", counter.Name).
 		Updates(map[string]any{"value": counter.Value, "updated_at": time.Now()}).Error; err != nil {
 		return 0, err
 	}
-	return counter.Value, nil
+	return first, nil
 }
 
 func (r *Events) Find(id string) (*EventRecord, error) {

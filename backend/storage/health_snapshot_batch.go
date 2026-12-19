@@ -50,6 +50,13 @@ type snapshotUpsert struct {
 // Like SaveSnapshot it preserves StateSince on unchanged states. Publish the
 // caller's updated snapshots and transitions only after all writes succeed.
 func (r *Health) SaveSnapshots(snapshots []HealthSnapshot) (map[uint]*HealthStateTransition, error) {
+	return r.SaveSnapshotsWithEvents(snapshots, nil)
+}
+
+// SaveSnapshotsWithEvents persists the event log in the snapshot transaction.
+// The callback must only stage records, never broadcast or query the database.
+// The caller can broadcast the assigned sequences after a successful return.
+func (r *Health) SaveSnapshotsWithEvents(snapshots []HealthSnapshot, stage func(map[uint]*HealthStateTransition) ([]EventRecord, error)) (map[uint]*HealthStateTransition, error) {
 	transitions := make(map[uint]*HealthStateTransition)
 	if len(snapshots) == 0 {
 		return transitions, nil
@@ -136,6 +143,13 @@ func (r *Health) SaveSnapshots(snapshots []HealthSnapshot) (map[uint]*HealthStat
 			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&batch).Error; err != nil {
 				return err
 			}
+		}
+		if stage != nil {
+			records, err := stage(transitions)
+			if err != nil {
+				return err
+			}
+			return appendEventBatch(tx, records)
 		}
 		return nil
 	})

@@ -236,7 +236,7 @@ func TestPassiveHealthDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("health storage: %s %s", dialect, version)
-			tables := []any{&storage.HealthSettings{}, &storage.HealthTarget{}, &storage.HealthProbePlan{}, &storage.HealthProbeKey{}, &storage.HealthProbeKeyAssignment{}, &storage.Channel{}, &storage.HealthObservation{}, &storage.HealthSnapshot{}, &storage.HealthStateTransition{}, &storage.HealthProbeUsageRecord{}, &storage.DownstreamKeyBinding{}, &storage.NativeKeyAssociation{}, &storage.ExternalAPIIdempotencyRecord{}}
+			tables := []any{&storage.EventRecord{}, &storage.EventSequenceCounter{}, &storage.HealthSettings{}, &storage.HealthTarget{}, &storage.HealthProbePlan{}, &storage.HealthProbeKey{}, &storage.HealthProbeKeyAssignment{}, &storage.Channel{}, &storage.HealthObservation{}, &storage.HealthSnapshot{}, &storage.HealthStateTransition{}, &storage.HealthProbeUsageRecord{}, &storage.DownstreamKeyBinding{}, &storage.NativeKeyAssociation{}, &storage.ExternalAPIIdempotencyRecord{}}
 			for _, table := range tables {
 				require.False(t, db.Migrator().HasTable(table), "use a fresh isolated test database")
 			}
@@ -485,6 +485,7 @@ func TestPassiveHealthDatabaseMatrix(t *testing.T) {
 			var settingsRows int64
 			require.NoError(t, db.Model(&storage.HealthSettings{}).Count(&settingsRows).Error)
 			assert.Zero(t, settingsRows, "read must not initialize missing settings")
+			t.Run("atomic snapshot events", func(t *testing.T) { checkAtomicSnapshotEvents(t, repo, db) })
 			t.Run("batch snapshot equivalence", func(t *testing.T) { checkSnapshotBatchDialect(t, repo, db) })
 			t.Run("rolling probe charges", func(t *testing.T) {
 				require.NoError(t, db.Create(&storage.Channel{ID: 7, Name: "charge fixture", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fixture.invalid"}).Error)

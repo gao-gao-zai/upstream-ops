@@ -58,39 +58,12 @@ func (b *Bus) Publish(ctx context.Context, event Event) error {
 	b.publishMu.Lock()
 	defer b.publishMu.Unlock()
 
-	if err := normalize(&event, ctx); err != nil {
+	record, err := prepareRecord(ctx, &event)
+	if err != nil {
 		return err
 	}
-	dataJSON, err := json.Marshal(event.Data)
-	if err != nil {
-		return fmt.Errorf("marshal event data: %w", err)
-	}
-	actorJSON := []byte(nil)
-	if event.Actor != nil {
-		actorJSON, err = json.Marshal(event.Actor)
-		if err != nil {
-			return fmt.Errorf("marshal event actor: %w", err)
-		}
-	}
 	if b.repo != nil {
-		record := &storage.EventRecord{
-			ID:            event.ID,
-			Type:          event.Type,
-			Version:       event.Version,
-			Source:        event.Source,
-			AggregateType: event.AggregateType,
-			AggregateID:   event.AggregateID,
-			OccurredAt:    event.OccurredAt,
-			Severity:      string(event.Severity),
-			Visibility:    string(event.Visibility),
-			ActorJSON:     string(actorJSON),
-			TraceID:       event.TraceID,
-			CorrelationID: event.CorrelationID,
-			CausationID:   event.CausationID,
-			Summary:       event.Summary,
-			DataJSON:      string(dataJSON),
-		}
-		if err := b.repo.Append(record); err != nil {
+		if err := b.repo.Append(&record); err != nil {
 			return fmt.Errorf("persist event: %w", err)
 		}
 		event.Sequence = record.Sequence
@@ -99,6 +72,96 @@ func (b *Bus) Publish(ctx context.Context, event Event) error {
 		event.Sequence = b.memorySeq
 	}
 
+	b.broadcast(event)
+	return nil
+}
+
+func prepareRecord(ctx context.Context, event *Event) (storage.EventRecord, error) {
+	if err := normalize(event, ctx); err != nil {
+		return storage.EventRecord{}, err
+	}
+	dataJSON, err := json.Marshal(event.Data)
+	if err != nil {
+		return storage.EventRecord{}, fmt.Errorf("marshal event data: %w", err)
+	}
+	actorJSON := []byte(nil)
+	if event.Actor != nil {
+		actorJSON, err = json.Marshal(event.Actor)
+		if err != nil {
+			return storage.EventRecord{}, fmt.Errorf("marshal event actor: %w", err)
+		}
+	}
+	return storage.EventRecord{
+		ID:            event.ID,
+		Type:          event.Type,
+		Version:       event.Version,
+		Source:        event.Source,
+		AggregateType: event.AggregateType,
+		AggregateID:   event.AggregateID,
+		OccurredAt:    event.OccurredAt,
+		Severity:      string(event.Severity),
+		Visibility:    string(event.Visibility),
+		ActorJSON:     string(actorJSON),
+		TraceID:       event.TraceID,
+		CorrelationID: event.CorrelationID,
+		CausationID:   event.CausationID,
+		Summary:       event.Summary,
+		DataJSON:      string(dataJSON),
+	}, nil
+}
+
+// Batch collects events for one business transaction. Records and live
+// copies stay in the same order. No subscriber can see a rolled-back batch.
+type Batch struct {
+	events  []Event
+	records []storage.EventRecord
+	err     error
+}
+
+func (p *Batch) Publish(ctx context.Context, event Event) error {
+	if p.err != nil {
+		return p.err
+	}
+	record, err := prepareRecord(ctx, &event)
+	if err != nil {
+		p.err = err
+		return err
+	}
+	p.events = append(p.events, event)
+	p.records = append(p.records, record)
+	return nil
+}
+
+// Records returns the slice to persist in the caller's transaction. The
+// storage layer assigns its sequences in place.
+func (p *Batch) Records() ([]storage.EventRecord, error) {
+	return p.records, p.err
+}
+
+// CommitBatch serializes the transaction with Publish and ReliableStream.
+// The callback must persist batch.Records() in the same DB as the bus and
+// return only after commit. Subscribers replay from that log after restart.
+func (b *Bus) CommitBatch(commit func(*Batch) error) error {
+	b.publishMu.Lock()
+	defer b.publishMu.Unlock()
+	var batch Batch
+	if err := commit(&batch); err != nil {
+		return err
+	}
+	if batch.err != nil {
+		return batch.err
+	}
+	for i, event := range batch.events {
+		event.Sequence = batch.records[i].Sequence
+		b.broadcast(event)
+	}
+	return nil
+}
+
+func (b *Bus) Durable() bool { return b.repo != nil }
+
+// Caller holds publishMu.
+func (b *Bus) broadcast(event Event) {
 	var overflowed []uint64
 	b.mu.RLock()
 	for id, subscriber := range b.subscribers {
@@ -125,7 +188,6 @@ func (b *Bus) Publish(ctx context.Context, event Event) error {
 		}
 		b.mu.Unlock()
 	}
-	return nil
 }
 
 func (s *namedSubscriber) signalOverflow() {

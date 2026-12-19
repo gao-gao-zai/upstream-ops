@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/eventbus"
@@ -38,13 +39,36 @@ func (s *Service) refreshSnapshots(ctx context.Context, now time.Time, targetIDs
 	if err := refresh.evaluate(ctx, rows); err != nil {
 		return err
 	}
+	if bus, ok := s.events.(*eventbus.Bus); ok && bus.Durable() {
+		return refresh.commit(ctx, s, repo, bus)
+	}
+	// In-memory publishers have no replay log. Never call them from a DB transaction.
 	transitions, err := repo.SaveSnapshots(refresh.snapshots)
 	if err != nil {
 		return err
 	}
-	// Do not publish a transition or advance a missing-probe timer until
-	// every snapshot and its transition history have committed.
-	return refresh.publish(ctx, s, transitions)
+	return errors.Join(refresh.planErr, refresh.publish(ctx, s, transitions))
+}
+
+// Both server modes use the durable bus. Stage changes to the in-memory
+// probe timers as well, so a failed event insert can be retried unchanged.
+func (r *snapshotRefresh) commit(ctx context.Context, s *Service, repo *storage.Health, bus *eventbus.Bus) error {
+	staged := &Service{missingProbes: maps.Clone(s.missingProbes)}
+	err := bus.CommitBatch(func(batch *eventbus.Batch) error {
+		staged.events = batch
+		_, err := repo.SaveSnapshotsWithEvents(r.snapshots, func(changes map[uint]*storage.HealthStateTransition) ([]storage.EventRecord, error) {
+			if err := r.publish(ctx, staged, changes); err != nil {
+				return nil, err
+			}
+			return batch.Records()
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.missingProbes = staged.missingProbes
+	return r.planErr
 }
 
 func (r *snapshotRefresh) load(repo *storage.Health, s *Service, ids []uint) (map[uint][]storage.HealthObservation, error) {
@@ -152,7 +176,7 @@ func (r *snapshotRefresh) publish(ctx context.Context, s *Service, transitions m
 		}
 		s.publishSnapshotChange(ctx, target, snapshot, r.previous[target.ID], transitions[target.ID], r.latencyEvidence[target.ID])
 	}
-	return errors.Join(planErr, gapErr)
+	return gapErr
 }
 
 func (s *Service) publishSnapshotChange(
