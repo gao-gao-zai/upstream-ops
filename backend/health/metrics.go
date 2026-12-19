@@ -141,6 +141,20 @@ func applyMetrics(snapshot *storage.HealthSnapshot, metrics Metrics) {
 	snapshot.UpstreamCount = metrics.UpstreamCount
 }
 
+func wilsonLower(successes, total int) *float64 {
+	if total == 0 {
+		return nil
+	}
+	const z = 1.96
+	n := float64(total)
+	p := float64(successes) / n
+	denominator := 1 + z*z/n
+	center := p + z*z/(2*n)
+	margin := z * math.Sqrt((p*(1-p)+z*z/(4*n))/n)
+	value := math.Max(0, (center-margin)/denominator)
+	return &value
+}
+
 func percentileInt64(values []int64, percentile float64) *int64 {
 	if len(values) == 0 {
 		return nil
