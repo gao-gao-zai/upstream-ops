@@ -1,0 +1,125 @@
+package storage
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+// External engines use an empty, disposable margin_ops_test database.
+func TestMarginSettlementDatabaseMatrix(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := marginMatrixDB(t, engine)
+			repo := NewMargins(db)
+			start := time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
+			end := start.Add(2 * time.Hour)
+
+			t.Run("nearest_samples_per_account_and_key", func(t *testing.T) {
+				for _, minutes := range []int{180, -90, 60, -15, 135} {
+					sample := MarginKeyUsageSnapshot{
+						UpstreamChannelID: 7, UpstreamKeyID: 11,
+						SampledAt: start.Add(time.Duration(minutes) * time.Minute), CumulativeUsage: float64(minutes + 100),
+					}
+					require.NoError(t, repo.AppendKeyUsage(&sample))
+				}
+				for _, other := range []MarginKeyUsageSnapshot{
+					{UpstreamChannelID: 8, UpstreamKeyID: 11, SampledAt: start},
+					{UpstreamChannelID: 7, UpstreamKeyID: 12, SampledAt: end},
+				} {
+					require.NoError(t, repo.AppendKeyUsage(&other))
+				}
+				check := func(from, until time.Time) {
+					t.Helper()
+					samples, err := repo.KeyUsageWindow(7, 11, from, until)
+					require.NoError(t, err)
+					require.Len(t, samples, 3)
+					for i, minutes := range []int{-15, 60, 135} {
+						require.Equal(t, float64(100+minutes), samples[i].CumulativeUsage)
+						require.True(t, samples[i].SampledAt.Equal(start.Add(time.Duration(minutes)*time.Minute)))
+					}
+				}
+				check(start, end)
+				local := time.FixedZone("UTC+8", 8*60*60)
+				check(start.In(local), end.In(local))
+				check(start.Add(-15*time.Minute), end.Add(15*time.Minute))
+			})
+
+			t.Run("rollback_after_insert_and_replace_settled_v1", func(t *testing.T) {
+				first := MarginFact{
+					DownstreamID: 1, DownstreamChannelID: 7, BucketStart: start, BucketEnd: start.Add(time.Hour),
+					SettlementStatus: "settled", CalculationVersion: 1, Revenue: 8, Quality: MarginQualityExact,
+				}
+				second := first
+				second.BucketStart, second.BucketEnd, second.Revenue = first.BucketEnd, end, 3
+				outside := first
+				outside.BucketStart, outside.BucketEnd = end, end.Add(time.Hour)
+				require.NoError(t, repo.UpsertFacts([]MarginFact{first, second, outside}))
+				replacement := first
+				replacement.Revenue = 17
+
+				failure := errors.New("synthetic failure after insert")
+				inject := true
+				require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:margin_after_insert", func(tx *gorm.DB) {
+					if inject && tx.Statement.Table == first.TableName() && tx.RowsAffected > 0 {
+						tx.AddError(failure)
+					}
+				}))
+				require.ErrorIs(t, repo.ReplaceStandaloneFacts(1, start, end, []MarginFact{replacement}), failure)
+				inject = false
+				check := func(want ...float64) {
+					t.Helper()
+					rows, err := repo.ListFacts(1, start, outside.BucketEnd)
+					require.NoError(t, err)
+					require.Len(t, rows, len(want))
+					for i, revenue := range want {
+						require.Equal(t, revenue, rows[i].Revenue)
+					}
+				}
+				check(8, 3, 8)
+				require.NoError(t, repo.ReplaceStandaloneFacts(1, start, end, []MarginFact{replacement}))
+				check(17, 8)
+				require.NoError(t, repo.ReplaceStandaloneFacts(1, start, end, nil))
+				check(8)
+			})
+		})
+	}
+}
+
+func marginMatrixDB(t *testing.T, engine string) *gorm.DB {
+	t.Helper()
+	if engine == "sqlite" {
+		return openTestDB(t)
+	}
+	dsn := os.Getenv("MARGIN_TEST_" + strings.ToUpper(engine) + "_DSN")
+	if dsn == "" {
+		t.Skip("dedicated margin test DSN not configured")
+	}
+	var driver gorm.Dialector = mysql.Open(dsn)
+	query := "SELECT DATABASE()"
+	if engine == "postgres" {
+		driver, query = postgres.Open(dsn), "SELECT current_database()"
+	}
+	db, err := gorm.Open(driver, &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	var name string
+	require.NoError(t, db.Raw(query).Scan(&name).Error)
+	require.Equal(t, "margin_ops_test", name)
+	tables := []any{&MarginFact{}, &MarginKeyUsageSnapshot{}}
+	for _, table := range tables {
+		require.False(t, db.Migrator().HasTable(table), "use an empty margin test database")
+	}
+	require.NoError(t, db.AutoMigrate(tables...))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+	return db
+}
