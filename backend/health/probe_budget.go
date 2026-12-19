@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -74,34 +75,43 @@ func groupBackfillProbeTargets(targets []storage.HealthTarget) []backfillProbeGr
 	return groups
 }
 
+// One worker publishes immutable snapshots. The dispatcher consumes each run
+// exactly once, either on completion or while cancelling the whole round.
+type probeRun struct {
+	group  backfillProbeGroup
+	latest atomic.Pointer[backfillProbeOutcome]
+}
+
 func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.HealthTarget, settings storage.HealthSettings) <-chan backfillProbeOutcome {
 	groups := groupBackfillProbeTargets(targets)
 	results := make(chan backfillProbeOutcome, len(groups))
 	limit := min(len(groups), s.activeProbeConcurrency(settings))
 	timeout := s.activeProbeTimeout(settings)
-	// Each in-flight call owns a completion slot, even if its connector
-	// ignores cancellation. Only the caller persists results.
-	finished := make(chan backfillProbeOutcome, limit)
+	// Reserve a completion slot even when a supplier outlives cancellation.
+	finished := make(chan *probeRun, limit)
 	go func() {
 		defer close(results)
-		active := 0
-		for len(groups) > 0 || active > 0 {
-			for active < limit && len(groups) > 0 && ctx.Err() == nil {
-				group := groups[0]
+		active := make(map[*probeRun]struct{}, limit)
+		for len(groups) > 0 || len(active) > 0 {
+			for len(active) < limit && len(groups) > 0 && ctx.Err() == nil {
+				run := &probeRun{group: groups[0]}
 				groups = groups[1:]
-				active++
+				active[run] = struct{}{}
 				go func() {
-					finished <- s.runProbeGroup(ctx, group, timeout)
+					s.runProbeGroup(ctx, run, timeout)
+					finished <- run
 				}()
 			}
 			select {
-			case result := <-finished:
-				results <- result
-				active--
+			case run := <-finished:
+				delete(active, run)
+				results <- *run.latest.Load()
 			case <-ctx.Done():
-				// Keep delivered results without waiting for late suppliers.
-				for len(finished) > 0 {
-					results <- <-finished
+				// Do not wait for or persist any further supplier responses.
+				for run := range active {
+					if outcome := run.latest.Load(); outcome != nil {
+						results <- *outcome
+					}
 				}
 				return
 			}
@@ -110,12 +120,17 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 	return results
 }
 
-func (s *Service) runProbeGroup(ctx context.Context, group backfillProbeGroup, timeout time.Duration) backfillProbeOutcome {
+func (s *Service) runProbeGroup(ctx context.Context, run *probeRun, timeout time.Duration) {
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	probes, err := s.probeWithRetry(probeCtx, group.targets[0], group.key.request)
+	group := run.group
+	probes, err := s.probeAttempts(probeCtx, group.targets[0], group.key.request, func(completed []backfillProbeAttempt) {
+		// The retry loop only appends. Publish a read-only prefix before
+		// entering backoff or starting another potentially blocking request.
+		run.latest.Store(&backfillProbeOutcome{targets: group.targets, probes: completed[:len(completed):len(completed)], interrupted: true})
+	})
 	interrupted := ctx.Err() != nil && (len(probes) == 0 || !probes[len(probes)-1].result.Success)
-	return backfillProbeOutcome{targets: group.targets, probes: probes, err: err, interrupted: interrupted}
+	run.latest.Store(&backfillProbeOutcome{targets: group.targets, probes: probes, err: err, interrupted: interrupted})
 }
 
 func (s *Service) activeProbeConcurrency(settings storage.HealthSettings) int {
