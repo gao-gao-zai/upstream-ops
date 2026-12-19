@@ -34,6 +34,9 @@ func (s *Service) probeUsageConnector(ctx context.Context, id uint, version stri
 		return nil, nil, nil, connector.ErrProbeUsageBatchUnsupported
 	}
 	resolved, session, err := s.openConnectorSession(ctx, account, conn)
+	if errors.Is(err, errSessionAccountChanged) {
+		return nil, nil, nil, errProbeAccountChanged
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
