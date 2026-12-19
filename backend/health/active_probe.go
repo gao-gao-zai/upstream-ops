@@ -79,7 +79,10 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		repo := s.repo.WithContext(retryCtx)
 		for _, rows := range retry {
 			if _, err := repo.UpsertObservations(rows); err != nil {
-				return errors.Join(persistenceErr, fmt.Errorf("retry probe observations: %w", err))
+				persistenceErr = errors.Join(persistenceErr, fmt.Errorf("retry probe observations: %w", err))
+				if retryCtx.Err() != nil {
+					break
+				}
 			}
 		}
 	}

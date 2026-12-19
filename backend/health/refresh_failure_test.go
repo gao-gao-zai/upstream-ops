@@ -24,6 +24,7 @@ func TestPersistenceFailureDrainsCompletedProbeGroups(t *testing.T) {
 		{"snapshot refresh", 1, 2, 2, 30},
 		{"observation insert", 0, 3, 2, 30},
 		{"persistent insert failure", 0, 3, 1, 20},
+		{"second retry succeeds", 0, 4, 1, 20},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			repo, db := openBackfillTestRepoWithDB(t)
@@ -73,7 +74,9 @@ func TestPersistenceFailureDrainsCompletedProbeGroups(t *testing.T) {
 			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail-insert", func(tx *gorm.DB) {
 				if tx.Statement.Table == "health_observations" {
 					inserts++
-					if (inserts == 1 && tc.stage == "observation insert") || (tc.stage == "persistent insert failure" && inserts != 2) {
+					if (inserts == 1 && tc.stage == "observation insert") ||
+						(tc.stage == "persistent insert failure" && inserts != 2) ||
+						(tc.stage == "second retry succeeds" && inserts < 4) {
 						fail(tx)
 					}
 				}

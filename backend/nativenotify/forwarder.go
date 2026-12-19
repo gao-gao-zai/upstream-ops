@@ -122,8 +122,8 @@ func newForwarder(options Options) (*Forwarder, error) {
 	}, nil
 }
 
-// Start launches the forwarder. Storage and host failures are retried in the
-// background, so it only fails on missing dependencies.
+// Start establishes the durable first-run boundary before launching the
+// forwarder. Subsequent storage and host failures are retried in the background.
 func Start(ctx context.Context, options Options) (*Forwarder, error) {
 	forwarder, err := newForwarder(options)
 	if err != nil {
@@ -131,9 +131,20 @@ func Start(ctx context.Context, options Options) (*Forwarder, error) {
 	}
 	// Capture the first-run boundary before the caller starts producing
 	// health events. In particular a saved zero survives an immediate restart.
-	// A transient storage failure still gets the normal background retries.
-	if _, err := forwarder.initialOffset(); err != nil {
-		forwarder.log.Warn("native notify offset unavailable; retrying", "err", err)
+	// Do not let a background retry skip events produced during startup.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for attempt := 0; ; attempt++ {
+		if _, err = forwarder.initialOffset(); err == nil {
+			break
+		}
+		if attempt == 2 {
+			return nil, err
+		}
+		if !wait(ctx, time.Duration(attempt+1)*100*time.Millisecond, nil) {
+			return nil, ctx.Err()
+		}
 	}
 	forwarder.start(ctx)
 	return forwarder, nil

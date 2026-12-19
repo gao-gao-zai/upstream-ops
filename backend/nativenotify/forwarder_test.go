@@ -562,3 +562,35 @@ func TestStartSavesOffsetBeforeFirstHealthBatch(t *testing.T) {
 	require.Eventually(t, func() bool { return bus.offset() == 5 }, eventually, time.Millisecond)
 	require.Equal(t, []int64{4, 5}, sequences(pusher.batches(t)[0]))
 }
+
+type failingInitialOffset struct {
+	*fakeBus
+	failures int
+}
+
+func (o *failingInitialOffset) SaveConsumerOffset(consumer string, seq uint64) error {
+	if o.failures > 0 {
+		o.failures--
+		return fmt.Errorf("offset unavailable")
+	}
+	return o.fakeBus.SaveConsumerOffset(consumer, seq)
+}
+
+func TestStartRequiresDurableOffset(t *testing.T) {
+	for _, failures := range []int{1, 3} {
+		bus := newFakeBus()
+		offsets := &failingInitialOffset{fakeBus: bus, failures: failures}
+		f, err := Start(t.Context(), Options{Events: bus, Offsets: offsets, States: fakeSource{}, Client: &fakePusher{}})
+		if failures == 3 {
+			require.ErrorContains(t, err, "offset unavailable")
+			require.Nil(t, f)
+			continue
+		}
+		require.NoError(t, err)
+		f.Close()
+		last, found, err := bus.LoadConsumerOffset(Consumer)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Zero(t, last)
+	}
+}
