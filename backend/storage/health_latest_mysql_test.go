@@ -37,7 +37,14 @@ func TestHealthLatestObservationTimesMySQL(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&HealthObservation{})) })
 	repo := NewHealth(db)
 	checkLatestObservationCases(t, repo)
+	sparse := seedSparseLatestTargets(t, repo)
+	before := sparseLatestReads(t, repo, sparse)
 	compareLatestObservationPlans(t, repo)
+	after := sparseLatestReads(t, repo, sparse)
+	t.Logf("sparse targets=%d, Handler_read_* before/after 32000 unrelated observations: %d/%d", len(sparse), before, after)
+	// Allow small changes in plan overhead, but no scan of unrelated probes
+	// for each target whose final probe is missing or very old.
+	require.LessOrEqual(t, after, before+16*uint64(len(sparse)))
 }
 
 func checkLatestObservationCases(t *testing.T, repo *Health) {
@@ -124,6 +131,65 @@ func groupedLatestTimes(t *testing.T, db *gorm.DB, ids []uint) map[uint]LatestHe
 	return result
 }
 
+func latestHandlerReads(t *testing.T, db *gorm.DB) uint64 {
+	t.Helper()
+	var counters []struct {
+		VariableName string `gorm:"column:Variable_name"`
+		Value        uint64 `gorm:"column:Value"`
+	}
+	require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read_%'").Scan(&counters).Error)
+	require.NotEmpty(t, counters)
+	var sum uint64
+	for _, counter := range counters {
+		sum += counter.Value
+	}
+	return sum
+}
+
+func seedSparseLatestTargets(t *testing.T, repo *Health) []uint {
+	t.Helper()
+	old := time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)
+	var rows []HealthObservation
+	ids := make([]uint, 32)
+	for i := range ids {
+		id := uint(201 + i)
+		ids[i] = id
+		add := func(source, confidence, origin string, at time.Time) {
+			rows = append(rows, HealthObservation{TargetID: id, Source: source, SourceRecordID: source + confidence + origin,
+				MatchConfidence: confidence, FailureOrigin: origin, StartedAt: at, CollectedAt: at})
+		}
+		add("downstream", "", "", old)
+		// Equal groups with no probe, retry only, excluded final, and an old
+		// valid final hidden behind a newer excluded observation.
+		switch i % 4 {
+		case 1:
+			add("upstream", ProbeRetryAttempt, "", old)
+		case 2, 3:
+			add("upstream", finalProbeAttempt, "ignored_outcome", old.Add(time.Hour))
+			if i%4 == 3 {
+				add("upstream", finalProbeAttempt, "", old)
+			}
+		}
+	}
+	require.NoError(t, repo.db.Create(&rows).Error)
+	return ids
+}
+
+func sparseLatestReads(t *testing.T, repo *Health, ids []uint) uint64 {
+	t.Helper()
+	before := latestHandlerReads(t, repo.db)
+	got, err := repo.LatestObservationTimes(ids)
+	require.NoError(t, err)
+	delta := latestHandlerReads(t, repo.db) - before
+	require.Positive(t, delta)
+	require.Len(t, got, len(ids))
+	require.Equal(t, groupedLatestTimes(t, repo.db, ids), got)
+	for i, id := range ids {
+		require.Equal(t, i%4 == 3, got[id].Upstream != nil, "target %d", id)
+	}
+	return delta
+}
+
 func compareLatestObservationPlans(t *testing.T, repo *Health) {
 	t.Helper()
 	db := repo.db
@@ -166,27 +232,14 @@ FROM targets CROSS JOIN ticks`).Error)
 		require.NoError(t, db.Raw("EXPLAIN ANALYZE ?", plan.query).Row().Scan(&tree))
 		t.Logf("%s plan:\n%s", plan.name, tree)
 	}
-	reads := func() uint64 {
-		var counters []struct {
-			VariableName string `gorm:"column:Variable_name"`
-			Value        uint64 `gorm:"column:Value"`
-		}
-		require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read_%'").Scan(&counters).Error)
-		require.NotEmpty(t, counters)
-		var sum uint64
-		for _, counter := range counters {
-			sum += counter.Value
-		}
-		return sum
-	}
 	measure := func(label string, run func() map[uint]LatestHealthObservationTimes) uint64 {
-		before := reads()
+		before := latestHandlerReads(t, db)
 		start := time.Now()
 		for range 3 {
 			run()
 		}
 		elapsed := time.Since(start)
-		delta := reads() - before
+		delta := latestHandlerReads(t, db) - before
 		t.Logf("%s: 3 runs, 32 targets, 32000 rows, elapsed=%s, Handler_read_* delta=%d", label, elapsed, delta)
 		return delta
 	}
