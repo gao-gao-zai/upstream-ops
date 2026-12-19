@@ -971,7 +971,7 @@ func (s *Service) EnsureSession(
 	}
 	// 同一身份的自动刷新不会推进版本，等待者使用最新凭据。
 	if c.CredentialMode == storage.CredentialModeToken && c.PasswordCipher != current.PasswordCipher {
-		c.PasswordCipher = current.PasswordCipher
+		c = current
 	}
 	return s.ensureSession(ctx, c, resolved, conn)
 }

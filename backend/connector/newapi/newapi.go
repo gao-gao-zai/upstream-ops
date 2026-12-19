@@ -349,6 +349,7 @@ func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, 
 }
 
 type marginLog struct {
+	RequestID        string  `json:"request_id"`
 	ID               int64   `json:"id"`
 	CreatedAt        int64   `json:"created_at"`
 	ModelName        string  `json:"model_name"`
@@ -390,6 +391,13 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 	}
 	params.Set("end_timestamp", strconv.FormatInt(until, 10))
 	total, rows := 0, 0
+	// A supplier may renumber an overlapping page even if the count has not
+	// changed yet. Request IDs, when present, let us reject these snapshots.
+	type requestKey struct {
+		token   int64
+		request string
+	}
+	requestPages := make(map[requestKey]int)
 	seen := make(map[[sha256.Size]byte]struct{})
 	for page := 1; ; page++ {
 		if err := ctx.Err(); err != nil {
@@ -441,6 +449,13 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			result := resultFor(item.TokenID)
 			if result == nil {
 				continue
+			}
+			if probeBatch && item.RequestID != "" {
+				key := requestKey{item.TokenID, item.RequestID}
+				if prior := requestPages[key]; prior != 0 && prior != page {
+					return 0, fmt.Errorf("newapi margin logs: overlapping pages %d and %d", prior, page)
+				}
+				requestPages[key] = page
 			}
 			var other struct {
 				CacheTokens int64 `json:"cache_tokens"`

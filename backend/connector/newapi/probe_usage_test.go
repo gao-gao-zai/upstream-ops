@@ -82,7 +82,7 @@ func TestProbeUsageByKeySkipsInvalidKeys(t *testing.T) {
 }
 
 func TestProbeUsageByKeyRejectsPartialResults(t *testing.T) {
-	const first = `{"success":true,"data":{"total":2,"items":[{"token_id":1,"quota":1}]}}`
+	const first = `{"success":true,"data":{"total":2,"items":[{"token_id":1,"quota":1,"request_id":"one"}]}}`
 	for _, tc := range []struct {
 		name, second string
 	}{
@@ -90,6 +90,7 @@ func TestProbeUsageByKeyRejectsPartialResults(t *testing.T) {
 		{"decode error", `{"success":true,"data":{"items":"invalid"}}`},
 		{"premature end", `{"success":true,"data":{"items":[]}}`},
 		{"repeated page", first},
+		{"overlapping display IDs", `{"success":true,"data":{"total":2,"items":[{"token_id":1,"id":2,"quota":1,"request_id":"one"}]}}`},
 		{"changed window", `{"success":true,"data":{"total":3,"items":[{"token_id":2}]}}`},
 		{"wrong page", `{"success":true,"data":{"page":1,"items":[{"token_id":2}]}}`},
 		{"cancel", ""},
@@ -159,4 +160,23 @@ func TestMarginUsageWithoutTotalAndWithOptionalKey(t *testing.T) {
 			assert.Len(t, result.Records, 3)
 		}
 	}
+}
+
+// Ordinary margin readers have a live end time and may see a growing total.
+func TestMarginUsageAllowsLiveWindowToGrow(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"success":true,"data":{}}`)) })
+	mux.HandleFunc("/api/log/self", func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "2000", r.URL.Query().Get("end_timestamp"))
+		if r.URL.Query().Get("p") == "1" {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":2,"items":[{"token_id":7,"quota":1}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"total":3,"items":[{"token_id":7,"quota":2},{"token_id":7,"quota":3}]}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	got, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, connector.MarginUsageQuery{KeyID: 7, End: time.Unix(2000, 0)})
+	require.NoError(t, err)
+	require.Len(t, got.Records, 3)
 }
