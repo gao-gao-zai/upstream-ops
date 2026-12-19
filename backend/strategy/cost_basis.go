@@ -322,9 +322,8 @@ func deriveObservedCostBase(facts []storage.MarginFact, currentRatio float64, no
 			Dispersion: stats.dispersion(),
 		}, true
 	}
-	// 覆盖率不足但存在预期成本时，沿用旧的 medium 兜底。预期成本由定价表
-	// 推算、不依赖用量回传，因此这里仍用全量分桶，避免把刚接入、还没有
-	// 合格分桶的渠道整体排除出候选。
+	// 覆盖率不足时，按同一批已结算分桶的预期成本估算，置信度为 medium。
+	// 未结算的分桶不参与当前渠道或模型的成本计算。
 	if aggregate.ExpectedRevenue > 0 && aggregate.ExpectedCost > 0 {
 		value := (aggregate.ExpectedCost / aggregate.ExpectedRevenue) * currentRatio
 		if value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0) {

@@ -102,9 +102,10 @@ func TestPlannerCoverageModelCostFallback(t *testing.T) {
 	ch := coverageChannel(1, "a,b")
 	ch.Binding = &storage.DownstreamKeyBinding{}
 	facts := []storage.MarginFact{
-		{DownstreamChannelID: 1, ModelName: " a ", ExpectedRevenue: 4, ExpectedCost: 1},
-		{DownstreamChannelID: 1, ModelName: " ", ExpectedRevenue: 4, ExpectedCost: 3},
-		{DownstreamChannelID: 2, ModelName: "a", ExpectedRevenue: 4, ExpectedCost: 4},
+		{DownstreamChannelID: 1, ModelName: " a ", SettlementStatus: "settled", ExpectedRevenue: 4, ExpectedCost: 1},
+		{DownstreamChannelID: 1, ModelName: " ", SettlementStatus: "settled", ExpectedRevenue: 4, ExpectedCost: 3},
+		{DownstreamChannelID: 2, ModelName: "a", SettlementStatus: "settled", ExpectedRevenue: 4, ExpectedCost: 4},
+		{DownstreamChannelID: 1, ModelName: "a", SettlementStatus: "pending", ExpectedRevenue: 4, ExpectedCost: 40},
 	}
 	candidates, excluded := (&Service{}).candidatesForGroup("g", 2, 10, parseModels("a,b"), []downstream.RemoteChannel{ch}, facts, nil, channelModelPolicy{}, time.Unix(0, 0))
 	require.Zero(t, excluded)
