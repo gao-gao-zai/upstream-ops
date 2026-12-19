@@ -36,7 +36,7 @@ import { isNativeAuth } from "@/lib/native-auth"
 import { executeNativeRouting } from "@/lib/native-strategy"
 import type { NativeAutomation, DownstreamRemoteChannel, StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
 import { useStrategyExecutions, useStrategyOverview, useStrategyPlans } from "@/lib/queries"
-import { dateTime, percent, relativeTime } from "@/lib/format"
+import { dateTime, percent, relativeTime, strategyRatio } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const statusText: Record<string, string> = {
@@ -104,12 +104,6 @@ function planTriggerLabel(trigger: string) {
 
 function StatusBadge({ status }: { status: string }) {
   return <Badge variant="outline" className={statusClass(status)}>{statusText[status] || status}</Badge>
-}
-
-function strategyRatio(value: number | null | undefined, precision = 4) {
-  if (value == null || !Number.isFinite(value)) return "—"
-  const digits = Math.min(6, Math.max(2, precision))
-  return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 
 function strategyPrice(value: number | null | undefined) {

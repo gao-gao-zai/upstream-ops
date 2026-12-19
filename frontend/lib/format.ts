@@ -89,6 +89,14 @@ export function percentagePoints(value: number | null | undefined, digits = 1) {
   return `${value > 0 ? "+" : ""}${value.toFixed(digits)}pp`
 }
 
+// Policy precision sets the minimum. Do not round an existing off-grid
+// ratio to its proposed replacement in the approval view or routing matrix.
+export function strategyRatio(value: number | null | undefined, precision = 4) {
+  if (value == null || !Number.isFinite(value)) return "—"
+  const digits = Math.min(6, Math.max(2, precision))
+  return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: 20 })
+}
+
 export function formatRatio(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) return "—"
   return value.toLocaleString("en-US", {
