@@ -245,6 +245,10 @@ func (s *Service) backfillObservation(target storage.HealthTarget, attempt backf
 }
 
 func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) ([]backfillProbeAttempt, error) {
+	return s.probeAttempts(ctx, target, request, nil)
+}
+
+func (s *Service) probeAttempts(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest, onRetry func([]backfillProbeAttempt)) ([]backfillProbeAttempt, error) {
 	attempts := make([]backfillProbeAttempt, 0, probeMaxAttempts)
 	var err error
 	for attempt := 0; attempt < probeMaxAttempts; attempt++ {
@@ -283,6 +287,9 @@ func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarge
 		attempts = append(attempts, backfillProbeAttempt{requestID: requestID, result: result})
 		if err != nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
 			return attempts, err
+		}
+		if onRetry != nil {
+			onRetry(attempts)
 		}
 		delay := 300 * time.Millisecond
 		if attempt > 0 {

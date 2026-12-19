@@ -82,7 +82,9 @@ func TestProbeBudgetCancellationDoesNotCreateSupplierFailure(t *testing.T) {
 		return &connector.HealthProbeResult{StatusCode: 503, PromptTokens: &tokens}, nil
 	}}}
 	group := groupBackfillProbeTargets([]storage.HealthTarget{{ID: 1, BackfillProbeGroup: "shared"}, {ID: 2, BackfillProbeGroup: "shared"}})[0]
-	outcome := svc.runProbeGroup(ctx, group, time.Minute)
+	run := &probeRun{group: group}
+	svc.runProbeGroup(ctx, run, time.Minute)
+	outcome := *run.latest.Load()
 	require.ErrorIs(t, outcome.err, context.Canceled)
 	require.True(t, outcome.interrupted)
 	require.Len(t, outcome.probes, 1)
@@ -109,7 +111,9 @@ func TestProbeBudgetSuccessfulResponseAtCancellationRemainsFinal(t *testing.T) {
 		return &connector.HealthProbeResult{Success: true, StatusCode: 200}, nil
 	}}}
 	group := groupBackfillProbeTargets([]storage.HealthTarget{{ID: 1}})[0]
-	outcome := svc.runProbeGroup(ctx, group, time.Minute)
+	run := &probeRun{group: group}
+	svc.runProbeGroup(ctx, run, time.Minute)
+	outcome := *run.latest.Load()
 	require.NoError(t, outcome.err)
 	rows := svc.probeObservations(outcome)
 	require.Len(t, rows, 1)
@@ -145,4 +149,66 @@ func TestProbeBudgetSharedRetriesChargeOncePerAttempt(t *testing.T) {
 	total := aggregateProbeConsumptionAggregates(physical, nil, nil).Total
 	require.Equal(t, 2, total.RequestCount)
 	require.Equal(t, int64(14), total.TotalTokens)
+}
+
+func TestProbeBudgetBackfillCancellationKeepsCompletedRetryUsage(t *testing.T) {
+	repo := openBackfillTestRepo(t)
+	now := time.Now().Truncate(time.Second)
+	require.NoError(t, repo.SyncTargets(1, []storage.HealthTarget{
+		{DownstreamChannelID: 10, Name: "shared-1", RemoteStatus: 1, UpstreamChannelID: 7, UpstreamKeyID: 8,
+			AutoBackfillEnabled: true, BackfillModel: "model", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat, BackfillProbeGroup: "shared"},
+		{DownstreamChannelID: 11, Name: "shared-2", RemoteStatus: 1, UpstreamChannelID: 7, UpstreamKeyID: 8,
+			AutoBackfillEnabled: true, BackfillModel: "model", BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat, BackfillProbeGroup: "shared"},
+	}, now))
+	targets, err := repo.ListTargets(false)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	second, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	tokens := int64(7)
+	calls := 0
+	svc := &Service{repo: repo, upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+		calls++
+		if calls == 1 {
+			return &connector.HealthProbeResult{StartedAt: now, StatusCode: 503, PromptTokens: &tokens}, nil
+		}
+		close(second)
+		<-release
+		return &connector.HealthProbeResult{Success: true, StatusCode: 200}, nil
+	}}}
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.backfillStaleTargets(ctx, targets, now, storage.HealthSettings{ProbeConcurrency: 1})
+	}()
+	watchdog, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	select {
+	case <-second:
+	case err := <-done:
+		t.Fatalf("backfill returned before retry: %v", err)
+	case <-watchdog.Done():
+		t.Fatal("retry never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-watchdog.Done():
+		t.Fatal("backfill waited for the blocked retry")
+	}
+
+	start, end := now.Add(-time.Minute), now.Add(time.Minute)
+	verdicts, err := repo.Observations(storage.SortedTargetIDs(targets), start, end)
+	require.NoError(t, err)
+	require.Empty(t, verdicts)
+	physical, err := repo.ProbeConsumptionObservations(start, end)
+	require.NoError(t, err)
+	require.Len(t, physical, 2)
+	require.Equal(t, physical[0].ProbeRequestID, physical[1].ProbeRequestID)
+	total := aggregateProbeConsumptionAggregates(physical, nil, nil).Total
+	require.Equal(t, 1, total.RequestCount)
+	require.Equal(t, tokens, total.TotalTokens)
 }
