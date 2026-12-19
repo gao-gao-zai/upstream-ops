@@ -236,7 +236,7 @@ func TestPassiveHealthDatabaseMatrix(t *testing.T) {
 			var version string
 			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 			t.Logf("health storage: %s %s", dialect, version)
-			tables := []any{&storage.HealthSettings{}, &storage.HealthTarget{}, &storage.HealthProbePlan{}, &storage.HealthProbeKey{}, &storage.HealthProbeKeyAssignment{}, &storage.Channel{}, &storage.HealthObservation{}, &storage.HealthSnapshot{}, &storage.HealthStateTransition{}, &storage.HealthProbeUsageRecord{}}
+			tables := []any{&storage.HealthSettings{}, &storage.HealthTarget{}, &storage.HealthProbePlan{}, &storage.HealthProbeKey{}, &storage.HealthProbeKeyAssignment{}, &storage.Channel{}, &storage.HealthObservation{}, &storage.HealthSnapshot{}, &storage.HealthStateTransition{}, &storage.HealthProbeUsageRecord{}, &storage.DownstreamKeyBinding{}, &storage.NativeKeyAssociation{}, &storage.ExternalAPIIdempotencyRecord{}}
 			for _, table := range tables {
 				require.False(t, db.Migrator().HasTable(table), "use a fresh isolated test database")
 			}
