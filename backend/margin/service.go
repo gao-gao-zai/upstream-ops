@@ -243,6 +243,11 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 		return err
 	}
 	start, end = settlementWindow(start, end, time.Now())
+	if !s.nativeEnabled() {
+		// Standalone NewAPI pages end at the last completed second.
+		// Use the same half-open window for the upstream charges.
+		end = end.Truncate(time.Second)
+	}
 	if !item.Enabled || !end.After(start) {
 		return nil
 	}

@@ -202,6 +202,31 @@ func TestSettlementSnapshotSparseCounter(t *testing.T) {
 	}
 }
 
+func TestSettlementSnapshotUnattributedHour(t *testing.T) {
+	for _, mode := range []string{"standalone", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSettlementSnapshot(t, mode == "native")
+			f.sample(t, 0, 10)
+			f.sample(t, 2*time.Hour, 14)
+			f.down.logs[0].CreatedAt = f.start.Add(time.Hour)
+			// Only the second hour has income. Replacing just that hour
+			// must give the same cost as settling both hours together.
+			for _, duration := range []time.Duration{2 * time.Hour, time.Hour} {
+				f.up.calls = nil
+				summary, rows := f.settle(t, duration, false)
+				require.Equal(t, 1.0, summary.CoverageRate)
+				checkSnapshotProfit(t, summary, 2, 2, 0.5)
+				for i, row := range rows {
+					require.Equal(t, storage.MarginQualityEstimated, row.Quality)
+					require.Equal(t, []float64{0.5, 1.5}[i], row.Cost)
+					require.True(t, row.BucketStart.Equal(f.down.logs[0].CreatedAt))
+				}
+				f.start = f.down.logs[0].CreatedAt
+			}
+		})
+	}
+}
+
 func TestSettlementSnapshotPartialCounter(t *testing.T) {
 	for _, mode := range []string{"standalone", "native"} {
 		t.Run(mode+"/missing_end", func(t *testing.T) {

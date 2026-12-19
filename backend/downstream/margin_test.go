@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -91,15 +92,29 @@ func TestMarginLogsRejectIncompleteWindows(t *testing.T) {
 		want                int
 	}{
 		{"missing items", `{"total":0}`, "", -1},
+		{"null items", `{"items":null,"total":0}`, "", -1},
 		{"empty", `{"items":[],"total":0}`, "", 0},
 		{"missing page", `{"items":[],"total":2}`, "", -1},
 		{"capped page", `{"items":[{"id":1}],"total":2}`, `{"items":[{"id":2}],"total":2}`, 2},
+		{"changed total", `{"items":[{"id":1}],"total":2}`, `{"items":[{"id":2}],"total":3}`, -1},
 		{"duplicate page", `{"items":[{"id":1}],"total":2}`, `{"items":[{"id":1}],"total":2}`, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			start := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+			end := start.Add(time.Hour)
+			if tc.second != "" {
+				// Refreshes can end partway through a second. Every page must
+				// exclude that second just as it excludes a historical end hour.
+				end = start.Add(10*time.Minute + 750*time.Millisecond)
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if query.Get("start_timestamp") != strconv.FormatInt(start.Unix(), 10) ||
+					query.Get("end_timestamp") != strconv.FormatInt(end.Unix()-1, 10) {
+					t.Errorf("unexpected log window %v", query)
+				}
 				data := tc.first
-				if r.URL.Query().Get("p") != "1" {
+				if query.Get("p") != "1" {
 					data = tc.second
 				}
 				_, _ = w.Write([]byte(`{"success":true,"data":` + data + `}`))
@@ -108,8 +123,7 @@ func TestMarginLogsRejectIncompleteWindows(t *testing.T) {
 			svc := NewService(storage.NewDownstreams(db), cipher)
 			_, err := svc.Save(SaveInput{Name: "down", SiteURL: server.URL, UserID: "1", AccessToken: "fixture", Enabled: true})
 			require.NoError(t, err)
-			start := time.Unix(1783987100, 0)
-			logs, err := svc.MarginLogs(t.Context(), start, start.Add(time.Hour))
+			logs, err := svc.MarginLogs(t.Context(), start, end)
 			if tc.want < 0 {
 				require.Error(t, err)
 				require.Nil(t, logs)
@@ -119,4 +133,11 @@ func TestMarginLogsRejectIncompleteWindows(t *testing.T) {
 			require.Len(t, logs, tc.want)
 		})
 	}
+}
+
+func TestMarginLogsRequireCompletedSecond(t *testing.T) {
+	start := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	logs, err := (&Service{}).MarginLogs(t.Context(), start, start.Add(999*time.Millisecond))
+	require.ErrorContains(t, err, "尚无完整秒")
+	require.Nil(t, logs)
 }

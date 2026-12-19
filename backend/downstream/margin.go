@@ -83,6 +83,15 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 	if s.native != nil {
 		return s.nativeMarginLogs(ctx, start, end)
 	}
+	// NewAPI includes both timestamp bounds. Freeze the last completed
+	// second before paging so current-second writes cannot shift offsets.
+	from, until := start.Unix(), end.Unix()-1
+	if start.Nanosecond() != 0 {
+		from++
+	}
+	if until < from {
+		return nil, fmt.Errorf("清算窗口尚无完整秒，请稍后重试，保留原结算结果")
+	}
 	item, token, err := s.credentials()
 	if err != nil {
 		return nil, err
@@ -97,13 +106,13 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 	// and a partial response must not replace a complete settlement window.
 	received, expected := 0, -1
 	seen := make(map[int64]struct{})
+	query := url.Values{}
+	query.Set("page_size", strconv.Itoa(pageSize))
+	query.Set("type", "2")
+	query.Set("start_timestamp", strconv.FormatInt(from, 10))
+	query.Set("end_timestamp", strconv.FormatInt(until, 10))
 	for page := 1; ; page++ {
-		query := url.Values{}
 		query.Set("p", strconv.Itoa(page))
-		query.Set("page_size", strconv.Itoa(pageSize))
-		query.Set("type", "2")
-		query.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
-		query.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
 		endpoint := item.SiteURL + "/api/log/?" + query.Encode()
 		body, err := s.marginLogPage(ctx, endpoint, item.UserID, token)
 		if err != nil {
