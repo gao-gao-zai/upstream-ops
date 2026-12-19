@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -17,10 +18,30 @@ func (r *Health) Snapshot(targetID uint) (*HealthSnapshot, error) {
 }
 
 func (r *Health) ListSnapshots() ([]HealthSnapshot, error) {
-	var list []HealthSnapshot
+	return r.listSnapshots(nil)
+}
+
+// ListSnapshotsByTargetIDs never widens an empty selection to the full table.
+func (r *Health) ListSnapshotsByTargetIDs(ids []uint) ([]HealthSnapshot, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return r.listSnapshots(ids)
+}
+
+func (r *Health) visibleSnapshots() *gorm.DB {
 	q := r.db
 	if r.nativeScope != nil {
 		q = q.Where("target_id IN (?)", r.nativeScope.targets(r.db.Model(&HealthTarget{})).Select("id"))
+	}
+	return q
+}
+
+func (r *Health) listSnapshots(ids []uint) ([]HealthSnapshot, error) {
+	var list []HealthSnapshot
+	q := r.visibleSnapshots()
+	if ids != nil {
+		q = q.Where("target_id IN ?", ids)
 	}
 	err := q.Order("target_id ASC").Find(&list).Error
 	if r.nativeScope != nil {
@@ -29,6 +50,25 @@ func (r *Health) ListSnapshots() ([]HealthSnapshot, error) {
 		}
 	}
 	return list, err
+}
+
+// SnapshotStates loads only the fields needed for scheduling eligible targets.
+func (r *Health) SnapshotStates(ids []uint) (map[uint]HealthState, error) {
+	states := make(map[uint]HealthState, len(ids))
+	for batch := range slices.Chunk(ids, 500) {
+		var rows []struct {
+			TargetID uint
+			State    HealthState
+		}
+		err := r.visibleSnapshots().Model(&HealthSnapshot{}).Select("target_id", "state").Where("target_id IN ?", batch).Find(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			states[row.TargetID] = row.State
+		}
+	}
+	return states, nil
 }
 
 func (r *Health) SaveSnapshot(snapshot *HealthSnapshot) (*HealthStateTransition, error) {

@@ -119,14 +119,6 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 		return nil, err
 	}
 	repo := s.repo.WithContext(ctx)
-	snapshots, err := repo.ListSnapshots()
-	if err != nil {
-		return nil, err
-	}
-	stateByTarget := make(map[uint]storage.HealthState, len(snapshots))
-	for _, snapshot := range snapshots {
-		stateByTarget[snapshot.TargetID] = snapshot.State
-	}
 	eligible := make([]storage.HealthTarget, 0, len(targets))
 	seen := make(map[uint]bool, len(targets))
 	for _, target := range targets {
@@ -139,7 +131,12 @@ func (s *Service) dueBackfillTargets(ctx context.Context, targets []storage.Heal
 	if len(eligible) == 0 {
 		return nil, nil
 	}
-	latest, err := repo.LatestObservationTimes(storage.SortedTargetIDs(eligible))
+	ids := storage.SortedTargetIDs(eligible)
+	stateByTarget, err := repo.SnapshotStates(ids)
+	if err != nil {
+		return nil, err
+	}
+	latest, err := repo.LatestObservationTimes(ids)
 	if err != nil {
 		return nil, err
 	}

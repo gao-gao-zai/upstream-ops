@@ -451,17 +451,31 @@ func (r *Health) ListTargets(includeRetired bool) ([]HealthTarget, error) {
 }
 
 func (r *Health) ListTargetsBounded(includeRetired bool, limit int) ([]HealthTarget, error) {
+	targets, _, err := r.LoadHealthTargets(includeRetired, limit, nil)
+	return targets, err
+}
+
+// LoadHealthTargets returns the exact policy used to hydrate this selection.
+// A nil ID filter lists all visible targets. A non-nil empty selection reads
+// neither targets nor settings and returns a nil policy.
+func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) ([]HealthTarget, *HealthSettings, error) {
+	if ids != nil && len(ids) == 0 {
+		return nil, nil, nil
+	}
 	var list []HealthTarget
 	q := r.nativeScope.targets(r.db).Limit(limit).Order("retired_at IS NOT NULL ASC").Order("name ASC")
+	if ids != nil {
+		q = q.Where("id IN ?", ids)
+	}
 	if !includeRetired {
 		q = q.Where("retired_at IS NULL")
 	}
 	if err := q.Find(&list).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	settings, err := r.Settings()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range list {
 		hydrateHealthTarget(&list[i], *settings)
@@ -469,7 +483,21 @@ func (r *Health) ListTargetsBounded(includeRetired bool, limit int) ([]HealthTar
 			list[i].ThresholdOverridesJSON = EncodeHealthThresholdPolicy(*list[i].ThresholdOverrides)
 		}
 	}
-	return list, nil
+	return list, settings, nil
+}
+
+// LiveTargetsByChannels projects only the identity fields consumed by passive
+// log ingestion. Disabled targets still receive facts until they are retired.
+func (r *Health) LiveTargetsByChannels(downstreamID uint, channelIDs []int64) ([]HealthTarget, error) {
+	if len(channelIDs) == 0 || downstreamID == 0 {
+		return nil, nil
+	}
+	var targets []HealthTarget
+	err := r.nativeScope.targets(r.db).
+		Select("id", "downstream_channel_id", "name", "upstream_channel_id", "upstream_key_id").
+		Where("downstream_id = ? AND retired_at IS NULL AND downstream_channel_id IN ?", downstreamID, channelIDs).
+		Find(&targets).Error
+	return targets, err
 }
 
 func (r *Health) EnabledTargets() ([]HealthTarget, error) {
