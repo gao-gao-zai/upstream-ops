@@ -769,7 +769,7 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 		return nil, fmt.Errorf("newapi api keys decode: %w", err)
 	}
 	groups, _ := c.newAPIGroupMap(ctx, ch, session)
-	return raw.Result(query, func(item newAPIToken) connector.APIKey {
+	return apikeylist.Result(raw, query, func(item newAPIToken) connector.APIKey {
 		key := item.toConnector()
 		if g, ok := groups[key.Group]; ok {
 			apikeylist.SetGroup(&key, g)

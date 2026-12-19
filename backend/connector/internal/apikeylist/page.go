@@ -19,7 +19,8 @@ func NormalizeQuery(q connector.APIKeyQuery) connector.APIKeyQuery {
 }
 
 // Page holds the unwrapped response with the provider's original key fields.
-type Page[T any] struct {
+// Keep this anonymous so decode errors retain their original field paths.
+type Page[T any] = struct {
 	Items    []T   `json:"items"`
 	Total    int64 `json:"total"`
 	Page     int   `json:"page"`
@@ -29,7 +30,7 @@ type Page[T any] struct {
 
 // Result fills missing metadata from the normalized request. The upstream may
 // have used a different page size, so use its value to infer missing page counts.
-func (p Page[T]) Result(query connector.APIKeyQuery, convert func(T) connector.APIKey) *connector.APIKeyPage {
+func Result[T any](p Page[T], query connector.APIKeyQuery, convert func(T) connector.APIKey) *connector.APIKeyPage {
 	if p.Page <= 0 {
 		p.Page = query.Page
 	}

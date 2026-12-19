@@ -2,6 +2,8 @@ package connector_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -144,6 +146,12 @@ func TestListAPIKeysContract(t *testing.T) {
 					page, err := list(t, connector.APIKeyQuery{}, reply{provider.list, tc.body})
 					if page != nil || err == nil || !strings.HasPrefix(err.Error(), provider.name+tc.prefix) {
 						t.Fatalf("page = %+v, err = %v, want %s%s", page, err, provider.name, tc.prefix)
+					}
+					if tc.body != provider.rejected {
+						var mismatch *json.UnmarshalTypeError
+						if !errors.As(err, &mismatch) || mismatch.Struct != "" || mismatch.Field != "items" {
+							t.Fatalf("unexpected page decode error: %v", err)
+						}
 					}
 				}
 			})
