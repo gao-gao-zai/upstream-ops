@@ -222,14 +222,16 @@ const latestObservationBatchSize = 128
 // LIMIT lets each index walk back as far as needed to find a valid verdict.
 func (r *Health) mysqlLatestObservationQuery(ids []uint) *gorm.DB {
 	latest := func() *gorm.DB {
-		return r.freshnessVerdicts().Select("started_at").
+		// Both directions must seek by target first. A source-wide probe
+		// index scans unrelated history for every target missing a verdict.
+		return r.freshnessVerdicts().
+			Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)").
+			Select("started_at").
 			Where("health_observations.target_id = requested.target_id").
 			Order("started_at DESC").Limit(1)
 	}
-	downstream := latest().Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)").
-		Where("source = ?", "downstream")
-	upstream := latest().Table("health_observations FORCE INDEX (idx_health_observation_recovery_probe)").
-		Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt)
+	downstream := latest().Where("source = ?", "downstream")
+	upstream := latest().Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt)
 
 	// Bound the number of UNION branches per statement. Only placeholders are
 	// repeated; CAST preserves the unsigned index type on prepared statements.
