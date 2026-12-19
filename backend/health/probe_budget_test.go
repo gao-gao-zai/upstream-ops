@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -33,6 +34,42 @@ func TestProbeBudgetCountsPhysicalGroups(t *testing.T) {
 	require.Equal(t, 30*time.Second, svc.probeRoundDuration(targets, settings))
 }
 
+func TestProbeBudgetPlansWithRemainingSlots(t *testing.T) {
+	svc := &Service{repo: openBackfillTestRepo(t)}
+	settings := storage.HealthSettings{ProbeConcurrency: 2, ProbeTimeoutSeconds: 15, BackfillIntervalUnknownSeconds: 300}
+	now := time.Now().Truncate(time.Second)
+	targets := []storage.HealthTarget{{ID: 1}, {ID: 2}}
+	for i := range targets {
+		target := &targets[i]
+		target.AutoBackfillEnabled = true
+		target.UpstreamChannelID, target.UpstreamKeyID = 7, 8
+		target.BackfillModel, target.BackfillAPIFormat = "model", connector.HealthProbeAPIFormatOpenAIChat
+		target.PollIntervalSeconds = 30
+		target.EffectiveThresholds.Unknown.StaleAfterSeconds = 300
+		require.NoError(t, svc.repo.SaveObservation(&storage.HealthObservation{
+			TargetID: target.ID, Source: "upstream", SourceRecordID: "previous", MatchConfidence: "active_probe",
+			StartedAt: now, CollectedAt: now, Success: true, ReconcileStatus: "complete",
+		}))
+	}
+	require.Nil(t, svc.reserveProbeSlot(2))
+	defer svc.releaseProbeSlot()
+	require.Equal(t, 30*time.Second, svc.probeRoundDuration(targets, settings))
+	// Expiry minus one poll and two consecutive group timeouts.
+	refresh := now.Add(240 * time.Second)
+	due, err := svc.dueBackfillTargets(t.Context(), targets, refresh.Add(-time.Nanosecond), settings)
+	require.NoError(t, err)
+	require.Empty(t, due)
+	due, err = svc.dueBackfillTargets(t.Context(), targets, refresh, settings)
+	require.NoError(t, err)
+	require.Len(t, due, 2)
+
+	require.Nil(t, svc.reserveProbeSlot(2))
+	defer svc.releaseProbeSlot()
+	require.Zero(t, svc.probeRoundDuration(targets, settings))
+	settings.ProbeConcurrency = 1 // A live limit reduction can leave excess calls.
+	require.Zero(t, svc.probeRoundDuration(targets, settings))
+}
+
 type budgetProbe struct {
 	fakeHealthUpstream
 	call func() (*connector.HealthProbeResult, error)
@@ -40,6 +77,50 @@ type budgetProbe struct {
 
 func (p *budgetProbe) ProbeAPIKey(context.Context, uint, int64, connector.HealthProbeRequest) (*connector.HealthProbeResult, error) {
 	return p.call()
+}
+
+func TestProbeBudgetPreviousRoundReleaseWakesQueuedGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old, current := make(chan struct{}), make(chan struct{})
+		releaseOld := sync.OnceFunc(func() { close(old) })
+		releaseCurrent := sync.OnceFunc(func() { close(current) })
+		defer releaseOld()
+		defer releaseCurrent()
+		var calls atomic.Int32
+		svc := &Service{upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+			if calls.Add(1) == 1 {
+				<-old // Ignore cancellation and keep one slot occupied.
+			} else {
+				<-current
+			}
+			return &connector.HealthProbeResult{Success: true}, nil
+		}}}
+		settings := storage.HealthSettings{ProbeConcurrency: 2}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := svc.runBackfillProbes(ctx, []storage.HealthTarget{{ID: 1}}, settings)
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load())
+		cancel()
+		_, ok := <-first
+		require.False(t, ok)
+
+		targets := []storage.HealthTarget{{ID: 2}, {ID: 3}, {ID: 4}}
+		results := svc.runBackfillProbes(t.Context(), targets, settings)
+		synctest.Wait()
+		require.EqualValues(t, 2, calls.Load(), "only A fits alongside the prior supplier")
+		releaseOld()
+		synctest.Wait()
+		require.EqualValues(t, 3, calls.Load(), "B must start before A returns, while C stays queued")
+		require.EqualValues(t, 2, svc.probesInFlight.Load())
+		releaseCurrent()
+		var ids []uint
+		for result := range results {
+			ids = append(ids, result.targets[0].ID)
+		}
+		require.ElementsMatch(t, []uint{2, 3, 4}, ids)
+		require.Zero(t, svc.probesInFlight.Load())
+	})
 }
 
 func TestProbeBudgetCancelStopsQueueWithoutWaitingForSupplier(t *testing.T) {
