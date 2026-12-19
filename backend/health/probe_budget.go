@@ -82,10 +82,25 @@ type probeRun struct {
 	latest atomic.Pointer[backfillProbeOutcome]
 }
 
+// A cancelled round may still have a supplier call in flight. Recheck the
+// current configuration at admission, without resizing a live semaphore.
+func (s *Service) reserveProbeSlot(capacity int) bool {
+	for {
+		n := s.probesInFlight.Load()
+		if n >= int64(capacity) {
+			return false
+		}
+		if s.probesInFlight.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
 func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.HealthTarget, settings storage.HealthSettings) <-chan backfillProbeOutcome {
 	groups := groupBackfillProbeTargets(targets)
 	results := make(chan backfillProbeOutcome, len(groups))
-	limit := min(len(groups), s.activeProbeConcurrency(settings))
+	capacity := s.activeProbeConcurrency(settings)
+	limit := min(len(groups), capacity)
 	timeout := s.activeProbeTimeout(settings)
 	// Reserve a completion slot even when a supplier outlives cancellation.
 	finished := make(chan *probeRun, limit)
@@ -94,13 +109,25 @@ func (s *Service) runBackfillProbes(ctx context.Context, targets []storage.Healt
 		active := make(map[*probeRun]struct{}, limit)
 		for len(groups) > 0 || len(active) > 0 {
 			for len(active) < limit && len(groups) > 0 && ctx.Err() == nil {
+				if !s.reserveProbeSlot(capacity) {
+					break
+				}
 				run := &probeRun{group: groups[0]}
 				groups = groups[1:]
 				active[run] = struct{}{}
 				go func() {
 					s.runProbeGroup(ctx, run, timeout)
+					s.probesInFlight.Add(-1)
 					finished <- run
 				}()
+			}
+			// Never wait for a call owned by a cancelled round. The
+			// unstarted groups stay due for the next collection.
+			if len(active) == 0 {
+				if ctx.Err() == nil && s.log != nil {
+					s.log.Debug("health probes deferred while previous calls are in flight", "groups", len(groups), "limit", capacity)
+				}
+				return
 			}
 			select {
 			case run := <-finished:

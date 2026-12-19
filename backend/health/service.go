@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -55,6 +56,7 @@ type Service struct {
 	snapshotMu       sync.Mutex
 	syncMu           sync.Mutex
 	clock            func() time.Time
+	probesInFlight   atomic.Int64 // Includes suppliers still returning after round cancellation.
 	probeConcurrency int
 	probeTimeout     time.Duration
 	collectTimeout   time.Duration
