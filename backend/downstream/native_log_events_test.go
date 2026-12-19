@@ -326,6 +326,45 @@ func TestNativeLogFeedReportsStageTimings(t *testing.T) {
 	})
 }
 
+func TestNativeLogFeedUsesConfiguredLogger(t *testing.T) {
+	for _, level := range []slog.Level{slog.LevelWarn, slog.LevelError} {
+		t.Run(level.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := storage.NewNativeLogs(newNativeLogTestDB(t))
+				var output bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&output, &slog.HandlerOptions{Level: level})).With("component", "worker")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				reads := 0
+				reader := &nativeLogEventReader{read: func(ctx context.Context) (*nativedata.LogEvents, error) {
+					reads++
+					if reads == 1 {
+						return nil, assert.AnError
+					}
+					cancel()
+					return nil, ctx.Err()
+				}}
+				svc := &Service{native: reader, nativeID: 7}
+				stop, err := svc.StartNativeLogEventsWithLogger(ctx, repo, func(context.Context, []HealthLog) error { return nil }, logger)
+				require.NoError(t, err)
+				<-ctx.Done()
+				stop()
+				require.Equal(t, 2, reads)
+				if level == slog.LevelError {
+					require.Empty(t, output.String())
+					return
+				}
+				var event map[string]any
+				require.NoError(t, json.Unmarshal(output.Bytes(), &event))
+				require.Equal(t, "worker", event["component"])
+				require.Equal(t, "WARN", event["level"])
+				require.EqualValues(t, 7, event["downstream_id"])
+				require.Equal(t, "native log feed timing", event["msg"])
+			})
+		})
+	}
+}
+
 func TestNativeLogFeedWarningRateAndSanitization(t *testing.T) {
 	var output bytes.Buffer
 	start := time.Now()

@@ -24,6 +24,15 @@ func nativeHealthLog(row nativedata.Log) HealthLog {
 
 // StartNativeLogEvents starts the log feed before the scheduled readers.
 func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) (func(), error) {
+	return s.StartNativeLogEventsWithLogger(ctx, repo, ingest, slog.Default())
+}
+
+// StartNativeLogEventsWithLogger uses the caller's logging policy without
+// changing the process-wide default used by other packages.
+func (s *Service) StartNativeLogEventsWithLogger(ctx context.Context, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error, logger *slog.Logger) (func(), error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if s.native == nil {
 		return func() {}, nil
 	}
@@ -43,7 +52,7 @@ func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.Native
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.runNativeLogEvents(ctx, reader, repo, ingest, slog.Default())
+		s.runNativeLogEvents(ctx, reader, repo, ingest, logger)
 	}()
 	return func() { cancel(); <-done }, nil
 }

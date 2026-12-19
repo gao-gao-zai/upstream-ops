@@ -267,7 +267,7 @@ func main() {
 	marginSvc.SetEventPublisher(events)
 	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)
 	healthSvc.SetEventPublisher(events)
-	closeNativeEvents, err := downstreamSvc.StartNativeLogEvents(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs)
+	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
 	if err != nil {
 		log.Error("native log events initialization failed")
 		os.Exit(1)
