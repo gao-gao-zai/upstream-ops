@@ -53,6 +53,11 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		}
 		if ctx.Err() == nil && !outcome.interrupted {
 			if err := s.refreshSnapshots(ctx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil {
+				// The dispatcher can already have other completed attempts queued.
+				// Drain their usage even if cancellation interrupted this refresh.
+				if ctx.Err() != nil {
+					continue
+				}
 				return err
 			}
 		}
