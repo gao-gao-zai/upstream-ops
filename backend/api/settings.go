@@ -201,6 +201,6 @@ func settingsConflict(c *gin.Context, err error) bool {
 		return false
 	}
 	c.Header("Retry-After", "5")
-	fail(c, http.StatusConflict, errors.New("设置或调度任务正忙，请稍后重试"))
+	c.JSON(http.StatusConflict, gin.H{"code": "settings_busy", "error": "设置或调度任务正忙，请稍后重新读取并核对配置"})
 	return true
 }

@@ -273,7 +273,8 @@ func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(busy.Body.Bytes(), &response))
 			require.Equal(t, "settings_busy", response.Error.Code)
-			require.True(t, response.Error.Details["retry_with_new_idempotency_key"])
+			require.True(t, response.Error.Details["reread_required"])
+			require.NotContains(t, response.Error.Details, "retry_with_new_idempotency_key")
 			cfg, err := config.LoadFile(path)
 			require.NoError(t, err)
 			require.Equal(t, "original", cfg.App.Title)
@@ -292,6 +293,37 @@ func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
 			require.Equal(t, http.StatusOK, replay.Code)
 			require.Equal(t, "true", replay.Header().Get("X-Idempotent-Replay"))
 			require.Equal(t, success.Body.String(), replay.Body.String())
+			require.Equal(t, 1, starts)
+
+			// A concurrent draft can also succeed. Replaying the conflict must
+			// never apply or overwrite that draft, even after its writer exits.
+			writing, finish := make(chan struct{}), make(chan struct{})
+			written := make(chan error, 1)
+			go func() {
+				_, err := mgr.UpdateFile(t.Context(), func(cfg *config.Config) {
+					cfg.App.Title = "concurrent draft"
+					close(writing)
+					<-finish
+				}, false)
+				written <- err
+			}()
+			select {
+			case <-writing:
+			case err := <-written:
+				t.Fatalf("draft writer returned early: %v", err)
+			}
+			pending := send("during-save")
+			close(finish)
+			require.NoError(t, <-written)
+			require.Equal(t, http.StatusConflict, pending.Code)
+			require.Contains(t, pending.Body.String(), "reread_required")
+			require.NotContains(t, pending.Body.String(), "retry_with_new_idempotency_key")
+			replay = send("during-save")
+			require.Equal(t, "true", replay.Header().Get("X-Idempotent-Replay"))
+			require.Equal(t, pending.Body.String(), replay.Body.String())
+			cfg, err = config.LoadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, "concurrent draft", cfg.App.Title)
 			require.Equal(t, 1, starts)
 		})
 	}

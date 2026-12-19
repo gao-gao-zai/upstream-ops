@@ -705,7 +705,7 @@ func respondExternalSettings(c *gin.Context, result *runtimeconfig.ApplyResult, 
 			externalJSONError(c, http.StatusConflict, "settings_saved_not_applied", settingsSavedMessage, nil)
 		case errors.Is(err, runtimeconfig.ErrBusy):
 			c.Header("Retry-After", "5")
-			externalJSONError(c, http.StatusConflict, "settings_busy", "本次设置未提交，请在 5 秒后使用新的 Idempotency-Key 重试", gin.H{"retry_with_new_idempotency_key": true})
+			externalJSONError(c, http.StatusConflict, "settings_busy", "本次设置未提交，请在 5 秒后重新读取并核对配置，不要自动重试", gin.H{"reread_required": true})
 		case errors.Is(err, runtimeconfig.ErrRead):
 			externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取当前设置失败", nil)
 		case errors.Is(err, runtimeconfig.ErrWrite):
