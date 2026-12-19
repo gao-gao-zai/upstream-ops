@@ -226,3 +226,20 @@ func TestCostFloorSubtickNativeExecution(t *testing.T) {
 	require.Equal(t, 0.14, control.state.GroupRatios["Plus"])
 	require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now.Add(time.Minute)), "涨价冷却")
 }
+
+func TestCostFloorTinyRepairCountsForCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-time.Minute)
+	change := storage.RatioActionHistory{
+		BeforeJSON: `{"ratio":0.1399999999995}`, AfterJSON: `{"ratio":0.14}`, ExecutedAt: &at,
+	}
+	summary := summarizeRatioExecutions([]storage.RatioActionHistory{change}, "raise", 0.14, now, 60)
+	require.Equal(t, 1, summary.consecutiveDirectionCount)
+	require.Positive(t, summary.dailyDirectionPct)
+	control := storage.EffectiveStrategyPriceControl{RaiseCooldownMinutes: 5}
+	require.Contains(t, summary.limitReasons("raise", 0.01, control, now), "涨价冷却尚未结束")
+
+	change.BeforeJSON = change.AfterJSON
+	_, ok := decodeRatioChange(change)
+	require.False(t, ok)
+}

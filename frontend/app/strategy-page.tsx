@@ -36,7 +36,7 @@ import { isNativeAuth } from "@/lib/native-auth"
 import { executeNativeRouting } from "@/lib/native-strategy"
 import type { NativeAutomation, DownstreamRemoteChannel, StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
 import { useStrategyExecutions, useStrategyOverview, useStrategyPlans } from "@/lib/queries"
-import { dateTime, percent, relativeTime, strategyRatio } from "@/lib/format"
+import { automationBlockReasons, dateTime, percent, relativeTime, strategyRatio } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 const statusText: Record<string, string> = {
@@ -1098,6 +1098,7 @@ export default function StrategyPage() {
               <div className="divide-y divide-border rounded-md border border-border">
                 {selectedActions.length === 0 ? <p className="p-4 text-sm text-muted-foreground">无需变更</p> : selectedActions.map((action) => {
                   const executable = canExecuteAction(selected, action) || (native && nativePartialScope && selected.status === "executing" && action.status !== "applied")
+                  const automationReasons = automationBlockReasons(action.impact?.automation_block_reasons)
                   const confirmable = !executable && !nativePartialScope && canConfirmAction(selected, action)
                   return (
                   <div key={action.id} className="flex items-start justify-between gap-3 p-3">
@@ -1112,7 +1113,7 @@ export default function StrategyPage() {
                       <p className="mt-1 text-xs text-muted-foreground">{action.scope_type} · {action.scope_id}</p>
                       <p className="mt-1 text-sm tabular-nums">{actionChange(action)}</p>
                       {routingChangeDetails(action).length > 0 ? <div className="mt-2 space-y-1 border-l-2 border-border pl-2">{routingChangeDetails(action).map((change) => <p key={change.id} className="text-xs"><span className="text-muted-foreground">{change.name}</span><span className="ml-2 font-mono tabular-nums">{change.changes}</span></p>)}</div> : null}
-                      {action.blocked_reason ? <p className="mt-1 text-xs text-danger">{action.blocked_reason}</p> : null}
+                      {action.blocked_reason ? <p className="mt-1 text-xs text-danger">{action.blocked_reason}</p> : automationReasons && action.status !== "applied" ? <p className="mt-1 text-xs text-warning">未自动执行的原因包括{automationReasons}</p> : null}
                       {action.confirmed_at ? <p className="mt-1 text-xs text-muted-foreground">已由 {action.confirmed_by || "operator"} 于 {dateTime(action.confirmed_at)} 确认{action.confirmation_reason ? `：${action.confirmation_reason}` : ""}</p> : null}
                     </div>
                     {executable ? (

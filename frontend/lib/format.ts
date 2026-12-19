@@ -131,3 +131,8 @@ export function channelTypeLabel(t: string) {
       return t
   }
 }
+
+export function automationBlockReasons(reasons: unknown): string {
+  if (!Array.isArray(reasons)) return ""
+  return reasons.filter((reason) => typeof reason === "string" && reason.trim()).join("，")
+}

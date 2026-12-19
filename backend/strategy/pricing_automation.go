@@ -229,7 +229,7 @@ type ratioChange struct {
 func decodeRatioChange(item storage.RatioActionHistory) (ratioChange, bool) {
 	before, beforeOK := numberFloat(decodeMap(item.BeforeJSON)["ratio"])
 	after, afterOK := numberFloat(decodeMap(item.AfterJSON)["ratio"])
-	if !beforeOK || !afterOK || before <= 0 || math.Abs(after-before) <= 1e-12 {
+	if !beforeOK || !afterOK || before <= 0 || after == before {
 		return ratioChange{}, false
 	}
 	if after > before {

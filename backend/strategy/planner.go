@@ -600,7 +600,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 					// 换不上渠道的死锁成因之一）。
 					action.manualOverrideAllowed = true
 					if action.blockedReason == "" && !raiseGatesPassed {
-						action.blockedReason = fmt.Sprintf("当前价格 %.4f 低于成本底线 %.4f，需要涨价修复", currentRatio, costFloorGrid)
+						action.blockedReason = fmt.Sprintf("当前价格 %g 低于成本底线 %g，需要涨价修复", currentRatio, costFloorGrid)
 					}
 				}
 				ratioRaises = append(ratioRaises, action)
