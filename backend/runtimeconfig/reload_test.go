@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/egress"
@@ -119,12 +121,126 @@ func TestReloadDoesNotOverwriteAnIndependentFileEdit(t *testing.T) {
 		return factory(sc, pc)
 	}
 	_, err := m.UpdateFile(t.Context(), func(c *config.Config) { c.App.Title = "stale edit" }, true)
-	require.ErrorIs(t, err, ErrBusy)
+	require.ErrorIs(t, err, ErrChanged)
+	require.NotErrorIs(t, err, ErrBusy)
 	cfg, err := config.LoadFile(m.ConfigPath())
 	require.NoError(t, err)
 	require.Equal(t, "other writer", cfg.App.Title)
 	require.Same(t, old, m.scheduler)
 	require.NoError(t, old.Start())
+}
+
+func TestApplyOnlyDeadlineDuringFinalStatPreservesRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newReloadManager(t)
+		defer m.StopScheduler()
+		old := m.scheduler
+		require.NoError(t, config.Save(m.ConfigPath(), &config.Config{Scheduler: config.SchedulerConfig{Concurrency: 9}}))
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		stats := 0
+		m.statFile = func(path string) (os.FileInfo, error) {
+			stats++
+			if stats == 2 {
+				close(entered)
+				<-release
+			}
+			return os.Stat(path)
+		}
+		done := make(chan error, 1)
+		go func() { _, err := m.ApplyFromFile(); done <- err }()
+		<-entered
+		require.True(t, m.mu.TryRLock(), "stat must not block authentication")
+		m.mu.RUnlock()
+		time.Sleep(9 * time.Second)
+		unblock()
+		err := <-done
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, ErrBusy)
+		require.Same(t, old, m.scheduler)
+		require.NoError(t, old.Start())
+		require.Equal(t, 2, m.CurrentSchedulerConcurrency())
+	})
+}
+
+func TestBlockedRenameAllowsReadsAndShutdownAndNeverReportsBusyAfterSave(t *testing.T) {
+	for _, cause := range []string{"shutdown", "deadline", "cancel", "failure"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := newReloadManager(t)
+				defer m.StopScheduler()
+				old := m.scheduler
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				defer unblock()
+				m.prepareCommit = func(f *config.StagedFile, ctx context.Context) (func() error, error) {
+					rename, err := f.PrepareCommit(ctx)
+					if err != nil {
+						return nil, err
+					}
+					return func() error {
+						// Model an OS rename that has taken effect but hasn't
+						// returned yet, or one that fails without publishing.
+						var err error
+						if cause == "failure" {
+							err = errors.New("rename failed")
+						} else {
+							err = rename()
+						}
+						close(entered)
+						<-release
+						return err
+					}, nil
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					_, err := m.UpdateFile(ctx, func(c *config.Config) { c.Scheduler.Concurrency = 7 }, true)
+					done <- err
+				}()
+				<-entered
+				require.True(t, m.mu.TryRLock(), "rename must not block runtime reads")
+				m.mu.RUnlock()
+				require.Nil(t, m.CurrentSigner())
+				switch cause {
+				case "shutdown":
+					stopped := make(chan struct{})
+					go func() { m.StopScheduler(); close(stopped) }()
+					select {
+					case <-stopped:
+					case <-time.After(time.Second):
+						t.Fatal("shutdown blocked on rename")
+					}
+				case "deadline":
+					time.Sleep(9 * time.Second)
+				case "cancel":
+					cancel()
+				}
+				unblock()
+				err := <-done
+				require.NotErrorIs(t, err, ErrBusy)
+				require.Equal(t, 2, m.CurrentSchedulerConcurrency())
+				if cause == "shutdown" {
+					require.Nil(t, m.scheduler)
+					require.ErrorContains(t, old.Start(), "stopped")
+				} else {
+					require.Same(t, old, m.scheduler)
+					require.NoError(t, old.Start())
+				}
+				disk, readErr := config.LoadFile(m.ConfigPath())
+				require.NoError(t, readErr)
+				if cause == "failure" {
+					require.ErrorIs(t, err, ErrWrite)
+					require.Equal(t, 2, disk.Scheduler.Concurrency)
+				} else {
+					require.ErrorIs(t, err, ErrSavedNotApplied)
+					require.Equal(t, 7, disk.Scheduler.Concurrency)
+				}
+			})
+		})
+	}
 }
 
 type reloadStrategy struct{ started, release chan struct{} }

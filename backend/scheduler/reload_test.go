@@ -104,3 +104,60 @@ func TestHandoffRechecksAdmissionAfterSlowPreparation(t *testing.T) {
 		require.NoError(t, old.ctx.Err())
 	})
 }
+
+func TestHandoffSlowPublishSkipsTicksAndResumesAfterFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		health := &blockingHealthService{started: make(chan struct{}), release: make(chan struct{})}
+		close(health.release)
+		cfg := config.SchedulerConfig{HealthCollectCron: "@every 1s"}
+		old, next := newSchedulerForTest(cfg, health), newSchedulerForTest(cfg, health)
+		require.NoError(t, old.Start())
+		defer old.Stop()
+		defer next.Stop()
+		rejected := errors.New("rename failed")
+		err := next.StartReplacingWithPersistence(t.Context(), old, nil, func() error {
+			require.True(t, old.mu.TryLock(), "must not hold the admission lock during publish")
+			old.mu.Unlock()
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+			require.Zero(t, health.calls.Load())
+			return rejected
+		}, nil)
+		require.ErrorIs(t, err, rejected)
+		require.Nil(t, next.cron)
+		synctest.Wait()
+		require.Zero(t, health.calls.Load(), "no queued callbacks")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, health.calls.Load(), "old scheduler must resume")
+	})
+}
+
+func TestHandoffDeadlineResumesOldJobsBeforePersistReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		health := &blockingHealthService{started: make(chan struct{}), release: make(chan struct{})}
+		cfg := config.SchedulerConfig{HealthCollectCron: "@every 1s"}
+		old, next := newSchedulerForTest(cfg, health), newSchedulerForTest(cfg, health)
+		require.NoError(t, old.Start())
+		defer old.Stop()
+		defer next.Stop()
+		defer close(health.release)
+		ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+		defer cancel()
+		err := next.StartReplacingWithPersistence(ctx, old, nil, func() error {
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.Zero(t, health.calls.Load(), "admissions reserved while context is live")
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			require.EqualValues(t, 1, health.calls.Load(), "old job resumes before the stuck rename returns")
+			return nil
+		}, func() error {
+			t.Fatal("late publication raced with a resumed job")
+			return nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Nil(t, next.cron)
+		require.NoError(t, old.ctx.Err())
+	})
+}

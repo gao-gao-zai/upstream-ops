@@ -89,6 +89,8 @@ curl --fail-with-body -X POST \
 
 设置变更返回 `409 settings_busy` 时，本次变更尚未提交。请等 5 秒，使用**新的** `Idempotency-Key` 重试。继续使用旧键会重放这次 409。只有 `error.details.retry_with_new_idempotency_key` 为 `true` 时才按此方式自动重试。
 
+遇到 `409 settings_changed` 或 `409 settings_saved_not_applied` 时不要自动重试。先用 `GET /v1/settings/config` 重读文件，核对并合并修改后，再使用新幂等键提交或应用。旧键仍会重放原冲突。
+
 ## 5. 订阅事件
 
 API Key 必须包含 `events:subscribe`。握手时使用 Bearer Key，连接建立后在超时时间内发送：
@@ -113,6 +115,8 @@ API Key 必须包含 `events:subscribe`。握手时使用 Bearer Key，连接建
 | `404` | `not_found` | 检查资源 ID 和路径版本 |
 | `409` | `idempotency_key_reused` / `idempotency_in_progress` | 使用新的幂等键，或等待原请求完成 |
 | `409` | `settings_busy` | 等待 5 秒后使用新的幂等键重试 |
+| `409` | `settings_changed` | 文件已被其他写入者修改，重读并合并，禁止自动重试 |
+| `409` | `settings_saved_not_applied` | 文件已保存，运行配置未切换，核对后再应用，禁止自动重试 |
 | `503` | `external_api_unavailable` / `settings_unavailable` | 检查服务是否启用及运行时依赖 |
 
 错误响应示例：
