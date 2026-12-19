@@ -491,6 +491,7 @@ func TestPassiveHealthDatabaseMatrix(t *testing.T) {
 				require.NoError(t, db.Create(&storage.Channel{ID: 7, Name: "charge fixture", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fixture.invalid"}).Error)
 				checkDisplayCharges(t, repo, db)
 			})
+			t.Run("bounded recovery evidence", func(t *testing.T) { checkRecoveryDialect(t, repo) })
 		})
 	}
 }

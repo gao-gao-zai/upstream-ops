@@ -75,3 +75,32 @@ func checkSnapshotBatchDialect(t *testing.T, repo *storage.Health, db *gorm.DB) 
 	require.Equal(t, before[0].Reason, after[0].Reason)
 	require.True(t, before[0].ChangedAt.Equal(after[0].ChangedAt))
 }
+
+func checkRecoveryDialect(t *testing.T, repo *storage.Health) {
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for i, source := range []string{"upstream", "downstream"} {
+		id := uint(9100 + i)
+		var rows []storage.HealthObservation
+		for n, name := range []string{"failure", "one", "two", "three", "four", "ignored"} {
+			at := start.Add(time.Duration(n) * time.Second)
+			row := storage.HealthObservation{TargetID: id, Source: source, SourceRecordID: name, StartedAt: at, CollectedAt: at, Success: n > 0 && n < 5}
+			if source == "upstream" {
+				row.MatchConfidence = "active_probe"
+				if n == 0 {
+					row.StartedAt = start.Add(-time.Second)
+				}
+			}
+			if name == "ignored" {
+				row.FailureOrigin = "unknown_outcome"
+			}
+			rows = append(rows, row)
+		}
+		_, err := repo.UpsertObservations(rows)
+		require.NoError(t, err)
+		got, err := repo.RecoveryObservations(id, start, start.Add(time.Minute), storage.DefaultHealthThresholdPolicy())
+		require.NoError(t, err)
+		require.Len(t, got, 5)
+		require.Equal(t, "failure", got[0].SourceRecordID)
+		require.Equal(t, "four", got[4].SourceRecordID)
+	}
+}
