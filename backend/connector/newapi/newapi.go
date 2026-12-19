@@ -2,6 +2,7 @@
 package newapi
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -305,71 +306,160 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 	}, nil
 }
 
+var _ connector.ProbeUsageBatchProvider = (*Client)(nil)
+
 func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
+	result := &connector.MarginUsageResult{Records: []connector.MarginUsageRecord{}}
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, func(id int64) *connector.MarginUsageResult {
+		if query.KeyID > 0 && id != query.KeyID {
+			return nil
+		}
+		return result
+	})
+	if err != nil {
+		return nil, err
+	}
+	result.QuotaPerUnit = unit
+	return result, nil
+}
+
+func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.ProbeUsageQuery) (map[int64]*connector.MarginUsageResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	results := make(map[int64]*connector.MarginUsageResult, len(query.KeyIDs))
+	for _, id := range query.KeyIDs {
+		if id > 0 && results[id] == nil {
+			results[id] = &connector.MarginUsageResult{Records: []connector.MarginUsageRecord{}, DisplayOnlyIDs: true}
+		}
+	}
+	if len(results) == 0 {
+		return results, nil
+	}
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, func(id int64) *connector.MarginUsageResult {
+		return results[id]
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, result := range results {
+		result.QuotaPerUnit = unit
+	}
+	return results, nil
+}
+
+type marginLog struct {
+	ID               int64   `json:"id"`
+	CreatedAt        int64   `json:"created_at"`
+	ModelName        string  `json:"model_name"`
+	Group            string  `json:"group"`
+	Quota            float64 `json:"quota"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	TokenID          int64   `json:"token_id"`
+	Other            string  `json:"other"`
+}
+
+// readMarginUsage 分页读取同一账号的消费日志。只为调用方选中的 Key 保留记录。
+func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
 	site := strings.TrimRight(ch.SiteURL, "/")
 	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
 	if err != nil {
-		return nil, fmt.Errorf("newapi margin status: %w", err)
+		return 0, fmt.Errorf("newapi margin status: %w", err)
 	}
 	var status struct {
 		QuotaPerUnit float64 `json:"quota_per_unit"`
 	}
 	if err := json.Unmarshal(statusBody, &status); err != nil {
-		return nil, fmt.Errorf("newapi margin status decode: %w", err)
+		return 0, fmt.Errorf("newapi margin status decode: %w", err)
 	}
 	if status.QuotaPerUnit <= 0 {
 		status.QuotaPerUnit = 500000
 	}
 
 	const pageSize = 100
-	records := make([]connector.MarginUsageRecord, 0)
+	params := url.Values{}
+	params.Set("page_size", strconv.Itoa(pageSize))
+	params.Set("type", "2")
+	params.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
+	params.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
+	total, rows := 0, 0
+	seen := make(map[[sha256.Size]byte]struct{})
 	for page := 1; ; page++ {
-		params := url.Values{}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		params.Set("p", strconv.Itoa(page))
-		params.Set("page_size", strconv.Itoa(pageSize))
-		params.Set("type", "2")
-		params.Set("start_timestamp", strconv.FormatInt(query.Start.Unix(), 10))
-		params.Set("end_timestamp", strconv.FormatInt(query.End.Unix(), 10))
 		body, err := c.getJSON(ctx, site+"/api/log/self?"+params.Encode(), session)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
 		if err != nil {
-			return nil, fmt.Errorf("newapi margin logs: %w", err)
+			return 0, fmt.Errorf("newapi margin logs: %w", err)
 		}
 		var response struct {
-			Items []struct {
-				ID               int64   `json:"id"`
-				CreatedAt        int64   `json:"created_at"`
-				ModelName        string  `json:"model_name"`
-				Group            string  `json:"group"`
-				Quota            float64 `json:"quota"`
-				PromptTokens     int64   `json:"prompt_tokens"`
-				CompletionTokens int64   `json:"completion_tokens"`
-				TokenID          int64   `json:"token_id"`
-				Other            string  `json:"other"`
-			} `json:"items"`
-			Total int `json:"total"`
+			Items    json.RawMessage `json:"items"`
+			Total    *int            `json:"total"`
+			Page     int             `json:"page"`
+			PageSize int             `json:"page_size"`
 		}
 		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, fmt.Errorf("newapi margin logs decode: %w", err)
+			return 0, fmt.Errorf("newapi margin logs decode: %w", err)
 		}
-		for _, item := range response.Items {
-			if query.KeyID > 0 && item.TokenID != query.KeyID {
+		if response.Page > 0 && response.Page != page {
+			return 0, fmt.Errorf("newapi margin logs: requested page %d, got %d", page, response.Page)
+		}
+		var items []marginLog
+		if err := json.Unmarshal(response.Items, &items); err != nil {
+			return 0, fmt.Errorf("newapi margin logs items decode: %w", err)
+		}
+		if response.Total != nil {
+			if total > 0 && *response.Total != total {
+				return 0, fmt.Errorf("newapi margin logs: total changed from %d to %d", total, *response.Total)
+			}
+			total = *response.Total
+		}
+		if len(items) == 0 {
+			if rows < total {
+				return 0, fmt.Errorf("newapi margin logs: empty page %d after %d of %d rows", page, rows, total)
+			}
+			break
+		}
+		// 上游可能忽略 p，也可能重写展示 ID。只比较整页内容，不按 ID 丢弃记录。
+		digest := sha256.Sum256(response.Items)
+		if _, duplicate := seen[digest]; duplicate {
+			return 0, fmt.Errorf("newapi margin logs: repeated page at %d", page)
+		}
+		seen[digest] = struct{}{}
+		for _, item := range items {
+			result := resultFor(item.TokenID)
+			if result == nil {
 				continue
 			}
 			var other struct {
 				CacheTokens int64 `json:"cache_tokens"`
 			}
 			_ = json.Unmarshal([]byte(item.Other), &other)
-			records = append(records, connector.MarginUsageRecord{
+			result.Records = append(result.Records, connector.MarginUsageRecord{
 				RemoteID: item.ID, CreatedAt: time.Unix(item.CreatedAt, 0), ModelName: item.ModelName,
 				GroupName: item.Group, Quota: item.Quota, PromptTokens: item.PromptTokens,
 				CompletionTokens: item.CompletionTokens, CacheTokens: other.CacheTokens,
 			})
 		}
-		if len(response.Items) == 0 || len(response.Items) < pageSize || (response.Total > 0 && page*pageSize >= response.Total) {
+		// 上游可能限制每页条数。total 包含所有 Key，必须按过滤前的实际行数累计。
+		rows += len(items)
+		if total > 0 {
+			if rows > total {
+				return 0, fmt.Errorf("newapi margin logs: received %d rows, expected %d", rows, total)
+			}
+			if rows == total {
+				break
+			}
+		} else if len(items) < cmp.Or(response.PageSize, pageSize) {
 			break
 		}
 	}
-	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: status.QuotaPerUnit}, nil
+	return status.QuotaPerUnit, ctx.Err()
 }
 
 func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) ([]connector.RateResult, error) {
