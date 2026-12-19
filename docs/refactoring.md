@@ -46,7 +46,7 @@ TEST_OPS_STANDALONE_BINARY="$out/standalone" TEST_OPS_MANAGED_BINARY="$out/manag
 
 ### 看日志消费耗时
 
-搜索 `native log feed timing`。有流量时每 30 秒汇总，异常首次报告后限频。耗时在各阶段返回时记录，仍在阻塞的调用需结合宿主待确认事件数和最早未确认时间排查。
+在 Worker 的应用日志中搜索 `native log feed timing`。这类记录遵循 Worker 的日志级别和输出格式。有流量时每 30 秒汇总，异常首次报告后限频。耗时在各阶段返回时记录，仍在阻塞的调用需结合宿主待确认事件数和最早未确认时间排查。
 
 - 先看 `more_pages`、`latest_page_more` 和 `oldest_log_age_at_snapshot_seconds`。日志年龄包含请求自身的时间，不能直接当成队列等待时间。`received_items` 和 `acked_items` 是窗口内的处理量，重放会重复接收。
 - 对比 `read`、`save`、`ingest`、`ack`、`mark_drained`、`prune` 的次数、失败、超时、累计和最长耗时。空页长轮询单列为 `empty_poll`。错误后的暂停单列为 `retry_wait`。
@@ -82,16 +82,21 @@ go test -race -count=1 ./backend/health -run '^Test(PassiveIngestionContinuesDur
 
 ### 验证最近观测查询
 
-仅对专用的空数据库 `health_ops_test` 设置测试环境变量。MySQL 查询对照测试会创建并清理自己的观测表，应先单独运行，然后再运行跨库回归。使用同一连接的 `Handler_read_*` 增量对比读操作次数，耗时仅供参考。
+仅使用一次性空库。MySQL 查询对照测试使用 `TEST_HEALTH_LATEST_MYSQL_DSN`，数据库名限定为 `health_latest_test`。跨库回归使用 `TEST_HEALTH_MYSQL_DSN` 和 `TEST_HEALTH_POSTGRES_DSN`，数据库名均限定为 `health_ops_test`。两个 MySQL 连接都需启用 `parseTime=true`。各测试会自行建表并清理，可跨包并行运行。使用同一连接的 `Handler_read_*` 增量对比读操作次数，耗时仅供参考。
 
 ```bash
-# 配置 TEST_HEALTH_MYSQL_DSN 后执行，连接需启用 parseTime。
+# 配置 TEST_HEALTH_LATEST_MYSQL_DSN 后执行，确认测试没有跳过。
 go test -count=1 -v -run '^TestHealthLatestObservationTimesMySQL$' ./backend/storage
 # 配置 TEST_HEALTH_MYSQL_DSN 和 TEST_HEALTH_POSTGRES_DSN，确认三个子测试实际执行。
 go test -count=1 -v -run '^TestPassiveHealthDatabaseMatrix$' ./backend/health
 go test -race -count=1 ./backend/runtimeconfig ./backend/scheduler ./backend/config ./backend/api
 go test -race -count=1 -run '^Test(ProbeBudget.*|PassiveIngestionContinuesDuringProbe.*)$' ./backend/health
 ```
+
+### 跨轮次探测与取消
+
+- 计算提前探测时间时，上轮尚未返回的调用仍占名额。当前轮已有执行中的探测且有其他组排队时，上轮释放的空位可用于唤醒派发。若全部名额由旧轮占用且本轮尚未启动任何组，直接推迟到下轮。
+- 新鲜度查询继承本轮采集上下文，取消后不继续查询下一批。已完成尝试的费用记录仍按原规则保留。
 
 ## 后续批次的并行边界
 
