@@ -20,7 +20,10 @@ func (s *scriptedTemporaryRatios) EvaluateTemporaryGroupRatios(context.Context) 
 
 type recordingPublisher struct{ events []eventbus.Event }
 
-func (p *recordingPublisher) Publish(_ context.Context, event eventbus.Event) error {
+func (p *recordingPublisher) Publish(ctx context.Context, event eventbus.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.events = append(p.events, event)
 	return nil
 }
@@ -31,7 +34,7 @@ func TestTemporaryGroupRatiosPublishesRecoveryOnly(t *testing.T) {
 	s := &Scheduler{ctx: context.Background(), log: slog.New(slog.NewTextHandler(io.Discard, nil)), temporaryRatios: &scriptedTemporaryRatios{results: []error{nil, nil, failure, failure, nil, nil}}}
 	s.SetEventPublisher(publisher)
 	for range 6 {
-		s.runTemporaryGroupRatios()
+		s.runTemporaryGroupRatios(s.ctx)
 	}
 	var types []string
 	for _, event := range publisher.events {

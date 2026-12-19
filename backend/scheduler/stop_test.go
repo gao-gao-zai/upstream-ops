@@ -4,16 +4,15 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/stretchr/testify/require"
 )
 
-// stuckHealthService mimics a health collection looping over unreachable
-// upstreams: Collect blocks until its context ends, or until release when
-// ignoreCancel is set.
 type stuckHealthService struct {
 	blockingHealthService
 	ignoreCancel bool
@@ -28,85 +27,86 @@ func (s *stuckHealthService) Collect(ctx context.Context) error {
 	}
 	<-ctx.Done()
 	s.ctxErr <- ctx.Err()
+	// Wait for the test to release this callback after cancellation.
+	<-s.release
 	return ctx.Err()
 }
 
-func newStopTestScheduler(t *testing.T, health healthService, grace, cancelWait time.Duration) *Scheduler {
-	t.Helper()
-	s := New(
-		config.SchedulerConfig{},
+func newSchedulerForTest(cfg config.SchedulerConfig, health healthService) *Scheduler {
+	return New(
+		cfg,
 		nil, nil, nil, nil, nil, nil, nil, config.ProxyConfig{},
 		nil, health, nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
-	s.stopGrace = grace
-	s.stopCancelWait = cancelWait
-	_, err := s.cron.AddFunc("@every 1s", s.runHealthCollect)
-	require.NoError(t, err)
-	s.cron.Start()
-	return s
 }
 
-func waitStarted(t *testing.T, started <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "job did not start")
-	}
-}
+func TestStopCancelsAndWaitsForRunningJobAfterGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		health := &stuckHealthService{
+			blockingHealthService: blockingHealthService{started: make(chan struct{}), release: make(chan struct{})},
+			ctxErr:                make(chan error, 1),
+		}
+		s := newSchedulerForTest(config.SchedulerConfig{HealthCollectCron: "@every 1s"}, health)
+		publisher := &recordingPublisher{}
+		s.SetEventPublisher(publisher)
+		require.NoError(t, s.Start())
+		defer s.Stop()
+		releaseJob := sync.OnceFunc(func() { close(health.release) })
+		defer releaseJob()
+		<-health.started
 
-func TestStopCancelsRunningJobAfterGrace(t *testing.T) {
-	health := &stuckHealthService{
-		blockingHealthService: blockingHealthService{started: make(chan struct{})},
-		ctxErr:                make(chan error, 1),
-	}
-	s := newStopTestScheduler(t, health, 50*time.Millisecond, 5*time.Second)
-	waitStarted(t, health.started)
+		start := time.Now()
+		stopped := make(chan struct{})
+		go func() {
+			s.Stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		require.NoError(t, s.ctx.Err(), "in-flight jobs keep their context during the grace period")
+		require.ErrorContains(t, s.Start(), "stopped")
 
-	begin := time.Now()
-	s.Stop()
-	require.Less(t, time.Since(begin), 2*time.Second, "running job should be cancelled")
-	select {
-	case err := <-health.ctxErr:
-		require.ErrorIs(t, err, context.Canceled)
-	default:
-		require.FailNow(t, "job did not observe cancellation before Stop returned")
-	}
+		require.ErrorIs(t, <-health.ctxErr, context.Canceled)
+		require.Equal(t, defaultStopGrace, time.Since(start))
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while the cancelled job was still running")
+		default:
+		}
+		releaseJob()
+		<-stopped
+		require.Empty(t, publisher.events, "shutdown cancellation is not a scheduler failure or completion")
+	})
 }
 
 func TestStopAbandonsJobThatIgnoresCancellation(t *testing.T) {
-	health := &stuckHealthService{
-		blockingHealthService: blockingHealthService{started: make(chan struct{}), release: make(chan struct{})},
-		ignoreCancel:          true,
-	}
-	defer close(health.release)
-	s := newStopTestScheduler(t, health, 50*time.Millisecond, 100*time.Millisecond)
-	waitStarted(t, health.started)
+	synctest.Test(t, func(t *testing.T) {
+		health := &stuckHealthService{
+			blockingHealthService: blockingHealthService{started: make(chan struct{}), release: make(chan struct{})},
+			ignoreCancel:          true,
+		}
+		defer close(health.release)
+		s := newSchedulerForTest(config.SchedulerConfig{HealthCollectCron: "@every 1s"}, health)
+		require.NoError(t, s.Start())
+		<-health.started
 
-	stopped := make(chan struct{})
-	go func() {
+		start := time.Now()
 		s.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(2 * time.Second):
-		require.FailNow(t, "Stop blocked on a job that ignores cancellation")
-	}
+		require.Equal(t, defaultStopGrace+defaultStopCancelWait, time.Since(start))
+		require.ErrorIs(t, s.ctx.Err(), context.Canceled)
+	})
 }
 
-func TestStopIsIdempotentWithoutRunningJobs(t *testing.T) {
-	s := New(
-		config.SchedulerConfig{},
-		nil, nil, nil, nil, nil, nil, nil, config.ProxyConfig{},
-		nil, nil, nil,
-		slog.New(slog.NewTextHandler(io.Discard, nil)),
-	)
-	require.NoError(t, s.Start())
-	begin := time.Now()
-	s.Stop()
-	s.Stop()
-	require.Less(t, time.Since(begin), time.Second)
-	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
+func TestStopIsIdempotentWithAndWithoutStart(t *testing.T) {
+	for _, start := range []bool{true, false} {
+		s := newSchedulerForTest(config.SchedulerConfig{}, nil)
+		if start {
+			require.NoError(t, s.Start())
+		}
+		s.Stop()
+		s.Stop()
+		require.ErrorIs(t, s.ctx.Err(), context.Canceled)
+		require.ErrorContains(t, s.Start(), "stopped")
+	}
 }

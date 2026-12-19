@@ -3,6 +3,8 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -27,30 +29,29 @@ const (
 )
 
 type Scheduler struct {
-	cfg                   config.SchedulerConfig
-	log                   *slog.Logger
-	cron                  *cron.Cron
-	monitor               *monitor.Service
-	monLogs               *storage.MonitorLogs
-	rates                 *storage.Rates
-	notifies              *storage.Notifications
-	announcements         *storage.UpstreamAnnouncements
-	captchas              *storage.Captchas
-	cipher                *crypto.Cipher
-	proxy                 config.ProxyConfig
-	margin                marginService
-	health                healthService
-	strategy              strategyService
-	temporaryRatios       temporaryGroupRatioService
-	events                eventbus.Publisher
-	eventRecords          *storage.Events
-	healthRunning         atomic.Bool
-	probeUsageRunning     atomic.Bool
-	temporaryRatioRunning atomic.Bool
-	// temporaryRatioOutcome is 0 before the first run, then 1 after a failure
-	// and 2 after a success. The job runs every few seconds, so only a success
-	// that follows a failure (or the first one) is published.
-	temporaryRatioOutcome atomic.Int32
+	mu      sync.RWMutex
+	cron    *cron.Cron
+	stopped bool
+
+	cfg             config.SchedulerConfig
+	log             *slog.Logger
+	monitor         *monitor.Service
+	monLogs         *storage.MonitorLogs
+	rates           *storage.Rates
+	notifies        *storage.Notifications
+	announcements   *storage.UpstreamAnnouncements
+	captchas        *storage.Captchas
+	cipher          *crypto.Cipher
+	proxy           config.ProxyConfig
+	margin          marginService
+	health          healthService
+	strategy        strategyService
+	temporaryRatios temporaryGroupRatioService
+	events          eventbus.Publisher
+	eventRecords    *storage.Events
+	// The temporary ratio job skips overlapping runs. Publish only the first
+	// success and successes that follow a failure.
+	temporaryRatioSucceeded bool
 
 	// ctx is the parent of every job context; Stop cancels it.
 	ctx            context.Context
@@ -61,22 +62,33 @@ type Scheduler struct {
 }
 
 func (s *Scheduler) SetEventPublisher(p eventbus.Publisher) {
-	if p == nil {
-		s.events = eventbus.NopPublisher{}
-		return
-	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.events = p
 }
 
 func (s *Scheduler) SetEventStore(store *storage.Events) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.eventRecords = store
 }
 
 func (s *Scheduler) publish(ctx context.Context, event eventbus.Event) {
-	if s.events == nil {
+	if s.ctx.Err() != nil {
 		return
 	}
-	_ = s.events.Publish(ctx, event)
+	s.mu.RLock()
+	publisher := s.events
+	s.mu.RUnlock()
+	if publisher == nil {
+		return
+	}
+	// Report deadline failures using the scheduler context so a
+	// context-aware publisher can still deliver them.
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		ctx = s.ctx
+	}
+	_ = publisher.Publish(ctx, event)
 }
 
 type marginService interface {
@@ -125,7 +137,6 @@ func New(
 		stopCancelWait: defaultStopCancelWait,
 		cfg:            cfg,
 		log:            log,
-		cron:           cron.New(cron.WithSeconds()),
 		monitor:        m,
 		monLogs:        monLogs,
 		rates:          rates,
@@ -141,61 +152,56 @@ func New(
 }
 
 func (s *Scheduler) SetTemporaryGroupRatioService(service temporaryGroupRatioService) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.temporaryRatios = service
 }
 
+type scheduledJob struct {
+	name        string
+	spec        string
+	enabled     bool
+	timeout     time.Duration
+	skipOverlap bool
+	run         func(context.Context)
+}
+
+// Start registers all enabled jobs before starting cron. Concurrent starts on
+// the same scheduler share one registration. Create a new scheduler after Stop.
 func (s *Scheduler) Start() error {
-	if s.temporaryRatios != nil {
-		if _, err := s.cron.AddFunc("@every 30s", s.runTemporaryGroupRatios); err != nil {
-			return err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return errors.New("scheduler is stopped")
+	}
+	if s.cron != nil {
+		return nil
+	}
+
+	jobs := []scheduledJob{
+		{name: "temporary_group_ratios", spec: "@every 30s", enabled: s.temporaryRatios != nil, timeout: 25 * time.Second, skipOverlap: true, run: s.runTemporaryGroupRatios},
+		{name: "balance", spec: s.cfg.BalanceCron, enabled: true, timeout: 5 * time.Minute, run: s.runBalance},
+		{name: "rates", spec: s.cfg.RateCron, enabled: true, timeout: 5 * time.Minute, run: s.runRates},
+		{name: "health_collect", spec: s.cfg.HealthCollectCron, enabled: s.health != nil, skipOverlap: true, run: s.runHealthCollect},
+		{name: "health_probe_usage_collect", spec: s.cfg.HealthProbeUsageCron, enabled: s.health != nil, timeout: 10 * time.Minute, skipOverlap: true, run: s.runHealthProbeUsageCollect},
+		{name: "margin_collect", spec: s.cfg.MarginCollectCron, enabled: s.margin != nil, timeout: 10 * time.Minute, run: s.runMarginCollect},
+		{name: "margin_settle", spec: s.cfg.MarginSettleCron, enabled: s.margin != nil, timeout: 10 * time.Minute, run: s.runMarginSettle},
+		{name: "margin_reconcile", spec: s.cfg.MarginReconcileCron, enabled: s.margin != nil, timeout: 20 * time.Minute, run: s.runMarginReconcile},
+		{name: "strategy", spec: s.cfg.StrategyCron, enabled: s.strategy != nil, timeout: 5 * time.Minute, run: s.runStrategy},
+		{name: "retention", spec: s.cfg.Retention.Cron, enabled: s.hasRetention(), run: s.runRetention},
+	}
+
+	engine := cron.New(cron.WithSeconds())
+	for _, job := range jobs {
+		if !job.enabled || job.spec == "" {
+			continue
+		}
+		if _, err := engine.AddFunc(job.spec, s.wrapJob(job)); err != nil {
+			return fmt.Errorf("register scheduler job %s: %w", job.name, err)
 		}
 	}
-	if s.cfg.BalanceCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.BalanceCron, s.runBalance); err != nil {
-			return err
-		}
-	}
-	if s.cfg.RateCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.RateCron, s.runRates); err != nil {
-			return err
-		}
-	}
-	if s.health != nil && s.cfg.HealthCollectCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.HealthCollectCron, s.runHealthCollect); err != nil {
-			return err
-		}
-	}
-	if s.health != nil && s.cfg.HealthProbeUsageCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.HealthProbeUsageCron, s.runHealthProbeUsageCollect); err != nil {
-			return err
-		}
-	}
-	if s.margin != nil && s.cfg.MarginCollectCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.MarginCollectCron, s.runMarginCollect); err != nil {
-			return err
-		}
-	}
-	if s.margin != nil && s.cfg.MarginSettleCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.MarginSettleCron, s.runMarginSettle); err != nil {
-			return err
-		}
-	}
-	if s.margin != nil && s.cfg.MarginReconcileCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.MarginReconcileCron, s.runMarginReconcile); err != nil {
-			return err
-		}
-	}
-	if s.strategy != nil && s.cfg.StrategyCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.StrategyCron, s.runStrategy); err != nil {
-			return err
-		}
-	}
-	if s.cfg.Retention.Cron != "" && s.hasRetention() {
-		if _, err := s.cron.AddFunc(s.cfg.Retention.Cron, s.runRetention); err != nil {
-			return err
-		}
-	}
-	s.cron.Start()
+	s.cron = engine
+	engine.Start()
 	s.log.Info(
 		"scheduler started",
 		"balanceCron", s.cfg.BalanceCron,
@@ -211,24 +217,53 @@ func (s *Scheduler) Start() error {
 	return nil
 }
 
-func (s *Scheduler) runTemporaryGroupRatios() {
-	if !s.temporaryRatioRunning.CompareAndSwap(false, true) {
+// wrapJob keeps the overlap guard until the callback returns, even if its
+// deadline has already passed.
+func (s *Scheduler) wrapJob(job scheduledJob) func() {
+	var running atomic.Bool
+	return func() {
+		if job.skipOverlap {
+			if !running.CompareAndSwap(false, true) {
+				s.log.Debug("scheduler job skipped because previous run is still active", "job", job.name)
+				return
+			}
+			defer running.Store(false)
+		}
+
+		s.mu.RLock()
+		stopped := s.stopped
+		s.mu.RUnlock()
+		if stopped {
+			return
+		}
+		ctx := s.ctx
+		if job.timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, job.timeout)
+			defer cancel()
+		}
+		job.run(ctx)
+	}
+}
+
+func (s *Scheduler) runTemporaryGroupRatios(ctx context.Context) {
+	s.mu.RLock()
+	service := s.temporaryRatios
+	s.mu.RUnlock()
+	if service == nil {
 		return
 	}
-	defer s.temporaryRatioRunning.Store(false)
-
-	ctx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
-	defer cancel()
-	if err := s.temporaryRatios.EvaluateTemporaryGroupRatios(ctx); err != nil {
+	if err := jobError(ctx, service.EvaluateTemporaryGroupRatios(ctx)); err != nil {
 		if s.interrupted("temporary_group_ratios", err) {
 			return
 		}
 		s.log.Warn("temporary group ratio evaluation failed", "err", err)
-		s.temporaryRatioOutcome.Store(1)
+		s.temporaryRatioSucceeded = false
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "临时分组倍率检查失败", Data: map[string]any{"job": "temporary_group_ratios", "error": err.Error()}})
 		return
 	}
-	if s.temporaryRatioOutcome.Swap(2) != 2 {
+	if !s.temporaryRatioSucceeded {
+		s.temporaryRatioSucceeded = true
 		s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "临时分组倍率检查完成", Data: map[string]any{"job": "temporary_group_ratios"}})
 	}
 }
@@ -237,12 +272,20 @@ func (s *Scheduler) runTemporaryGroupRatios() {
 // running after the grace period have their context cancelled; if they ignore
 // cancellation Stop returns anyway so process shutdown cannot hang on them.
 func (s *Scheduler) Stop() {
-	if s.cron == nil {
-		return
-	}
 	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopped = true
+		engine := s.cron
+		s.mu.Unlock()
+
+		if s.cancel == nil {
+			return
+		}
 		defer s.cancel()
-		done := s.cron.Stop().Done()
+		if engine == nil {
+			return
+		}
+		done := engine.Stop().Done()
 		grace := time.NewTimer(s.stopGrace)
 		defer grace.Stop()
 		select {
@@ -273,36 +316,49 @@ func (s *Scheduler) interrupted(job string, err error) bool {
 	return true
 }
 
-func (s *Scheduler) runBalance() {
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
-	defer cancel()
+// A service that returns nil after its deadline still timed out.
+func jobError(ctx context.Context, err error) error {
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s *Scheduler) runBalance(ctx context.Context) {
 	started := time.Now()
 	s.monitor.ScanAllBalancesWithConcurrency(ctx, s.cfg.Concurrency)
-	if s.captchas != nil && s.cipher != nil {
+	if ctx.Err() == nil && s.captchas != nil && s.cipher != nil {
 		if _, err := captcha.RefreshAllBalancesWithProxy(ctx, s.captchas, s.cipher, s.log, s.proxy); err != nil {
 			s.log.Warn("refresh captcha balances failed", "err", err)
 		}
 	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "余额监控任务完成", Data: map[string]any{"job": "balance", "duration_ms": time.Since(started).Milliseconds()}})
+	s.publishScanResult(ctx, "balance", "余额监控任务完成", "余额监控任务失败", started)
 }
 
-func (s *Scheduler) runRates() {
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
-	defer cancel()
+func (s *Scheduler) runRates(ctx context.Context) {
 	started := time.Now()
 	s.monitor.ScanAllRatesWithConcurrency(ctx, s.cfg.Concurrency)
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "倍率监控任务完成", Data: map[string]any{"job": "rates", "duration_ms": time.Since(started).Milliseconds()}})
+	s.publishScanResult(ctx, "rates", "倍率监控任务完成", "倍率监控任务失败", started)
 }
 
-func (s *Scheduler) runHealthCollect() {
-	if !s.healthRunning.CompareAndSwap(false, true) {
-		s.log.Debug("health collect skipped because previous run is still active")
+// The monitor scans report individual channel errors themselves. Their
+// scheduler event also records when the scan ran past its deadline.
+func (s *Scheduler) publishScanResult(ctx context.Context, job, success, failure string, started time.Time) {
+	data := map[string]any{"job": job, "duration_ms": time.Since(started).Milliseconds()}
+	if err := ctx.Err(); err != nil {
+		if s.interrupted(job, err) {
+			return
+		}
+		s.log.Warn("scheduler scan did not complete", "job", job, "err", err)
+		data["error"] = err.Error()
+		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: failure, Data: data})
 		return
 	}
-	defer s.healthRunning.Store(false)
+	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: success, Data: data})
+}
 
-	ctx := s.ctx
-	if err := s.health.Collect(ctx); err != nil {
+func (s *Scheduler) runHealthCollect(ctx context.Context) {
+	if err := jobError(ctx, s.health.Collect(ctx)); err != nil {
 		if s.interrupted("health_collect", err) {
 			return
 		}
@@ -313,16 +369,8 @@ func (s *Scheduler) runHealthCollect() {
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "渠道健康采集任务完成", Data: map[string]any{"job": "health_collect"}})
 }
 
-func (s *Scheduler) runHealthProbeUsageCollect() {
-	if !s.probeUsageRunning.CompareAndSwap(false, true) {
-		s.log.Debug("health probe usage collect skipped because previous run is still active")
-		return
-	}
-	defer s.probeUsageRunning.Store(false)
-
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
-	defer cancel()
-	if err := s.health.CollectProbeUsage(ctx); err != nil {
+func (s *Scheduler) runHealthProbeUsageCollect(ctx context.Context) {
+	if err := jobError(ctx, s.health.CollectProbeUsage(ctx)); err != nil {
 		if s.interrupted("health_probe_usage_collect", err) {
 			return
 		}
@@ -333,10 +381,8 @@ func (s *Scheduler) runHealthProbeUsageCollect() {
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "探测消费采集任务完成", Data: map[string]any{"job": "health_probe_usage_collect"}})
 }
 
-func (s *Scheduler) runMarginCollect() {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
-	defer cancel()
-	if err := s.margin.Collect(ctx); err != nil {
+func (s *Scheduler) runMarginCollect(ctx context.Context) {
+	if err := jobError(ctx, s.margin.Collect(ctx)); err != nil {
 		if s.interrupted("margin_collect", err) {
 			return
 		}
@@ -347,11 +393,9 @@ func (s *Scheduler) runMarginCollect() {
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润采集任务完成", Data: map[string]any{"job": "margin_collect"}})
 }
 
-func (s *Scheduler) runMarginSettle() {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Minute)
-	defer cancel()
+func (s *Scheduler) runMarginSettle(ctx context.Context) {
 	end := time.Now().Truncate(time.Hour)
-	if err := s.margin.Settle(ctx, end.Add(-time.Hour), end, false); err != nil {
+	if err := jobError(ctx, s.margin.Settle(ctx, end.Add(-time.Hour), end, false)); err != nil {
 		if s.interrupted("margin_settle", err) {
 			return
 		}
@@ -362,10 +406,8 @@ func (s *Scheduler) runMarginSettle() {
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润结算任务完成", Data: map[string]any{"job": "margin_settle"}})
 }
 
-func (s *Scheduler) runStrategy() {
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Minute)
-	defer cancel()
-	if err := s.strategy.EvaluateScheduled(ctx); err != nil {
+func (s *Scheduler) runStrategy(ctx context.Context) {
+	if err := jobError(ctx, s.strategy.EvaluateScheduled(ctx)); err != nil {
 		if s.interrupted("strategy", err) {
 			return
 		}
@@ -376,10 +418,8 @@ func (s *Scheduler) runStrategy() {
 	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "策略评估任务完成", Data: map[string]any{"job": "strategy"}})
 }
 
-func (s *Scheduler) runMarginReconcile() {
-	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Minute)
-	defer cancel()
-	if err := s.margin.Reconcile(ctx); err != nil {
+func (s *Scheduler) runMarginReconcile(ctx context.Context) {
+	if err := jobError(ctx, s.margin.Reconcile(ctx)); err != nil {
 		if s.interrupted("margin_reconcile", err) {
 			return
 		}
@@ -402,11 +442,12 @@ func (s *Scheduler) hasRetention() bool {
 }
 
 // runRetention 按配置删除过期历史。任一表失败不影响其它，全部错误写日志。
-func (s *Scheduler) runRetention() {
+func (s *Scheduler) runRetention(ctx context.Context) {
 	r := s.cfg.Retention
 	now := time.Now()
+	active := func(days int) bool { return days > 0 && ctx.Err() == nil }
 
-	if r.MonitorLogsDays > 0 {
+	if active(r.MonitorLogsDays) {
 		cutoff := now.AddDate(0, 0, -r.MonitorLogsDays)
 		n, err := s.monLogs.DeleteBefore(cutoff)
 		if err != nil {
@@ -416,7 +457,7 @@ func (s *Scheduler) runRetention() {
 		}
 	}
 
-	if r.BalanceSnapshotsDays > 0 {
+	if active(r.BalanceSnapshotsDays) {
 		cutoff := now.AddDate(0, 0, -r.BalanceSnapshotsDays)
 		n, err := s.rates.DeleteBalanceSnapshotsBefore(cutoff)
 		if err != nil {
@@ -425,6 +466,9 @@ func (s *Scheduler) runRetention() {
 			s.log.Info("retention balance_snapshots deleted", "rows", n, "before", cutoff)
 		}
 
+		if ctx.Err() != nil {
+			return
+		}
 		n, err = s.rates.DeleteCostSnapshotsBefore(cutoff)
 		if err != nil {
 			s.log.Warn("retention cost_snapshots failed", "err", err)
@@ -433,7 +477,7 @@ func (s *Scheduler) runRetention() {
 		}
 	}
 
-	if r.NotificationLogsDays > 0 {
+	if active(r.NotificationLogsDays) {
 		cutoff := now.AddDate(0, 0, -r.NotificationLogsDays)
 		n, err := s.notifies.DeleteLogsBefore(cutoff)
 		if err != nil {
@@ -442,10 +486,13 @@ func (s *Scheduler) runRetention() {
 			s.log.Info("retention notification_logs deleted", "rows", n, "before", cutoff)
 		}
 	}
-	if r.EventLogsDays > 0 {
+	if active(r.EventLogsDays) {
 		cutoff := now.AddDate(0, 0, -r.EventLogsDays)
-		if s.eventRecords != nil {
-			n, err := s.eventRecords.DeleteBefore(cutoff)
+		s.mu.RLock()
+		eventRecords := s.eventRecords
+		s.mu.RUnlock()
+		if eventRecords != nil {
+			n, err := eventRecords.DeleteBefore(cutoff)
 			if err != nil {
 				s.log.Warn("retention event_logs failed", "err", err)
 			} else if n > 0 {
@@ -454,7 +501,7 @@ func (s *Scheduler) runRetention() {
 		}
 	}
 
-	if r.AnnouncementsDays > 0 && s.announcements != nil {
+	if active(r.AnnouncementsDays) && s.announcements != nil {
 		cutoff := now.AddDate(0, 0, -r.AnnouncementsDays)
 		n, err := s.announcements.DeleteBefore(cutoff)
 		if err != nil {
@@ -463,16 +510,19 @@ func (s *Scheduler) runRetention() {
 			s.log.Info("retention announcements deleted", "rows", n, "before", cutoff)
 		}
 	}
-	if r.MarginFactsDays > 0 && s.margin != nil {
+	if active(r.MarginFactsDays) && s.margin != nil {
 		cutoff := now.AddDate(0, 0, -r.MarginFactsDays)
 		if _, err := s.margin.DeleteFactsBefore(cutoff); err != nil {
 			s.log.Warn("retention margin_facts failed", "err", err)
 		}
 	}
-	if r.HealthObservationsDays > 0 && s.health != nil {
+	if active(r.HealthObservationsDays) && s.health != nil {
 		cutoff := now.AddDate(0, 0, -r.HealthObservationsDays)
 		if _, err := s.health.DeleteObservationsBefore(cutoff); err != nil {
 			s.log.Warn("retention health observations failed", "err", err)
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		if _, err := s.health.DeleteProbeUsageBefore(cutoff); err != nil {
 			s.log.Warn("retention health probe usage failed", "err", err)
