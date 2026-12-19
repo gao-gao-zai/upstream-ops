@@ -484,23 +484,38 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 	for _, update := range updates {
 		updatesByID[update.ID] = update
 	}
-	maxWindow := max(int(healthEvidenceWindow(settings.Thresholds)/time.Second), passiveGraceSeconds)
-	for _, target := range targets {
-		policy := settings.Thresholds
+	// Resolve proposed policies before any bounded history reads. The failure
+	// limit, streak length and ignored outcomes all affect which rows survive.
+	maxWindow := healthEvidenceWindow(settings.Thresholds)
+	for i := range targets {
+		target := &targets[i]
 		if update, ok := updatesByID[target.ID]; ok {
-			if update.ThresholdOverrides != nil {
-				policy = *update.ThresholdOverrides
+			target.Enabled = update.Enabled
+			target.ProbePlanID, target.AutoBackfillEnabled = update.ProbePlanID, update.AutoBackfillEnabled
+			target.ThresholdOverrides = update.ThresholdOverrides
+			target.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
+			if target.ThresholdOverrides == nil {
+				target.ThresholdOverrides = storage.HealthThresholdPolicyOverrideFromLegacy(storage.HealthTarget{
+					StaleAfterSecondsOverride:    update.Overrides.StaleAfterSeconds,
+					AvailabilityDegradedOverride: update.Overrides.AvailabilityDegraded,
+					AvailabilityOpenOverride:     update.Overrides.AvailabilityOpen,
+					TTFTDegradedMSOverride:       update.Overrides.TTFTDegradedMS,
+				}, settings.Thresholds)
 			}
-		} else if target.ThresholdOverrides != nil {
-			policy = *target.ThresholdOverrides
 		}
-		window := int(healthEvidenceWindow(policy) / time.Second)
-		if window > maxWindow {
-			maxWindow = window
+		target.EffectiveThresholds = settings.Thresholds
+		if target.ThresholdOverrides != nil {
+			target.EffectiveThresholds = *target.ThresholdOverrides
 		}
+		storage.NormalizeHealthThresholdPolicy(&target.EffectiveThresholds)
+		window := healthEvidenceWindow(target.EffectiveThresholds)
+		if target.ProbePlanID == nil && !target.AutoBackfillEnabled && target.EffectiveThresholds.Unknown.StaleAfterSeconds == 300 {
+			window = max(window, passiveGraceSeconds*time.Second)
+		}
+		maxWindow = max(maxWindow, window)
 	}
-	now := time.Now()
-	queryStart := now.Add(-time.Duration(maxWindow) * time.Second)
+	now := s.now()
+	queryStart := now.Add(-maxWindow - s.activeProbeTimeout(settings))
 	snapshotList, err := s.repo.ListSnapshots()
 	if err != nil {
 		return nil, err
@@ -525,24 +540,10 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 		return nil, err
 	}
 	result := &ThresholdPreview{}
-	for _, current := range targets {
-		proposed := current
-		policy := settings.Thresholds
-		if update, ok := updatesByID[current.ID]; ok {
-			proposed.Enabled = update.Enabled
-			proposed.ProbePlanID, proposed.AutoBackfillEnabled = update.ProbePlanID, update.AutoBackfillEnabled
-			proposed.ThresholdOverrides = update.ThresholdOverrides
-			proposed.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
-			if update.ThresholdOverrides != nil {
-				policy = *update.ThresholdOverrides
-			}
-		} else if current.ThresholdOverrides != nil {
-			policy = *current.ThresholdOverrides
-		}
-		storage.NormalizeHealthThresholdPolicy(&policy)
-		proposed.EffectiveThresholds = policy
+	for _, proposed := range targets {
+		policy := proposed.EffectiveThresholds
 		start := now.Add(-time.Duration(policy.EvaluationWindowSeconds) * time.Second)
-		previous := previousByTarget[current.ID]
+		previous := previousByTarget[proposed.ID]
 		before := storage.HealthStateUnknown
 		if previous != nil {
 			before = previous.State
@@ -554,7 +555,7 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 			}
 			previous = &copy
 		}
-		after, _ := evaluateTargetWithEvidence(proposed, byTarget[current.ID], previous, start, now, policy, enabledPlans.active(proposed))
+		after, _ := evaluateTargetWithEvidence(proposed, byTarget[proposed.ID], previous, start, now, policy, enabledPlans.active(proposed))
 		if after.State != before {
 			result.Changed++
 		}
@@ -576,7 +577,7 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 			result.Unknown++
 		}
 		result.Items = append(result.Items, ThresholdPreviewItem{
-			TargetID: current.ID, ChannelID: current.DownstreamChannelID, Name: current.Name,
+			TargetID: proposed.ID, ChannelID: proposed.DownstreamChannelID, Name: proposed.Name,
 			BeforeState: before, AfterState: after.State, PendingState: after.PendingState, Reason: after.Reason,
 		})
 	}
