@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -340,6 +342,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		return nil, err
 	}
 	previousProbeIdentity := storage.ProbeAccountVersion(c)
+	previousSite, previousUsername := strings.TrimRight(c.SiteURL, "/"), c.Username
 	manualCredentialChanged := false
 	previousRechargeMultiplier := cloneFloat64(c.RechargeMultiplier)
 	if in.CatfkURL != nil {
@@ -430,8 +433,6 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		}
 		c.PasswordCipher = enc
 		c.CredentialMode = finalMode
-		// 凭据或模式变了，强制下次重新构造 session
-		_ = s.AuthSessions.Delete(c.ID)
 	} else if modeChanged {
 		// 理论上面已挡住，这里兜底
 		return nil, errors.New("凭据模式变更必须同时提供新凭据")
@@ -442,8 +443,16 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 			return nil, err
 		}
 		if loginExtraParams != c.LoginExtraParams {
+			// 附加表单可覆盖上游登录字段。仅 JSON 排版变化时保留原身份。
+			if finalMode == storage.CredentialModePassword && !manualCredentialChanged {
+				before, beforeErr := parseLoginExtraParams(c.LoginExtraParams)
+				after, afterErr := parseLoginExtraParams(loginExtraParams)
+				if afterErr != nil {
+					return nil, afterErr
+				}
+				manualCredentialChanged = beforeErr != nil || !maps.EqualFunc(before, after, reflect.DeepEqual)
+			}
 			c.LoginExtraParams = loginExtraParams
-			_ = s.AuthSessions.Delete(c.ID)
 		}
 	}
 
@@ -486,6 +495,12 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	}
 	if manualCredentialChanged || storage.ProbeAccountVersion(c) != previousProbeIdentity {
 		c.ProbeIdentityEpoch++
+	}
+	// 会话只按渠道 ID 缓存，切换管理站点或账号时必须先清除旧会话。
+	if manualCredentialChanged || previousUsername != c.Username || previousSite != strings.TrimRight(c.SiteURL, "/") {
+		if err := s.AuthSessions.Delete(c.ID); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.Channels.Update(c); err != nil {
 		return nil, err
@@ -920,6 +935,8 @@ func (s *Service) solveCaptcha(ctx context.Context, captchaID uint, siteKey, pag
 	})
 }
 
+var errSessionAccountChanged = errors.New("上游账号已变更，请重新获取会话")
+
 // EnsureSession 优先复用未过期的 session，否则重新登录并加密回写。
 //
 // token 模式：
@@ -940,6 +957,21 @@ func (s *Service) EnsureSession(
 	defer lock.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Resolve 发生在锁外。若排队时更换了身份，旧请求不能读取新会话或写回旧登录结果。
+	current, err := s.Channels.FindByID(c.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if storage.ProbeAccountVersion(current) != storage.ProbeAccountVersion(c) {
+		return nil, errSessionAccountChanged
+	}
+	// 同一身份的自动刷新不会推进版本，等待者使用最新凭据。
+	if c.CredentialMode == storage.CredentialModeToken && c.PasswordCipher != current.PasswordCipher {
+		c.PasswordCipher = current.PasswordCipher
 	}
 	return s.ensureSession(ctx, c, resolved, conn)
 }
@@ -1274,8 +1306,14 @@ func (s *Service) decryptSession(saved *storage.AuthSession) (*connector.AuthSes
 
 // TestLogin 手动测试登录：
 //   - password 模式：复用 login() 的完整流程（打码 → 登录 → 持久化）
-//   - token 模式：直接走 EnsureSession，等同于检查 CheckAuth 是否通过
+//   - token 模式：调用锁内的 ensureSession，等同于检查 CheckAuth 是否通过
 func (s *Service) TestLogin(ctx context.Context, channelID uint) error {
+	lock := s.sessionLock(channelID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c, err := s.Channels.FindByID(channelID)
 	if err != nil {
 		return err
@@ -1291,7 +1329,7 @@ func (s *Service) TestLogin(ctx context.Context, channelID uint) error {
 	s.applyHTTPConfig(conn)
 	applyProxy(conn, resolved)
 	if c.CredentialMode == storage.CredentialModeToken {
-		_, err = s.EnsureSession(ctx, c, resolved, conn)
+		_, err = s.ensureSession(ctx, c, resolved, conn)
 		return err
 	}
 	_, err = s.login(ctx, c, resolved, conn)
