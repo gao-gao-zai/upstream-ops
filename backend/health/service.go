@@ -336,141 +336,14 @@ func (s *Service) sharedKeyCounts(targets []storage.HealthTarget) (map[[2]int64]
 	return counts, nil
 }
 
-func (s *Service) refreshSnapshots(ctx context.Context, now time.Time, targetIDs ...uint) error {
-	s.snapshotMu.Lock()
-	defer s.snapshotMu.Unlock()
-	targets, err := s.repo.ListTargets(true)
-	if err != nil {
-		return err
-	}
-	if len(targetIDs) > 0 {
-		selected := make(map[uint]bool, len(targetIDs))
-		for _, id := range targetIDs {
-			selected[id] = true
-		}
-		filtered := make([]storage.HealthTarget, 0, len(targetIDs))
-		for _, target := range targets {
-			if selected[target.ID] {
-				filtered = append(filtered, target)
-			}
-		}
-		targets = filtered
-	}
-	settings, err := s.repo.Settings()
-	if err != nil {
-		return err
-	}
-	snapshotList, err := s.repo.ListSnapshots()
-	if err != nil {
-		return err
-	}
-	previousByTarget := make(map[uint]*storage.HealthSnapshot, len(snapshotList))
-	for index := range snapshotList {
-		previousByTarget[snapshotList[index].TargetID] = &snapshotList[index]
-	}
-	maxWindow := healthEvidenceWindow(settings.Thresholds)
-	for _, target := range targets {
-		// A passive arrival may have waited behind another refresh. Never
-		// overwrite a newer snapshot using its older captured evaluation time.
-		if previous := previousByTarget[target.ID]; previous != nil && previous.EvaluatedAt.After(now) {
-			now = previous.EvaluatedAt
-		}
-		window := healthEvidenceWindow(target.EffectiveThresholds)
-		if target.ProbePlanID == nil && !target.AutoBackfillEnabled && target.EffectiveThresholds.Unknown.StaleAfterSeconds == 300 {
-			window = max(window, passiveGraceSeconds*time.Second)
-		}
-		if window > maxWindow {
-			maxWindow = window
-		}
-	}
-	// Include probes started before the window but completed inside it.
-	queryStart := now.Add(-maxWindow - s.activeProbeTimeout(*settings))
-	observations, err := s.repo.MetricObservations(storage.SortedTargetIDs(targets), queryStart, now.Add(time.Second))
-	if err != nil {
-		return err
-	}
-	byTarget := make(map[uint][]storage.HealthObservation)
-	for _, observation := range observations {
-		byTarget[observation.TargetID] = append(byTarget[observation.TargetID], observation)
-	}
-	if err := s.supplementRecoveryHistory(targets, previousByTarget, byTarget, queryStart); err != nil {
-		return err
-	}
-	var enabledPlans probePlans
-	var planErr, gapErr error
-	for _, target := range targets {
-		if target.ProbePlanID != nil && enabledPlans == nil && planErr == nil {
-			// Recheck the current plan even when the health state is unchanged.
-			enabledPlans, planErr = s.enabledProbePlans()
-		}
-		previous := previousByTarget[target.ID]
-		if previous != nil && previous.PolicyVersion != settings.PolicyVersion && previous.PendingReason != staleRecoveryReason {
-			previous.PendingState = ""
-			previous.PendingSince = nil
-			previous.PendingReason = ""
-		}
-		window := time.Duration(target.EffectiveThresholds.EvaluationWindowSeconds) * time.Second
-		start := now.Add(-window)
-		snapshot, decisionRows := evaluateTargetWithEvidence(target, byTarget[target.ID], previous, start, now, target.EffectiveThresholds, enabledPlans.active(target))
-		snapshot.PolicyVersion = settings.PolicyVersion
-		transition, err := s.repo.SaveSnapshot(&snapshot)
-		if err != nil {
-			return err
-		}
-		if snapshot.State != storage.HealthStateUnknown || planErr == nil {
-			if err := s.checkProbeGap(ctx, target, snapshot, enabledPlans, now); err != nil {
-				gapErr = err
-			}
-		}
-		eventType := "health.channel.state_changed"
-		summary := fmt.Sprintf("%s 健康状态变为 %s", target.Name, snapshot.State)
-		if transition == nil {
-			// A retained circuit can switch from waiting for recovery to
-			// confirmed failure without a state change. Do not synthesize a
-			// state transition for strategy consumers or the history table.
-			if previous == nil || previous.State != storage.HealthStateOpen || snapshot.State != storage.HealthStateOpen ||
-				!waitingForRecovery(previous.Reason) || waitingForRecovery(snapshot.Reason) {
-				continue
-			}
-			eventType = "health.channel.fault_confirmed"
-			summary = target.Name + " 熔断期间再次确认故障"
-		}
-		data := map[string]any{"target_id": target.ID, "downstream_id": target.DownstreamID, "upstream_channel_id": target.UpstreamChannelID, "to": snapshot.State, "reason": snapshot.Reason}
-		if transition != nil {
-			data["from"] = transition.FromState
-		}
-		severity := eventbus.SeverityInfo
-		switch snapshot.State {
-		case storage.HealthStateOpen:
-			severity = eventbus.SeverityError
-		case storage.HealthStateDegraded, storage.HealthStateUnknown:
-			severity = eventbus.SeverityWarning
-		}
-		if snapshot.State == storage.HealthStateDegraded || snapshot.State == storage.HealthStateOpen {
-			data["window_sec"] = int(window / time.Second)
-			data["request_count"] = snapshot.RequestCount
-			data["failure_count"] = snapshot.FailureCount
-			if snapshot.Reason == ttftDegradation || snapshot.Reason == probeTTFTDegradation {
-				// The sparse-traffic fallback uses only its three probes.
-				stats := summarizeRelevant(decisionRows)
-				data["request_count"], data["failure_count"] = stats.RequestCount, stats.FailureCount
-				if stats.TTFTP95MS != nil {
-					data["ttft_p95_ms"] = *stats.TTFTP95MS
-				}
-				data["ttft_limit_ms"] = target.EffectiveThresholds.Degraded.TTFTEnterMS
-				data["hold_sec"] = max(minTTFTHold, target.EffectiveThresholds.Degraded.EnterForSeconds)
-				data["ttft_samples"], data["slow_samples"] = ttftCounts(decisionRows, target.EffectiveThresholds.Degraded.TTFTEnterMS)
-			}
-		}
-		s.publish(ctx, eventbus.Event{Type: eventType, Source: "health", AggregateType: "downstream_channel", AggregateID: fmt.Sprint(target.DownstreamChannelID), Severity: severity, Summary: summary, Data: data})
-	}
-	return errors.Join(planErr, gapErr)
-}
-
 type probePlans map[uint]bool
 
 func (s *Service) enabledProbePlans() (probePlans, error) {
-	plans, err := s.repo.ListProbePlans()
+	return loadEnabledProbePlans(s.repo)
+}
+
+func loadEnabledProbePlans(repo *storage.Health) (probePlans, error) {
+	plans, err := repo.ListProbePlans()
 	if err != nil {
 		return nil, err
 	}
@@ -573,6 +446,16 @@ func (s *Service) supplementRecoveryHistory(
 	byTarget map[uint][]storage.HealthObservation,
 	queryStart time.Time,
 ) error {
+	return supplementRecoveryHistory(s.repo, targets, previousByTarget, byTarget, queryStart)
+}
+
+func supplementRecoveryHistory(
+	repo *storage.Health,
+	targets []storage.HealthTarget,
+	previousByTarget map[uint]*storage.HealthSnapshot,
+	byTarget map[uint][]storage.HealthObservation,
+	queryStart time.Time,
+) error {
 	for _, target := range targets {
 		previous := RecoveryBaseline(previousByTarget[target.ID])
 		if previous == nil ||
@@ -581,7 +464,7 @@ func (s *Service) supplementRecoveryHistory(
 			continue
 		}
 		policy := target.EffectiveThresholds
-		rows, err := s.repo.RecoveryObservations(target.ID, previous.StateSince, queryStart, policy)
+		rows, err := repo.RecoveryObservations(target.ID, previous.StateSince, queryStart, policy)
 		if err != nil {
 			return err
 		}
