@@ -62,12 +62,43 @@ go test -race -count=1 ./backend/scheduler ./backend/downstream
 go test -race -count=1 ./backend/health -run '^Test(PassiveIngestionContinuesDuringProbe|CollectionInterruptedPoll|ProbeRetriesOneHealthVerdict|SharedProbeRetriesOneVerdictPerTarget)$'
 ```
 
+## 日志确认与探测消费隔离
+
+原生消费循环收到一页后，依次执行保存、健康入库、宿主 ACK 和完成标记。以前健康入库与探测消费采集共用一把锁。消费任务逐个访问供应商，在整个调用期间持锁，导致宿主仍在等待已保存那一页的确认。默认每刻钟第 17 秒发起消费采集。日志消费租约为 60 秒，过期时宿主会拒绝 ACK，消费者需要重新取页并重放。
+
+- `ingestMu` 串行化同一服务内的被动入库并保护同步时间。`probeUsageMu` 只在费用采集之间互斥。两条路径保持独立；不得提前 ACK、延长租约或清空未确认事件。
+- 离线复现用 `TestPassiveIngestionContinuesDuringProbeUsage`。阻塞用量读取后，第二次用量读取仍需排队，日志入库和快照更新应能完成。
+- 现场验证要覆盖一次完整的 `health_probe_usage_collect`。以宿主 `recorded_at` 为准分组，对已确认行统计 `acked_at - recorded_at`，未确认行单列数量和最老年龄。同时核对任务完成事件、收件箱推进、租约和缺口计数。比较前要统一数据库时区。
+
+## 第三批工作树
+
+| 分支 | 变更 | 需要覆盖的边界 |
+| --- | --- | --- |
+| `refactor/freshness-1219` | MySQL 分批按目标、来源查询最近一次有效观测，复用现有索引 | 没有上游探测、连续无效结果、旧 NULL、重复 ID 和跨批次，不缩短历史窗口 |
+| `refactor/probe-budget-1219` | 根据实际请求分组和重试预算派发探测 | 相同计划下的不同参数、跨轮在途上限、取消前已完成的尝试和费用去重 |
+| `refactor/reload-1219` | 配置热更新在任务交接前校验配置和运行条件 | 原有任务及事件发布完成、取消、忙时重试、独立草稿、旧配置保持可用 |
+
+取消探测后不再派发新组。已返回的中间尝试保留为消费证据，不参与健康失败判定。若供应商忽略取消，请求实际返回前继续占用名额，迟到结果不会由后台协程另行写库。调度热更新会等待短暂的空闲期，持续繁忙时保留原调度器并拒绝本次更新。定时器不会补跑交接瞬间错过的触发。
+
+### 验证最近观测查询
+
+仅对专用的空数据库 `health_ops_test` 设置测试环境变量。MySQL 查询对照测试会创建并清理自己的观测表，应先单独运行，然后再运行跨库回归。使用同一连接的 `Handler_read_*` 增量对比读操作次数，耗时仅供参考。
+
+```bash
+# 配置 TEST_HEALTH_MYSQL_DSN 后执行，连接需启用 parseTime。
+go test -count=1 -v -run '^TestHealthLatestObservationTimesMySQL$' ./backend/storage
+# 配置 TEST_HEALTH_MYSQL_DSN 和 TEST_HEALTH_POSTGRES_DSN，确认三个子测试实际执行。
+go test -count=1 -v -run '^TestPassiveHealthDatabaseMatrix$' ./backend/health
+go test -race -count=1 ./backend/runtimeconfig ./backend/scheduler ./backend/config ./backend/api
+go test -race -count=1 -run '^Test(ProbeBudget.*|PassiveIngestionContinuesDuringProbe.*)$' ./backend/health
+```
+
 ## 后续批次的并行边界
 
 | 顺序 | 可以同时开展的工作 | 合并前的约束 |
 | --- | --- | --- |
-| 1 | 消费慢点验证、调度热重载交接 | 根据分阶段耗时定位实际等待点，核对新旧实例交接与任务重叠 |
-| 2 | 探测计划分组及并发预算、健康读模型 | 对同一输入回放前后状态、快照及通知，检查跨渠道权限与探测消费 |
+| 1 | 费用采集的账号级请求合并 | 验证同账号不同 Key 的分页、释放边界、真实支出去重 |
+| 2 | 健康读模型、快照刷新范围 | 对同一输入回放前后状态、快照及通知，检查跨渠道权限与探测消费 |
 | 3 | 两类连接器的契约测试、渠道绑定及账号解析 | 使用离线供应商桩。核对 Key 轮换、共享及历史归属 |
 | 4 | 毛利计算基线、路由覆盖、定价约束 | 冻结同一数据快照做决策对比，保留成本下限和模型覆盖约束，不执行真实写操作 |
 | 5 | 健康设置表单、渠道配置、前端数据访问 | 固定接口契约，分别验收独立和嵌入页面、权限、语言和小屏交互 |
