@@ -22,7 +22,7 @@ func (trace *overviewTrace) Trace(_ context.Context, _ time.Time, sql func() (st
 	trace.statements = append(trace.statements, strings.ToLower(strings.TrimSpace(statement)))
 }
 
-func (trace *overviewTrace) check(t *testing.T, count, snapshots int) {
+func (trace *overviewTrace) check(t *testing.T, count, settings, snapshots int) {
 	t.Helper()
 	require.Len(t, trace.statements, count)
 	var settingsReads, snapshotReads int
@@ -35,7 +35,7 @@ func (trace *overviewTrace) check(t *testing.T, count, snapshots int) {
 			snapshotReads++
 		}
 	}
-	require.Equal(t, 1, settingsReads)
+	require.Equal(t, settings, settingsReads)
 	require.Equal(t, snapshots, snapshotReads)
 	trace.statements = nil
 }
@@ -66,7 +66,8 @@ func TestOverviewReadModelUsesOneSettingsReadAndRespectsScope(t *testing.T) {
 	scope := storage.NativeReadScope{DownstreamID: 1, GatewayIDs: []int64{10}, UpstreamIDs: []uint{7}}
 	full, err := svc.ReadScoped(scope).OverviewContext(t.Context(), start, end)
 	require.NoError(t, err)
-	trace.check(t, 7, 1)
+	// A missing settings row requires a second read to rule out migration.
+	trace.check(t, 8, 2, 1)
 	require.Len(t, full.Channels, 1)
 	channel := full.Channels[0]
 	require.Equal(t, uint(1), channel.Target.ID)
@@ -79,7 +80,7 @@ func TestOverviewReadModelUsesOneSettingsReadAndRespectsScope(t *testing.T) {
 
 	restricted, err := svc.OpsChannels(t.Context(), scope, start, end)
 	require.NoError(t, err)
-	trace.check(t, 3, 0)
+	trace.check(t, 4, 2, 0)
 	require.Len(t, restricted.Channels, 1)
 	require.Equal(t, storage.HealthStateUnknown, restricted.Channels[0].State)
 	require.Nil(t, restricted.Channels[0].ObservedAt)
@@ -89,7 +90,7 @@ func TestOverviewReadModelUsesOneSettingsReadAndRespectsScope(t *testing.T) {
 	scope.AllUpstreams = true
 	all, err := svc.OpsChannels(t.Context(), scope, start, end)
 	require.NoError(t, err)
-	trace.check(t, 4, 1)
+	trace.check(t, 5, 2, 1)
 	require.Len(t, all.Channels, 1)
 	require.Equal(t, storage.HealthStateOpen, all.Channels[0].State)
 	require.Empty(t, all.Channels[0].Reason)
@@ -102,12 +103,12 @@ func TestOverviewReadModelUsesOneSettingsReadAndRespectsScope(t *testing.T) {
 	require.NoError(t, db.Create(&storage.HealthSettings{ID: 1}).Error)
 	unscoped, err := svc.Overview(start, end)
 	require.NoError(t, err)
-	trace.check(t, 7, 1)
+	trace.check(t, 7, 1, 1)
 	require.Len(t, unscoped.Channels, 3)
 	require.Equal(t, "private", unscoped.Channels[2].Reason)
 	settings, err := svc.Settings(true)
 	require.NoError(t, err)
-	trace.check(t, 4, 0)
+	trace.check(t, 4, 1, 0)
 	require.Len(t, settings.Targets, 3)
 	require.Equal(t, settings.Defaults.Thresholds, settings.Targets[0].EffectiveThresholds)
 }

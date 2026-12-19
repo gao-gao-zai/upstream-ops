@@ -493,14 +493,6 @@ func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) (
 	if ids != nil && len(ids) == 0 {
 		return nil, nil, nil
 	}
-	// Settings and migrated overrides commit together. Reading settings first
-	// prevents applying a post-migration policy to pre-migration target rows.
-	// The migration leaves the legacy columns intact if it commits between reads.
-	settings, legacy, err := r.settingsForTargets()
-	if err != nil {
-		return nil, nil, err
-	}
-	var list []HealthTarget
 	q := r.nativeScope.targets(r.db).Limit(limit).Order("retired_at IS NOT NULL ASC").Order("name ASC")
 	if ids != nil {
 		q = q.Where("id IN ?", ids)
@@ -508,8 +500,36 @@ func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) (
 	if !includeRetired {
 		q = q.Where("retired_at IS NULL")
 	}
-	if err := q.Find(&list).Error; err != nil {
+	return r.loadTargetSelection(q)
+}
+
+func (r *Health) loadTargetSelection(q *gorm.DB) ([]HealthTarget, *HealthSettings, error) {
+	// Settings and migrated overrides commit together. Reading settings first
+	// prevents applying a post-migration policy to pre-migration target rows.
+	settings, legacy, err := r.settingsForTargets()
+	if err != nil {
 		return nil, nil, err
+	}
+	var list []HealthTarget
+	query := q.Session(&gorm.Session{})
+	if err := query.Find(&list).Error; err != nil {
+		return nil, nil, err
+	}
+	if legacy {
+		// A writer may have migrated and changed defaults before our target
+		// query. Only infer overrides if the rows are still pre-migration.
+		settings, legacy, err = r.settingsForTargets()
+		if err != nil {
+			return nil, nil, err
+		}
+		if !legacy {
+			// The writer may also have committed *after* our target query.
+			// Reload the same selection to pick up its persisted overrides.
+			list = nil
+			if err := query.Find(&list).Error; err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	for i := range list {
 		if legacy {
@@ -535,33 +555,24 @@ func (r *Health) LiveTargetsByChannels(downstreamID uint, channelIDs []int64) ([
 }
 
 func (r *Health) EnabledTargets() ([]HealthTarget, error) {
-	var list []HealthTarget
-	err := r.db.Where("enabled = ? AND remote_status = ? AND retired_at IS NULL", true, 1).
-		Order("id ASC").Find(&list).Error
-	if err != nil {
-		return nil, err
-	}
-	settings, err := r.Settings()
-	if err != nil {
-		return nil, err
-	}
-	for i := range list {
-		hydrateHealthTarget(&list[i], *settings)
-	}
+	q := r.nativeScope.targets(r.db).
+		Where("enabled = ? AND remote_status = ? AND retired_at IS NULL", true, 1).
+		Order("id ASC")
+	list, _, err := r.ReadOnly().loadTargetSelection(q)
 	return list, err
 }
 
 func (r *Health) FindTarget(id uint) (*HealthTarget, error) {
-	var target HealthTarget
-	if err := r.nativeScope.targets(r.db).First(&target, id).Error; err != nil {
-		return nil, err
-	}
-	settings, err := r.Settings()
+	// A scoped authorization lookup must never initialize global settings.
+	q := r.nativeScope.targets(r.db).Where("id = ?", id).Limit(1)
+	list, _, err := r.ReadOnly().loadTargetSelection(q)
 	if err != nil {
 		return nil, err
 	}
-	hydrateHealthTarget(&target, *settings)
-	return &target, nil
+	if len(list) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &list[0], nil
 }
 
 type HealthTargetUpdate struct {
