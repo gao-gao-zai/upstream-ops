@@ -485,6 +485,10 @@ func TestPassiveHealthDatabaseMatrix(t *testing.T) {
 			var settingsRows int64
 			require.NoError(t, db.Model(&storage.HealthSettings{}).Count(&settingsRows).Error)
 			assert.Zero(t, settingsRows, "read must not initialize missing settings")
+			t.Run("rolling probe charges", func(t *testing.T) {
+				require.NoError(t, db.Create(&storage.Channel{ID: 7, Name: "charge fixture", Type: storage.ChannelTypeNewAPI, SiteURL: "https://fixture.invalid"}).Error)
+				checkDisplayCharges(t, repo, db)
+			})
 		})
 	}
 }

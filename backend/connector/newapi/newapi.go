@@ -310,7 +310,7 @@ var _ connector.ProbeUsageBatchProvider = (*Client)(nil)
 
 func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
 	result := &connector.MarginUsageResult{Records: []connector.MarginUsageRecord{}}
-	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, func(id int64) *connector.MarginUsageResult {
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, false, func(id int64) *connector.MarginUsageResult {
 		if query.KeyID > 0 && id != query.KeyID {
 			return nil
 		}
@@ -336,7 +336,7 @@ func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, 
 	if len(results) == 0 {
 		return results, nil
 	}
-	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, func(id int64) *connector.MarginUsageResult {
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, true, func(id int64) *connector.MarginUsageResult {
 		return results[id]
 	})
 	if err != nil {
@@ -361,7 +361,7 @@ type marginLog struct {
 }
 
 // readMarginUsage 分页读取同一账号的消费日志。只为调用方选中的 Key 保留记录。
-func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
+func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, probeBatch bool, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
 	site := strings.TrimRight(ch.SiteURL, "/")
 	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
 	if err != nil {
@@ -382,7 +382,13 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 	params.Set("page_size", strconv.Itoa(pageSize))
 	params.Set("type", "2")
 	params.Set("start_timestamp", strconv.FormatInt(start.Unix(), 10))
-	params.Set("end_timestamp", strconv.FormatInt(end.Unix(), 10))
+	// NewAPI includes the end second. Probe charges use only completed
+	// seconds to keep the current second from moving page boundaries.
+	until := end.Unix()
+	if probeBatch && until > 0 {
+		until--
+	}
+	params.Set("end_timestamp", strconv.FormatInt(until, 10))
 	total, rows := 0, 0
 	seen := make(map[[sha256.Size]byte]struct{})
 	for page := 1; ; page++ {
@@ -414,13 +420,13 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			return 0, fmt.Errorf("newapi margin logs items decode: %w", err)
 		}
 		if response.Total != nil {
-			if total > 0 && *response.Total != total {
+			if probeBatch && total > 0 && *response.Total != total {
 				return 0, fmt.Errorf("newapi margin logs: total changed from %d to %d", total, *response.Total)
 			}
 			total = *response.Total
 		}
 		if len(items) == 0 {
-			if rows < total {
+			if probeBatch && rows < total {
 				return 0, fmt.Errorf("newapi margin logs: empty page %d after %d of %d rows", page, rows, total)
 			}
 			break
@@ -449,10 +455,10 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		// 上游可能限制每页条数。total 包含所有 Key，必须按过滤前的实际行数累计。
 		rows += len(items)
 		if total > 0 {
-			if rows > total {
+			if probeBatch && rows > total {
 				return 0, fmt.Errorf("newapi margin logs: received %d rows, expected %d", rows, total)
 			}
-			if rows == total {
+			if rows >= total {
 				break
 			}
 		} else if len(items) < cmp.Or(response.PageSize, pageSize) {

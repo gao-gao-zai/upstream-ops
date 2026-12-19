@@ -29,7 +29,7 @@ func TestProbeUsageByKeySharesOneWindow(t *testing.T) {
 		assert.Equal(t, "100", q.Get("page_size"))
 		assert.Equal(t, "2", q.Get("type"))
 		assert.Equal(t, "1000", q.Get("start_timestamp"))
-		assert.Equal(t, "2000", q.Get("end_timestamp"))
+		assert.Equal(t, "1999", q.Get("end_timestamp"))
 		n := int(logCalls.Add(1))
 		assert.Equal(t, strconv.Itoa(n), q.Get("p"))
 		switch n {

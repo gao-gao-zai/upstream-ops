@@ -26,9 +26,11 @@ func legacyChargeCounts(rows []storage.HealthProbeUsageRecord) probeChargeCounts
 	return counts
 }
 
+// Use the local key lifecycle ID. Revalidating a key can advance the account
+// version without changing the supplier charge or this lifecycle.
 // Keep previously recorded charges intact. Existing display IDs cannot be
 // reused for new rows, even if the same display position is now available.
-func stableProbeCharges(rows []storage.HealthProbeUsageRecord, version string, legacy probeChargeCounts) []storage.HealthProbeUsageRecord {
+func stableProbeCharges(rows []storage.HealthProbeUsageRecord, keyRecordID uint, legacy probeChargeCounts) []storage.HealthProbeUsageRecord {
 	counts := make(probeChargeCounts)
 	out := rows[:0]
 	for _, row := range rows {
@@ -37,7 +39,7 @@ func stableProbeCharges(rows []storage.HealthProbeUsageRecord, version string, l
 		if counts[key] <= legacy[key] {
 			continue
 		}
-		row.UsageKey = fmt.Sprintf("n:%s:%x:%d", version, key, counts[key])
+		row.UsageKey = fmt.Sprintf("n:%d:%x:%d", keyRecordID, key, counts[key])
 		out = append(out, row)
 	}
 	return out

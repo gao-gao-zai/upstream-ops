@@ -7,10 +7,16 @@ import (
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestCollectProbeUsageDisplayIDsPreserveMultiplicityAndLegacyCharges(t *testing.T) {
-	repo := openBackfillTestRepo(t)
+	repo, db := openBackfillTestRepoWithDB(t)
+	checkDisplayCharges(t, repo, db)
+}
+
+func checkDisplayCharges(t *testing.T, repo *storage.Health, db *gorm.DB) {
+	t.Helper()
 	plan := addProbeUsagePlan(t, repo, 7, 101)
 	now := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
 	probe := connector.MarginUsageRecord{RemoteID: 1, CreatedAt: now.Add(-time.Minute / 2), ModelName: "m", Quota: 10, PromptTokens: 2}
@@ -38,6 +44,13 @@ func TestCollectProbeUsageDisplayIDsPreserveMultiplicityAndLegacyCharges(t *test
 			result.Records[i].RemoteID += 17
 		}
 	}
+	// Simulate revalidation of the same key after a session reset.
+	var account storage.Channel
+	require.NoError(t, db.First(&account, 7).Error)
+	account.ProbeIdentityEpoch++
+	require.NoError(t, db.Save(&account).Error)
+	require.NoError(t, db.Model(&storage.HealthProbeKey{}).Where("upstream_channel_id = ? AND upstream_key_id = ?", 7, 101).Update("account_version", storage.ProbeAccountVersion(&account)).Error)
+	require.NoError(t, svc.CollectProbeUsage(t.Context()))
 	rows, err := repo.ProbeUsageRecords(now.Add(-time.Minute), now)
 	require.NoError(t, err)
 	require.Len(t, rows, 3)

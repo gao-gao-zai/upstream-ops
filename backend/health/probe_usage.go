@@ -191,7 +191,7 @@ func (s *Service) storeProbeUsage(ctx context.Context, group *probeUsageGroup, r
 				}
 				legacy = legacyChargeCounts(old)
 			}
-			records = stableProbeCharges(records, group.version, legacy)
+			records = stableProbeCharges(records, key.ID, legacy)
 		}
 		times := make([]time.Time, len(records))
 		for i := range records {
