@@ -215,33 +215,31 @@ func (r *Health) freshnessVerdicts() *gorm.DB {
 		Where("failure_origin IS NULL OR failure_origin NOT IN ?", []string{"unknown_outcome", "ignored_outcome", "health_ignored_failure"})
 }
 
-const latestObservationBatchSize = 128
+// Each branch has two scalar subqueries. Keep the SQL and bind count bounded.
+const latestObservationBatchSize = 32
 
-// The scheduler supplies eligible IDs. Drive both lookups from those IDs, even
-// for historical observations with no current target row. Filtering before
-// LIMIT lets each index walk back as far as needed to find a valid verdict.
+// Bind both leading index columns to constants. With a correlated target ID
+// MySQL 8.4 can sort the entire target history despite ORDER BY ... LIMIT 1.
+func (r *Health) mysqlLatestObservationAt(id uint, source string) *gorm.DB {
+	query := r.freshnessVerdicts().
+		Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)").
+		Select("started_at").
+		Where("target_id = ? AND source = ?", id, source)
+	if source == "upstream" {
+		query = query.Where("match_confidence = ?", finalProbeAttempt)
+	}
+	return query.Order("started_at DESC").Limit(1)
+}
+
+// Use the scheduler's IDs directly, including observations without a target
+// row. Each scalar result is NULL when no eligible verdict exists.
 func (r *Health) mysqlLatestObservationQuery(ids []uint) *gorm.DB {
-	latest := func() *gorm.DB {
-		// Both directions must seek by target first. A source-wide probe
-		// index scans unrelated history for every target missing a verdict.
-		return r.freshnessVerdicts().
-			Table("health_observations FORCE INDEX (idx_health_observation_target_source_started)").
-			Select("started_at").
-			Where("health_observations.target_id = requested.target_id").
-			Order("started_at DESC").Limit(1)
+	const branch = "SELECT CAST(? AS UNSIGNED) AS target_id, (?) AS downstream, (?) AS upstream"
+	args := make([]any, 0, 3*len(ids))
+	for _, id := range ids {
+		args = append(args, id, r.mysqlLatestObservationAt(id, "downstream"), r.mysqlLatestObservationAt(id, "upstream"))
 	}
-	downstream := latest().Where("source = ?", "downstream")
-	upstream := latest().Where("source = ? AND match_confidence = ?", "upstream", finalProbeAttempt)
-
-	// Bound the number of UNION branches per statement. Only placeholders are
-	// repeated; CAST preserves the unsigned index type on prepared statements.
-	requested := "SELECT CAST(? AS UNSIGNED) AS target_id" + strings.Repeat(" UNION ALL SELECT CAST(? AS UNSIGNED)", len(ids)-1)
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
-	}
-	return r.db.Raw("SELECT requested.target_id, (?) AS downstream, (?) AS upstream FROM (?) AS requested",
-		downstream, upstream, gorm.Expr(requested, args...))
+	return r.db.Raw(branch+strings.Repeat(" UNION ALL "+branch, len(ids)-1), args...)
 }
 
 func (r *Health) LatestObservationTimes(targetIDs []uint) (map[uint]LatestHealthObservationTimes, error) {

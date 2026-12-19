@@ -81,7 +81,7 @@ func checkLatestObservationCases(t *testing.T, repo *Health) {
 	require.NotNil(t, empty)
 	require.Empty(t, empty)
 	ids := []uint{1, 2, 3, 1}
-	for len(ids) < latestObservationBatchSize {
+	for len(ids) < 4*latestObservationBatchSize {
 		ids = append(ids, uint(10000+len(ids)))
 	}
 	ids = append(ids, 4) // A one-ID final batch must be processed as well.
@@ -221,11 +221,15 @@ FROM targets CROSS JOIN ticks`).Error)
 	want := baseline()
 	require.Len(t, want, len(ids))
 	require.Equal(t, want, indexed())
+	// MySQL may evaluate constant scalar subqueries before displaying the
+	// UNION plan. Also show the two underlying index walks independently.
 	for _, plan := range []struct {
 		name  string
 		query *gorm.DB
 	}{
 		{"grouped", groupedLatestQuery(db, ids)},
+		{"indexed downstream", repo.mysqlLatestObservationAt(ids[0], "downstream")},
+		{"indexed upstream", repo.mysqlLatestObservationAt(ids[0], "upstream")},
 		{"indexed", repo.mysqlLatestObservationQuery(ids)},
 	} {
 		var tree string
@@ -248,5 +252,5 @@ FROM targets CROSS JOIN ticks`).Error)
 	// Clock timings depend on host load. Enforce the reduction in storage
 	// engine reads instead of a wall-clock threshold.
 	require.Positive(t, indexedReads)
-	require.Less(t, indexedReads, groupedReads)
+	require.Less(t, indexedReads, groupedReads/10, "queries must skip historical rows on dense targets")
 }
