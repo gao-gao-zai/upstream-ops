@@ -14,6 +14,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/bejix/upstream-ops/backend/identity"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/scheduler"
@@ -244,6 +245,7 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 	}()
 	m.mu.RLock()
 	stopped, path, oldScheduler := m.schedulerStopped, m.configPath, m.scheduler
+	authWasEnabled := m.signer != nil
 	m.mu.RUnlock()
 	if stopped {
 		return nil, errors.New("runtime config is shutting down")
@@ -275,12 +277,14 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 
 	var rename func() error
 	prepare := func() error {
-		if staged != nil {
-			var err error
-			rename, err = staged.PrepareCommit(ctx)
-			if err != nil {
-				return fmt.Errorf("%w: %w", ErrWrite, err)
-			}
+		// An apply-only reload can lose its lease while waiting for idle too.
+		if staged == nil {
+			return egress.CheckClusterLease(ctx)
+		}
+		var err error
+		rename, err = staged.PrepareCommit(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrWrite, err)
 		}
 		return nil
 	}
@@ -344,9 +348,9 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 		return nil, err
 	}
 
-	// Best effort after commit. Database work must not reopen a shutdown
-	// race or block readers of the runtime snapshot.
-	if newSigner != nil && m.identitySvc != nil {
+	// Startup already bootstraps every installation. Only recheck when
+	// enabling auth, since bootstrapping also rewrites the built-in roles.
+	if !authWasEnabled && newSigner != nil && m.identitySvc != nil {
 		if err := m.identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil && m.log != nil {
 			m.log.Error("开启鉴权后确认引导管理员失败", "err", err)
 		}

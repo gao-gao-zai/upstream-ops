@@ -2,14 +2,20 @@ package runtimeconfig
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/egress"
+	"github.com/bejix/upstream-ops/backend/identity"
 	"github.com/bejix/upstream-ops/backend/scheduler"
+	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,4 +125,64 @@ func TestReloadDoesNotOverwriteAnIndependentFileEdit(t *testing.T) {
 	require.Equal(t, "other writer", cfg.App.Title)
 	require.Same(t, old, m.scheduler)
 	require.NoError(t, old.Start())
+}
+
+type reloadStrategy struct{ started, release chan struct{} }
+
+func (s reloadStrategy) EvaluateScheduled(context.Context) error {
+	close(s.started)
+	<-s.release
+	return nil
+}
+
+func TestApplyOnlyRechecksClusterLeaseAfterWaitingForIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newReloadManager(t)
+		m.scheduler.Stop()
+		task := reloadStrategy{started: make(chan struct{}), release: make(chan struct{})}
+		old := scheduler.New(config.SchedulerConfig{StrategyCron: "@every 1s"}, nil, nil, nil, nil, nil, nil, nil, config.ProxyConfig{}, nil, nil, task, m.log)
+		m.scheduler = old
+		require.NoError(t, old.Start())
+		defer m.StopScheduler()
+		<-task.started
+		require.NoError(t, config.Save(m.ConfigPath(), &config.Config{Scheduler: config.SchedulerConfig{Concurrency: 9}}))
+		done := make(chan error, 1)
+		go func() { _, err := m.ApplyFromFile(); done <- err }()
+		synctest.Wait()
+		require.Empty(t, done)
+		lost := errors.New("cluster lease lost")
+		egress.SetClusterLeaseCheck(func(context.Context) error { return lost })
+		defer egress.SetClusterLeaseCheck(nil)
+		close(task.release)
+		require.ErrorIs(t, <-done, lost)
+		require.Same(t, old, m.scheduler)
+		require.NoError(t, old.Start())
+		require.Equal(t, 2, m.CurrentSchedulerConcurrency())
+	})
+}
+
+func TestBootstrapRolesOnlyWhenEnablingAuth(t *testing.T) {
+	m := newReloadManager(t)
+	db, err := storage.Open(storage.DBConfig{Driver: storage.DBDriverSQLite, Path: filepath.Join(t.TempDir(), "identity.db")})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	defer sqlDB.Close()
+	require.NoError(t, db.AutoMigrate(&storage.User{}, &storage.Role{}))
+	require.NoError(t, db.Create(&storage.User{Username: "test-admin", IsSuperAdmin: true}).Error)
+	m.identitySvc = identity.NewService(db, m.log)
+	m.securitySecret = strings.Repeat("x", 40)
+	t.Setenv("AUTH_ENABLED", "true")
+	t.Setenv("AUTH_TOKEN_SECRET", "")
+	_, err = m.ApplyFromFile()
+	require.NoError(t, err)
+	require.True(t, m.AuthEnabled())
+	var role storage.Role
+	require.NoError(t, db.Where("is_builtin = ?", true).First(&role).Error)
+	require.NoError(t, db.Model(&role).Update("name", "marker").Error)
+	_, err = m.UpdateFile(t.Context(), func(c *config.Config) { c.Scheduler.Concurrency = 6 }, true)
+	require.NoError(t, err)
+	var after storage.Role
+	require.NoError(t, db.First(&after, role.ID).Error)
+	require.Equal(t, "marker", after.Name, "an unrelated reload must not rewrite existing built-ins")
 }
