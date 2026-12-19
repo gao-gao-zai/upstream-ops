@@ -1,9 +1,11 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/gin-gonic/gin"
 )
 
@@ -132,33 +134,31 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	in.Notifications.DelegatedEvents = delegatedEvents
 
 	path := d.Runtime.ConfigPath()
-	cfg, err := config.LoadFile(path)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
+	_, err = d.Runtime.UpdateFile(c.Request.Context(), func(cfg *config.Config) {
+		cfg.App.Title = in.App.Title
+		cfg.App.NotificationPrefix = in.App.NotificationPrefix
+		cfg.Display = in.Display.WithDefaults()
+		if in.Auth.Password == "" {
+			in.Auth.Password = cfg.Auth.Password
+		}
+		if in.Auth.TokenSecret == "" {
+			in.Auth.TokenSecret = cfg.Auth.TokenSecret
+		}
+		cfg.Auth = in.Auth
+		cfg.Scheduler = in.Scheduler
+		cfg.Notifications = in.Notifications
+		// 代理口令与 auth 一致的"空则保留"语义：GET 返回脱敏视图后，
+		// 前端不回传口令时不应清掉已配置的值
+		if in.Proxy.Password == "" {
+			in.Proxy.Password = cfg.Proxy.Password
+		}
+		cfg.Proxy = in.Proxy
+		cfg.Upstream = in.Upstream.WithDefaults()
+	}, false)
+	if settingsBusy(c, err) {
 		return
 	}
-
-	cfg.App.Title = in.App.Title
-	cfg.App.NotificationPrefix = in.App.NotificationPrefix
-	cfg.Display = in.Display.WithDefaults()
-	if in.Auth.Password == "" {
-		in.Auth.Password = cfg.Auth.Password
-	}
-	if in.Auth.TokenSecret == "" {
-		in.Auth.TokenSecret = cfg.Auth.TokenSecret
-	}
-	cfg.Auth = in.Auth
-	cfg.Scheduler = in.Scheduler
-	cfg.Notifications = in.Notifications
-	// 代理口令与 auth 一致的"空则保留"语义：GET 返回脱敏视图后，
-	// 前端不回传口令时不应清掉已配置的值
-	if in.Proxy.Password == "" {
-		in.Proxy.Password = cfg.Proxy.Password
-	}
-	cfg.Proxy = in.Proxy
-	cfg.Upstream = in.Upstream.WithDefaults()
-
-	if err := config.Save(path, cfg); err != nil {
+	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
@@ -172,10 +172,22 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 }
 
 func applySettingsConfig(c *gin.Context, d *Deps) {
-	result, err := d.Runtime.ApplyFromFile()
+	result, err := d.Runtime.UpdateFile(c.Request.Context(), nil, true)
+	if settingsBusy(c, err) {
+		return
+	}
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": result})
+}
+
+func settingsBusy(c *gin.Context, err error) bool {
+	if !errors.Is(err, runtimeconfig.ErrBusy) {
+		return false
+	}
+	c.Header("Retry-After", "5")
+	fail(c, http.StatusConflict, errors.New("设置或调度任务正忙，请稍后重试"))
+	return true
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
+	"github.com/bejix/upstream-ops/backend/scheduler"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -206,4 +207,45 @@ func TestSettingsAndNotificationsDelegationCoordination(t *testing.T) {
 	assert.Equal(t, ackTime.Unix(), *cfgResp.Data.NotifyCoordination.LastAckAt)
 	assert.Equal(t, []string{"balance_low"}, cfgResp.Data.NotifyCoordination.EffectiveDelegatedEvents)
 	assert.Equal(t, []string{"balance_low", "monitor_failed"}, cfgResp.Data.Config.Notifications.DelegatedEvents)
+}
+
+func TestExternalSettingsBusyAndInvalidLeaveOriginalFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, config.Save(path, &config.Config{App: config.AppConfig{Title: "original"}}))
+	t.Setenv("AUTH_ENABLED", "false")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	entered, release := make(chan struct{}), make(chan struct{})
+	mgr := runtimeconfig.New(path, "", log, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, func(sc config.SchedulerConfig, pc config.ProxyConfig) *scheduler.Scheduler {
+		close(entered)
+		<-release
+		return scheduler.New(sc, nil, nil, nil, nil, nil, nil, nil, pc, nil, nil, nil, log)
+	})
+	defer mgr.StopScheduler()
+	router := gin.New()
+	registerExternalSettings(router.Group("/v1"), &Deps{Runtime: mgr})
+	put := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/v1/settings/config", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- put(`{"app":{"title":"candidate"},"scheduler":{"rateCron":"invalid"}}`) }()
+	select {
+	case <-entered:
+	case rec := <-done:
+		t.Fatalf("settings request returned early: %d", rec.Code)
+	}
+	busy := put(`{"app":{"title":"concurrent"}}`)
+	close(release)
+	invalid := <-done
+	require.Equal(t, http.StatusConflict, busy.Code)
+	require.Equal(t, "5", busy.Header().Get("Retry-After"))
+	require.Contains(t, busy.Body.String(), "settings_busy")
+	require.Equal(t, http.StatusInternalServerError, invalid.Code)
+	require.Contains(t, invalid.Body.String(), "settings_apply_failed")
+	cfg, err := config.LoadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "original", cfg.App.Title)
 }

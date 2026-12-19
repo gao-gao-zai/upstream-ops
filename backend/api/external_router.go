@@ -14,6 +14,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/externalapi"
+	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -656,45 +657,46 @@ func registerExternalSettings(g *gin.RouterGroup, d *Deps) {
 			externalJSONError(c, http.StatusBadRequest, "invalid_settings", "设置内容无效", nil)
 			return
 		}
-		path := d.Runtime.ConfigPath()
-		cfg, err := config.LoadFile(path)
-		if err != nil {
-			externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取当前设置失败", nil)
-			return
-		}
-		if input.App != nil {
-			cfg.App = *input.App
-		}
-		if input.Display != nil {
-			cfg.Display = input.Display.WithDefaults()
-		}
-		if input.Scheduler != nil {
-			cfg.Scheduler = *input.Scheduler
-		}
-		if input.Notifications != nil {
-			cfg.Notifications = *input.Notifications
-		}
-		if input.Upstream != nil {
-			cfg.Upstream = input.Upstream.WithDefaults()
-		}
-		if input.Proxy != nil {
-			cfg.Proxy.Enabled = input.Proxy.Enabled
-			cfg.Proxy.VersionCheckEnabled = input.Proxy.VersionCheckEnabled
-			cfg.Proxy.Protocol = input.Proxy.Protocol
-			cfg.Proxy.Host = input.Proxy.Host
-			cfg.Proxy.Port = input.Proxy.Port
-			cfg.Proxy.Username = input.Proxy.Username
-			if input.Proxy.Password != "" {
-				cfg.Proxy.Password = input.Proxy.Password
+		result, err := d.Runtime.UpdateFile(c.Request.Context(), func(cfg *config.Config) {
+			if input.App != nil {
+				cfg.App = *input.App
 			}
-		}
-		if err := config.Save(path, cfg); err != nil {
-			externalJSONError(c, http.StatusInternalServerError, "settings_write_failed", "写入设置失败", nil)
-			return
-		}
-		result, err := d.Runtime.ApplyFromFile()
+			if input.Display != nil {
+				cfg.Display = input.Display.WithDefaults()
+			}
+			if input.Scheduler != nil {
+				cfg.Scheduler = *input.Scheduler
+			}
+			if input.Notifications != nil {
+				cfg.Notifications = *input.Notifications
+			}
+			if input.Upstream != nil {
+				cfg.Upstream = input.Upstream.WithDefaults()
+			}
+			if input.Proxy != nil {
+				cfg.Proxy.Enabled = input.Proxy.Enabled
+				cfg.Proxy.VersionCheckEnabled = input.Proxy.VersionCheckEnabled
+				cfg.Proxy.Protocol = input.Proxy.Protocol
+				cfg.Proxy.Host = input.Proxy.Host
+				cfg.Proxy.Port = input.Proxy.Port
+				cfg.Proxy.Username = input.Proxy.Username
+				if input.Proxy.Password != "" {
+					cfg.Proxy.Password = input.Proxy.Password
+				}
+			}
+		}, true)
 		if err != nil {
-			externalJSONError(c, http.StatusInternalServerError, "settings_apply_failed", "应用设置失败", nil)
+			switch {
+			case errors.Is(err, runtimeconfig.ErrBusy):
+				c.Header("Retry-After", "5")
+				externalJSONError(c, http.StatusConflict, "settings_busy", "设置或调度任务正忙，请稍后重试", nil)
+			case errors.Is(err, runtimeconfig.ErrRead):
+				externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取当前设置失败", nil)
+			case errors.Is(err, runtimeconfig.ErrWrite):
+				externalJSONError(c, http.StatusInternalServerError, "settings_write_failed", "写入设置失败", nil)
+			default:
+				externalJSONError(c, http.StatusInternalServerError, "settings_apply_failed", "应用设置失败", nil)
+			}
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"data": result})
