@@ -10,6 +10,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/storage"
+	"gorm.io/gorm"
 )
 
 const probeUsageLookback = 2 * time.Hour
@@ -79,7 +80,9 @@ func (s *Service) CollectProbeUsage(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !s.matchesProbeUsageAccount(group.probeUsageAccount) {
+		if matches, err := s.matchesProbeUsageAccount(ctx, group.probeUsageAccount); err != nil {
+			return err
+		} else if !matches {
 			continue
 		}
 		results := s.fetchProbeUsage(ctx, group, start, now)
@@ -95,11 +98,14 @@ func (s *Service) CollectProbeUsage(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *Service) matchesProbeUsageAccount(account probeUsageAccount) bool {
-	matches, err := s.repo.ProbeKeyAccountMatches(storage.HealthProbeKey{
+func (s *Service) matchesProbeUsageAccount(ctx context.Context, account probeUsageAccount) (bool, error) {
+	matches, err := s.repo.WithContext(ctx).ProbeKeyAccountMatches(storage.HealthProbeKey{
 		UpstreamChannelID: account.channelID, AccountVersion: account.version,
 	})
-	return err == nil && matches
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return matches, err
 }
 
 func (s *Service) fetchProbeUsage(ctx context.Context, group *probeUsageGroup, start, end time.Time) map[int64]*connector.MarginUsageResult {
@@ -151,13 +157,19 @@ func (s *Service) storeProbeUsage(ctx context.Context, group *probeUsageGroup, r
 	// lifecycle before persisting, including releases and reassignments.
 	unlock := storage.LockProbeKeyAccount(group.channelID)
 	defer unlock()
-	if ctx.Err() != nil || !s.matchesProbeUsageAccount(group.probeUsageAccount) {
-		return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	keys, err := s.repo.ProbeKeysForUsage(group.channelID, group.version)
+	if matches, err := s.matchesProbeUsageAccount(ctx, group.probeUsageAccount); err != nil || !matches {
+		return err
+	}
+	repo := s.repo.WithContext(ctx)
+	keys, err := repo.ProbeKeysForUsage(group.channelID, group.version)
 	if err != nil {
 		return err
 	}
+	var accountRows []storage.HealthProbeUsageRecord
+	var legacy probeChargeCounts
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -166,29 +178,38 @@ func (s *Service) storeProbeUsage(ctx context.Context, group *probeUsageGroup, r
 			(key.ReleasedAt != nil && key.ReleasedAt.Before(start)) {
 			continue
 		}
-		records := probeUsageRecords(key, results[key.UpstreamKeyID], start, end)
+		result := results[key.UpstreamKeyID]
+		records := probeUsageRecords(key, result, start, end)
 		if len(records) == 0 {
 			continue
+		}
+		if result.DisplayOnlyIDs {
+			if legacy == nil {
+				old, err := repo.LegacyProbeUsage(ctx, group.channelID, start, end)
+				if err != nil {
+					return err
+				}
+				legacy = legacyChargeCounts(old)
+			}
+			records = stableProbeCharges(records, group.version, legacy)
 		}
 		times := make([]time.Time, len(records))
 		for i := range records {
 			times[i] = records[i].UsedAt
 		}
-		plans, err := s.repo.ProbeKeyPlansAt(key.ID, times)
+		plans, err := repo.ProbeKeyPlansAt(key.ID, times)
 		if err != nil {
 			return err
 		}
 		for i := range records {
 			records[i].ProbePlanID = plans[i]
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := s.repo.UpsertProbeUsageRecords(records); err != nil {
-			return err
-		}
+		accountRows = append(accountRows, records...)
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return repo.UpsertProbeUsageRecords(accountRows)
 }
 
 // Releasing a plan does not end a key's dedicated status. Keep usage in
@@ -222,11 +243,14 @@ func probeUsageRecords(key storage.HealthProbeKey, result *connector.MarginUsage
 		}
 		// Overlapping pages may repeat rows. PostgreSQL cannot update a
 		// conflict target twice in the same INSERT.
-		usageKey := healthProbeUsageKey(key.UpstreamChannelID, key.UpstreamKeyID, item)
-		if _, duplicate := seen[usageKey]; duplicate {
-			continue
+		var usageKey string
+		if !result.DisplayOnlyIDs {
+			usageKey = healthProbeUsageKey(key.UpstreamChannelID, key.UpstreamKeyID, item)
+			if _, duplicate := seen[usageKey]; duplicate {
+				continue
+			}
+			seen[usageKey] = struct{}{}
 		}
-		seen[usageKey] = struct{}{}
 		records = append(records, storage.HealthProbeUsageRecord{
 			UsageKey:          usageKey,
 			UpstreamChannelID: key.UpstreamChannelID,
