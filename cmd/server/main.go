@@ -1,15 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -32,7 +27,6 @@ import (
 	"github.com/bejix/upstream-ops/backend/logger"
 	marginservice "github.com/bejix/upstream-ops/backend/margin"
 	"github.com/bejix/upstream-ops/backend/monitor"
-	"github.com/bejix/upstream-ops/backend/nativeauth"
 	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/nativenotify"
 	"github.com/bejix/upstream-ops/backend/notify"
@@ -58,75 +52,26 @@ func main() {
 	migrateOnly := flag.Bool("migrate-only", false, "apply database migrations and exit without starting services or upstream requests")
 	resetAdmin := flag.String("reset-admin", "", "reset (or create) a super admin account with a generated password, then exit; e.g. --reset-admin --username admin")
 	resetUsername := flag.String("username", "admin", "username used together with --reset-admin")
-	managedUnix := flag.String("managed-unix", "", "private administrative Unix socket for NewAPI integration")
-	externalUnix := flag.String("external-unix", "", "private external API Unix socket for NewAPI integration")
-	healthUnix := flag.String("health-unix", "", "private read-only health Unix socket for NewAPI integration")
-	nativeStdin := flag.Bool("native-auth-stdin", false, "read managed native authentication public key from stdin")
+	var integration integrationOptions
+	flag.StringVar(&integration.managedUnix, "managed-unix", "", "private administrative Unix socket for NewAPI integration")
+	flag.StringVar(&integration.externalUnix, "external-unix", "", "private external API Unix socket for NewAPI integration")
+	flag.StringVar(&integration.healthUnix, "health-unix", "", "private read-only health Unix socket for NewAPI integration")
+	flag.BoolVar(&integration.nativeStdin, "native-auth-stdin", false, "read managed native authentication public key from stdin")
 	flag.Parse()
-	var nativeVerifier *nativeauth.Verifier
-	var nativeDataClient *nativedata.Client
-	networkMode := os.Getenv("NEWAPI_BRIDGE_ENABLED") == "true"
-	if networkMode {
-		if *nativeStdin || *managedUnix != "" || *externalUnix != "" || *healthUnix != "" {
-			fmt.Fprintln(os.Stderr, "network and Unix integration modes are mutually exclusive")
-			os.Exit(1)
-		}
-		var err error
-		nativeVerifier, nativeDataClient, err = networkBootstrap()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "network bridge initialization failed: %v\n", err)
-			os.Exit(1)
-		}
-		defer nativeDataClient.Close()
-		_ = os.Setenv("MANAGED_MODE", "true")
-	}
-	if *nativeStdin {
-		if *managedUnix == "" {
-			fmt.Fprintln(os.Stderr, "native authentication requires managed mode")
-			os.Exit(1)
-		}
-		bootstrap, err := io.ReadAll(io.LimitReader(os.Stdin, 4097))
-		if err != nil || len(bootstrap) > 4096 {
-			fmt.Fprintln(os.Stderr, "invalid native authentication bootstrap")
-			os.Exit(1)
-		}
-		var input struct {
-			Version   int                   `json:"version"`
-			PublicKey string                `json:"public_key"`
-			HostData  *nativedata.Bootstrap `json:"host_data,omitempty"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(bootstrap))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			fmt.Fprintln(os.Stderr, "invalid native authentication bootstrap")
-			os.Exit(1)
-		}
-		var trailing any
-		public, err := base64.RawURLEncoding.Strict().DecodeString(input.PublicKey)
-		if decoder.Decode(&trailing) != io.EOF || input.Version != 1 || err != nil || len(public) != ed25519.PublicKeySize ||
-			base64.RawURLEncoding.EncodeToString(public) != input.PublicKey {
-			fmt.Fprintln(os.Stderr, "invalid native authentication bootstrap")
-			os.Exit(1)
-		}
-		nativeVerifier, err = nativeauth.NewVerifier(public)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "invalid native authentication bootstrap")
-			os.Exit(1)
-		}
-		if input.HostData != nil {
-			nativeDataClient, err = nativedata.New(*input.HostData)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "invalid native data bootstrap")
-				os.Exit(1)
-			}
-			defer nativeDataClient.Close()
-		}
-	}
-	if *healthUnix != "" && *managedUnix == "" {
-		fmt.Fprintln(os.Stderr, "health socket requires managed mode")
+
+	mode, err := integration.resolveMode(os.Getenv("NEWAPI_BRIDGE_ENABLED"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if *managedUnix != "" {
+	native, err := mode.initializeNative(integration.nativeStdin, os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer native.close()
+	nativeVerifier, nativeDataClient := native.verifier, native.client
+	if mode.managed() {
 		_ = os.Setenv("MANAGED_MODE", "true")
 	}
 
@@ -157,7 +102,7 @@ func main() {
 		log.Error("init cipher failed (set APP_SECRET)", "err", err)
 		os.Exit(1)
 	}
-	if networkMode {
+	if mode == startupNetwork {
 		capabilities, err := nativeDataClient.Capabilities(context.Background())
 		if err != nil || capabilities.RelayIdentityEpoch != nativedata.FingerprintEpoch(cipher.NativeFingerprintKey()) {
 			log.Error("network bridge fingerprint epoch mismatch")
@@ -209,7 +154,7 @@ func main() {
 		return
 	}
 	identitySvc := identity.NewService(db, log)
-	if *managedUnix != "" || networkMode {
+	if mode.managed() {
 		if !cfg.Auth.Enabled {
 			log.Error("managed mode requires authentication")
 			os.Exit(1)
@@ -426,12 +371,12 @@ func main() {
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
-			if networkMode && nativeDataClient.CheckLease(c.Request.Context()) != nil {
+			if mode == startupNetwork && nativeDataClient.CheckLease(c.Request.Context()) != nil {
 				c.AbortWithStatus(http.StatusServiceUnavailable)
 				return
 			}
 			capability := gin.H{"version": 1, "native_auth": true, "authorization_version": 2, "nonce": nonce}
-			if networkMode {
+			if mode == startupNetwork {
 				capability["instance"] = nativeDataClient.NetworkInstance()
 			}
 			c.JSON(http.StatusOK, capability)
@@ -472,15 +417,15 @@ func main() {
 	networkHandlers := map[string]http.Handler{"admin": router}
 
 	var healthHTTPServer *http.Server
-	if *healthUnix != "" || networkMode {
+	if integration.healthUnix != "" || mode == startupNetwork {
 		healthHTTPServer = &http.Server{
 			Handler:           api.ManagedHealthHandler(&api.Deps{HealthSvc: healthSvc, DownstreamSvc: downstreamSvc, DB: db, Channels: channels, Sessions: authSessions, ChannelSvc: channelSvc, AgentVerifier: nativeVerifier, Log: log}),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		networkHandlers["health"] = healthHTTPServer.Handler
-		if !networkMode {
+		if mode != startupNetwork {
 			go func() {
-				if err := serve(healthHTTPServer, *healthUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if err := serve(healthHTTPServer, integration.healthUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Error("managed health server error")
 					os.Exit(1)
 				}
@@ -535,19 +480,19 @@ func main() {
 			ReadHeaderTimeout: time.Duration(cfg.ExternalAPI.HandshakeTimeoutSeconds) * time.Second,
 		}
 		networkHandlers["external"] = externalMux
-		if !networkMode {
+		if mode != startupNetwork {
 			go func() {
-				if *managedUnix != "" && *externalUnix == "" {
-					log.Error("managed external API requires a private Unix socket")
+				if err := integration.validateExternalListener(mode); err != nil {
+					log.Error(err.Error())
 					os.Exit(1)
 				}
-				if err := serve(externalHTTPServer, *externalUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				if err := serve(externalHTTPServer, integration.externalUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Error("external API server error", "err", err)
 					os.Exit(1)
 				}
 			}()
 		}
-		if networkMode {
+		if mode == startupNetwork {
 			log.Info("external API available through mutual-TLS bridge", "path", "/v1/")
 		} else {
 			log.Info(
@@ -560,7 +505,7 @@ func main() {
 	} else {
 		log.Info("external API server disabled")
 	}
-	if networkMode {
+	if mode == startupNetwork {
 		if err := configureNetworkServer(srv, networkHandlers); err != nil {
 			log.Error("network bridge server configuration unavailable")
 			os.Exit(1)
@@ -568,10 +513,10 @@ func main() {
 	}
 	go func() {
 		var err error
-		if networkMode {
+		if mode == startupNetwork {
 			err = srv.ListenAndServeTLS("", "")
 		} else {
-			err = serve(srv, *managedUnix)
+			err = serve(srv, integration.managedUnix)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("http server error", "err", err)
@@ -589,7 +534,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	var leaseDone <-chan struct{}
-	if networkMode {
+	if mode == startupNetwork {
 		leaseDone = nativeDataClient.NetworkLeaseDone()
 	}
 	select {

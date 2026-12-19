@@ -15,35 +15,35 @@ import (
 	"github.com/bejix/upstream-ops/backend/nativedata"
 )
 
-func networkBootstrap() (*nativeauth.Verifier, *nativedata.Client, error) {
+func networkBootstrap() (nativeDependencies, error) {
 	_, port, err := net.SplitHostPort(os.Getenv("NEWAPI_BRIDGE_LISTEN"))
 	if err != nil {
-		return nil, nil, errors.New("invalid network bridge listen address")
+		return nativeDependencies{}, errors.New("invalid network bridge listen address")
 	}
 	value, err := strconv.Atoi(port)
 	if err != nil || value <= 0 || value > 65535 {
-		return nil, nil, errors.New("invalid network bridge listen port")
+		return nativeDependencies{}, errors.New("invalid network bridge listen port")
 	}
 	public, err := base64.RawURLEncoding.Strict().DecodeString(os.Getenv("NEWAPI_BRIDGE_PUBLIC_KEY"))
 	if err != nil || len(public) != ed25519.PublicKeySize {
-		return nil, nil, errors.New("invalid network bridge public key")
+		return nativeDependencies{}, errors.New("invalid network bridge public key")
 	}
 	verifier, err := nativeauth.NewVerifier(public)
 	if err != nil {
-		return nil, nil, err
+		return nativeDependencies{}, err
 	}
 	input := nativedata.Bootstrap{Version: 1, Cluster: true, Origin: os.Getenv("NEWAPI_BRIDGE_ORIGIN"), Gateways: strings.Split(os.Getenv("NEWAPI_BRIDGE_GATEWAYS"), ","),
 		TLSCert: os.Getenv("NEWAPI_BRIDGE_TLS_CERT"), TLSKey: os.Getenv("NEWAPI_BRIDGE_TLS_KEY"), TLSCA: os.Getenv("NEWAPI_BRIDGE_TLS_CA"), PeerName: os.Getenv("NEWAPI_BRIDGE_PEER_NAME"),
 		Capability: os.Getenv("NEWAPI_BRIDGE_READ_CAPABILITY"), MatchCapability: os.Getenv("NEWAPI_BRIDGE_MATCH_CAPABILITY"), EventCapability: os.Getenv("NEWAPI_BRIDGE_EVENT_CAPABILITY"), AutomationCapability: os.Getenv("NEWAPI_BRIDGE_AUTOMATION_CAPABILITY"), NotifyCapability: os.Getenv("NEWAPI_BRIDGE_NOTIFY_CAPABILITY")}
 	client, err := nativedata.New(input)
 	if err != nil {
-		return nil, nil, err
+		return nativeDependencies{}, err
 	}
 	if err := verifier.BindNetworkInstance(client.NetworkInstance()); err != nil {
 		client.Close()
-		return nil, nil, err
+		return nativeDependencies{}, err
 	}
-	return verifier, client, nil
+	return nativeDependencies{verifier: verifier, client: client}, nil
 }
 
 func networkHandler(handlers map[string]http.Handler) http.Handler {
