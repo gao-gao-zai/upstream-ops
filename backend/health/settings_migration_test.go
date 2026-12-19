@@ -35,7 +35,9 @@ func TestHealthSettingsPreserveLegacyOverridesAcrossFirstMigration(t *testing.T)
 	view, err := svc.Settings(false)
 	require.NoError(t, err)
 	require.True(t, migrated)
-	trace.check(t, 4, 0)
+	// The initial settings miss and concurrent migration require reloading
+	// both settings and targets. Subsequent requests use the normal path.
+	trace.check(t, 6, 2, 0)
 	require.Equal(t, 300, view.Defaults.StaleAfterSeconds)
 	require.Len(t, view.Targets, 1)
 	target := view.Targets[0]
@@ -55,8 +57,10 @@ func TestHealthSettingsPreserveLegacyOverridesAcrossFirstMigration(t *testing.T)
 			PollIntervalSeconds:  target.PollIntervalSecondsOverride,
 		},
 	}}))
+	trace.statements = nil
 	saved, err := svc.Settings(false)
 	require.NoError(t, err)
+	trace.check(t, 4, 1, 0)
 	require.Len(t, saved.Targets, 1)
 	got := saved.Targets[0]
 	require.True(t, got.Enabled)
