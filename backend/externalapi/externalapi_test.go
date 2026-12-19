@@ -486,12 +486,24 @@ func TestWebSocketEnforcesConnectionLimitAndClosesRevokedClient(t *testing.T) {
 	if err := env.repo.Revoke(credential.Client.ID, time.Now()); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	var message ErrorMessage
-	if err := websocket.JSON.Receive(first, &message); err != nil {
-		t.Fatalf("receive revocation: %v", err)
+	// A heartbeat may already be queued while the second dial or Revoke
+	// completes. Keep one deadline across all reads so a missing revocation
+	// still fails even if the server continues to send heartbeats.
+	if err := first.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
-	if message.Op != "error" || message.Code != "credential_revoked" {
-		t.Fatalf("message = %#v", message)
+	for {
+		var message ErrorMessage
+		if err := websocket.JSON.Receive(first, &message); err != nil {
+			t.Fatalf("receive revocation: %v", err)
+		}
+		if message.Op == "heartbeat" {
+			continue
+		}
+		if message.Op != "error" || message.Code != "credential_revoked" {
+			t.Fatalf("message = %#v", message)
+		}
+		break
 	}
 }
 
