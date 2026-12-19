@@ -216,7 +216,13 @@ Accept: application/json
 
 ## 设置和敏感数据边界
 
-`PUT /v1/settings/config` 和 `POST /v1/settings/apply` 遇到并发修改或调度任务繁忙时可返回 `409 settings_busy`。此次请求未提交变更，首次响应包含 `Retry-After: 5`。收到 `error.details.retry_with_new_idempotency_key=true` 后，请等待 5 秒，再使用新的 `Idempotency-Key` 发起请求。原键在 24 小时内仍会重放旧的 409。其他冲突或结果未知时，请先核对原请求状态。
+`PUT /v1/settings/config` 和 `POST /v1/settings/apply` 的冲突响应按 `error.code` 区分。原幂等键在 24 小时内仍会重放旧的 409。
+
+- `settings_busy` 表示另一个请求正在更新设置、调度任务繁忙或提交前等待超时。此次请求未提交变更，首次响应包含 `Retry-After: 5`。仅当 `error.details.retry_with_new_idempotency_key=true` 时，才可等待 5 秒后使用新的 `Idempotency-Key` 自动重试。
+- `settings_changed` 表示本次请求读取后检测到文件版本变化，未覆盖文件或切换运行配置。禁止自动重试。先用 `GET /v1/settings/config` 重新读取，合并需要保留的改动并核对完整分区，再用新键提交或应用。
+- `settings_saved_not_applied` 表示 `PUT` 已成功替换配置文件，但超时、取消或停机阻止了运行态切换。禁止自动重试或盲目回写旧文件。重读并核对文件后，若仍需应用，请用新键请求 `POST /v1/settings/apply`。
+
+后两类冲突均不提供 `Retry-After` 或自动重试标志。其他冲突或请求结果未知时，请先核对原请求状态。
 
 `PUT` 会同时保存并应用变更。`POST` 应用已有文件，失败时保留原运行配置及文件中的草稿。
 

@@ -296,3 +296,71 @@ func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestSettingsChangedRequiresMergeAndReplaysConflict(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("AUTH_ENABLED", "false")
+	db := openTestDB(t)
+	auth := externalapi.NewAuthenticator(storage.NewExternalAPIClients(db), externalapi.DefaultCatalog())
+	credential, err := auth.Create(externalapi.ClientInput{Name: "settings", Enabled: true, Scopes: []string{externalapi.ScopeSettingsManage}})
+	require.NoError(t, err)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPut, "/v1/settings/config", `{"app":{"title":"stale"}}`},
+		{http.MethodPost, "/v1/settings/apply", `{}`},
+		{http.MethodPost, "/api/settings/apply", `{}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, config.Save(path, &config.Config{}))
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			attempts := 0
+			mgr := runtimeconfig.New(path, "", log, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, func(sc config.SchedulerConfig, pc config.ProxyConfig) *scheduler.Scheduler {
+				attempts++
+				require.NoError(t, config.Save(path, &config.Config{App: config.AppConfig{Title: "other writer"}}))
+				return scheduler.New(sc, nil, nil, nil, nil, nil, nil, nil, pc, nil, nil, nil, log)
+			})
+			defer mgr.StopScheduler()
+			router := gin.New()
+			deps := &Deps{DB: db, ExternalAuth: auth, Runtime: mgr, Log: log}
+			RegisterExternal(router, deps)
+			registerSettings(router.Group("/api"), deps)
+			send := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+credential.APIKey)
+				req.Header.Set("Idempotency-Key", tc.method+"-changed")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				return rec
+			}
+			rec := send()
+			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			require.Empty(t, rec.Header().Get("Retry-After"))
+			require.Contains(t, rec.Body.String(), `"code":"settings_changed"`)
+			require.Contains(t, rec.Body.String(), "重新读取并合并")
+			require.NotContains(t, rec.Body.String(), "retry_with_new_idempotency_key")
+			if strings.HasPrefix(tc.path, "/v1/") {
+				replay := send()
+				require.Equal(t, http.StatusConflict, replay.Code)
+				require.Equal(t, "true", replay.Header().Get("X-Idempotent-Replay"))
+				require.Equal(t, rec.Body.String(), replay.Body.String())
+				require.Empty(t, replay.Header().Get("Retry-After"))
+			}
+			require.Equal(t, 1, attempts)
+			cfg, err := config.LoadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, "other writer", cfg.App.Title)
+		})
+	}
+}
+
+func TestExternalSettingsSavedButNotAppliedDisallowsRetry(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPut, "/v1/settings/config", nil)
+	respondExternalSettings(c, nil, runtimeconfig.ErrSavedNotApplied)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	require.Empty(t, rec.Header().Get("Retry-After"))
+	require.Contains(t, rec.Body.String(), "settings_saved_not_applied")
+	require.NotContains(t, rec.Body.String(), "retry_with_new_idempotency_key")
+}

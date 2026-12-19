@@ -24,11 +24,13 @@ import (
 type SchedulerFactory func(config.SchedulerConfig, config.ProxyConfig) *scheduler.Scheduler
 
 type Manager struct {
-	// Serialize edits. Shutdown only waits for the final commit, never for
-	// the idle window, config parsing or identity database work.
+	// Serialize edits. Shutdown only waits for in-memory publication, never
+	// for the idle window, filesystem or identity database work.
 	updateMu         sync.Mutex
 	mu               sync.RWMutex
 	configPath       string
+	statFile         func(string) (os.FileInfo, error)
+	prepareCommit    func(*config.StagedFile, context.Context) (func() error, error)
 	securitySecret   string
 	log              *slog.Logger
 	dispatcher       *notify.Dispatcher
@@ -63,6 +65,8 @@ func New(
 ) *Manager {
 	return &Manager{
 		configPath:       configPath,
+		statFile:         os.Stat,
+		prepareCommit:    (*config.StagedFile).PrepareCommit,
 		securitySecret:   securitySecret,
 		log:              log,
 		dispatcher:       dispatcher,
@@ -219,9 +223,11 @@ func unauthorized(c *gin.Context) {
 }
 
 var (
-	ErrBusy  = scheduler.ErrBusy
-	ErrRead  = errors.New("read settings")
-	ErrWrite = errors.New("write settings")
+	ErrBusy            = scheduler.ErrBusy
+	ErrChanged         = errors.New("settings file changed")
+	ErrSavedNotApplied = errors.New("settings saved but not applied")
+	ErrRead            = errors.New("read settings")
+	ErrWrite           = errors.New("write settings")
 )
 
 func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
@@ -229,7 +235,8 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 }
 
 // UpdateFile serializes edits with reloads. The Web UI can save a draft;
-// the external API edits and applies in a single transaction.
+// the external API saves and applies in one request. A successful rename
+// cannot be rolled back safely if shutdown or cancellation wins the race.
 func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), apply bool) (result *ApplyResult, err error) {
 	if !m.updateMu.TryLock() {
 		return nil, ErrBusy
@@ -239,7 +246,7 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	defer func() {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrSavedNotApplied) {
 			err = fmt.Errorf("%w: %w", ErrBusy, err)
 		}
 	}()
@@ -253,7 +260,10 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 
 	var staged *config.StagedFile
 	var cfg *config.Config
-	initial, statErr := os.Stat(path)
+	initial, statErr := m.statFile(path)
+	if path != "" && statErr != nil && !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("%w: %w", ErrRead, statErr)
+	}
 	if edit == nil {
 		cfg, err = config.Load(path)
 	} else {
@@ -279,42 +289,58 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 	prepare := func() error {
 		// An apply-only reload can lose its lease while waiting for idle too.
 		if staged == nil {
-			return egress.CheckClusterLease(ctx)
-		}
-		var err error
-		rename, err = staged.PrepareCommit(ctx)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrWrite, err)
-		}
-		return nil
-	}
-	commit := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if m.schedulerStopped {
-			return errors.New("runtime config is shutting down")
-		}
-		if path != "" {
-			current, err := os.Stat(path)
-			if !sameFile(initial, statErr, current, err) {
-				return ErrBusy
+			if err := egress.CheckClusterLease(ctx); err != nil {
+				return err
 			}
-		}
-		if rename != nil {
-			if err := rename(); err != nil {
+		} else {
+			var err error
+			rename, err = m.prepareCommit(staged, ctx)
+			if err != nil {
 				return fmt.Errorf("%w: %w", ErrWrite, err)
 			}
 		}
+		// Keep admissions open throughout the potentially slow shared-volume
+		// check. StartReplacing rechecks idle afterwards, before publication.
+		if path != "" {
+			current, err := m.statFile(path)
+			if err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("%w: %w", ErrRead, err)
+			}
+			if !sameFile(initial, statErr, current, err) {
+				return ErrChanged
+			}
+		}
+		return ctx.Err()
+	}
+	// Called with m.mu held. Recheck after each potentially blocking step.
+	check := func() error {
+		if m.schedulerStopped {
+			return errors.New("runtime config is shutting down")
+		}
+		return ctx.Err()
+	}
+	saved := false
+	persist := func() error {
+		if rename == nil {
+			return nil
+		}
+		m.mu.RLock()
+		err := check()
+		m.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		if err := rename(); err != nil {
+			return fmt.Errorf("%w: %w", ErrWrite, err)
+		}
+		saved = true
 		return nil
 	}
 	if !apply {
 		if err := prepare(); err != nil {
 			return nil, err
 		}
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		return nil, commit()
+		return nil, persist()
 	}
 	newSigner, err := buildSigner(cfg.Auth, m.securitySecret)
 	if err != nil {
@@ -327,10 +353,10 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 	if newScheduler == nil {
 		return nil, errors.New("scheduler factory returned nil")
 	}
-	err = newScheduler.StartReplacing(ctx, oldScheduler, prepare, func() error {
+	err = newScheduler.StartReplacingWithPersistence(ctx, oldScheduler, prepare, persist, func() error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if err := commit(); err != nil {
+		if err := check(); err != nil {
 			return err
 		}
 		m.applyServices(cfg)
@@ -344,6 +370,9 @@ func (m *Manager) UpdateFile(ctx context.Context, edit func(*config.Config), app
 	if err != nil {
 		if newScheduler != oldScheduler {
 			newScheduler.Stop()
+		}
+		if saved {
+			return nil, fmt.Errorf("%w: %w", ErrSavedNotApplied, err)
 		}
 		return nil, err
 	}

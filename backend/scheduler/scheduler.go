@@ -29,11 +29,12 @@ const (
 )
 
 type Scheduler struct {
-	mu      sync.RWMutex
-	cron    *cron.Cron
-	stopped bool
-	active  int
-	idle    chan struct{} // closed when the last callback finishes publishing
+	mu       sync.RWMutex
+	cron     *cron.Cron
+	stopped  bool
+	retiring context.Context // pending publication, expires even if storage stalls
+	active   int
+	idle     chan struct{} // closed when the last callback finishes publishing
 
 	cfg             config.SchedulerConfig
 	log             *slog.Logger
@@ -177,10 +178,17 @@ func (s *Scheduler) Start() error {
 var ErrBusy = errors.New("scheduler busy; retry configuration update")
 
 // StartReplacing registers a new engine before touching the live scheduler.
-// prepare may perform I/O while old jobs keep running. commit must be brief:
-// it runs only after all old callbacks finish and admissions are fenced.
-// It must not call either scheduler. Failure leaves the old scheduler live.
+// prepare may perform I/O while old jobs keep running. commit must be brief
+// and must not perform I/O or call either scheduler.
 func (s *Scheduler) StartReplacing(ctx context.Context, old *Scheduler, prepare, commit func() error) error {
+	return s.StartReplacingWithPersistence(ctx, old, prepare, nil, commit)
+}
+
+// StartReplacingWithPersistence reserves a quiet interval for persist, up to
+// ctx's deadline. Old ticks skip this interval without blocking on storage.
+// If persist succeeds, cancellation or Stop can still prevent the in-memory
+// commit. The caller must distinguish this from a failed write.
+func (s *Scheduler) StartReplacingWithPersistence(ctx context.Context, old *Scheduler, prepare, persist, commit func() error) error {
 	if old == s {
 		return errors.New("cannot replace scheduler with itself")
 	}
@@ -190,7 +198,7 @@ func (s *Scheduler) StartReplacing(ctx context.Context, old *Scheduler, prepare,
 		return errors.New("scheduler is stopped")
 	}
 	if s.cron != nil {
-		if old != nil || prepare != nil || commit != nil {
+		if old != nil || prepare != nil || persist != nil || commit != nil {
 			return errors.New("replacement scheduler already running")
 		}
 		return nil
@@ -231,14 +239,24 @@ func (s *Scheduler) StartReplacing(ctx context.Context, old *Scheduler, prepare,
 	if old != nil {
 		// A job may have started while verifying the cluster lease.
 		// Never wait on I/O in the admission critical section.
-		if err := old.retire(ctx, commit); err != nil {
+		if err := old.retire(ctx, persist, commit); err != nil {
 			return err
 		}
 		s.temporaryRatioSucceeded = old.temporaryRatioSucceeded
 		old.Stop()
-	} else if commit != nil {
-		if err := commit(); err != nil {
+	} else {
+		if persist != nil {
+			if err := persist(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if commit != nil {
+			if err := commit(); err != nil {
+				return err
+			}
 		}
 	}
 	s.cron = engine
@@ -286,17 +304,44 @@ func (s *Scheduler) waitIdle(ctx context.Context) error {
 	}
 }
 
-func (s *Scheduler) retire(ctx context.Context, commit func() error) error {
+func (s *Scheduler) reserveHandoff(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
 		return errors.New("scheduler is stopped")
 	}
-	if s.active != 0 {
+	if s.active != 0 || s.retiring != nil {
 		return ErrBusy
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	s.retiring = ctx
+	return nil
+}
+
+func (s *Scheduler) retire(ctx context.Context, persist, commit func() error) error {
+	if err := s.reserveHandoff(ctx); err != nil {
+		return err
+	}
+	var err error
+	if persist != nil {
+		err = persist()
+	}
+	// Admission resumes as soon as ctx expires, even if persist hasn't
+	// returned. Check that same context under the admission lock so a late
+	// write can never publish a new scheduler alongside a resumed old job.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retiring = nil
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.stopped {
+		return errors.New("scheduler is stopped")
 	}
 	if commit != nil {
 		if err := commit(); err != nil {
@@ -337,7 +382,7 @@ func (s *Scheduler) wrapJob(job scheduledJob) func() {
 		}
 
 		s.mu.Lock()
-		if s.stopped {
+		if s.stopped || (s.retiring != nil && s.retiring.Err() == nil) {
 			s.mu.Unlock()
 			return
 		}

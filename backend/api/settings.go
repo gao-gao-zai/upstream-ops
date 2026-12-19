@@ -155,7 +155,7 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 		cfg.Proxy = in.Proxy
 		cfg.Upstream = in.Upstream.WithDefaults()
 	}, false)
-	if settingsBusy(c, err) {
+	if settingsConflict(c, err) {
 		return
 	}
 	if err != nil {
@@ -173,7 +173,7 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 
 func applySettingsConfig(c *gin.Context, d *Deps) {
 	result, err := d.Runtime.UpdateFile(c.Request.Context(), nil, true)
-	if settingsBusy(c, err) {
+	if settingsConflict(c, err) {
 		return
 	}
 	if err != nil {
@@ -183,7 +183,20 @@ func applySettingsConfig(c *gin.Context, d *Deps) {
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
 
-func settingsBusy(c *gin.Context, err error) bool {
+const (
+	settingsChangedMessage = "配置文件已变更，请重新读取并合并修改后再提交，不要自动重试"
+	settingsSavedMessage   = "配置文件已写入，但未应用到运行时，请重新读取并核对后再应用，不要自动重试"
+)
+
+func settingsConflict(c *gin.Context, err error) bool {
+	if errors.Is(err, runtimeconfig.ErrChanged) {
+		c.JSON(http.StatusConflict, gin.H{"code": "settings_changed", "error": settingsChangedMessage})
+		return true
+	}
+	if errors.Is(err, runtimeconfig.ErrSavedNotApplied) {
+		c.JSON(http.StatusConflict, gin.H{"code": "settings_saved_not_applied", "error": settingsSavedMessage})
+		return true
+	}
 	if !errors.Is(err, runtimeconfig.ErrBusy) {
 		return false
 	}

@@ -699,6 +699,10 @@ func registerExternalSettings(g *gin.RouterGroup, d *Deps) {
 func respondExternalSettings(c *gin.Context, result *runtimeconfig.ApplyResult, err error) {
 	if err != nil {
 		switch {
+		case errors.Is(err, runtimeconfig.ErrChanged):
+			externalJSONError(c, http.StatusConflict, "settings_changed", settingsChangedMessage, nil)
+		case errors.Is(err, runtimeconfig.ErrSavedNotApplied):
+			externalJSONError(c, http.StatusConflict, "settings_saved_not_applied", settingsSavedMessage, nil)
 		case errors.Is(err, runtimeconfig.ErrBusy):
 			c.Header("Retry-After", "5")
 			externalJSONError(c, http.StatusConflict, "settings_busy", "本次设置未提交，请在 5 秒后使用新的 Idempotency-Key 重试", gin.H{"retry_with_new_idempotency_key": true})
