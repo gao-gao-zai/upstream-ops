@@ -547,6 +547,9 @@ func TestNativeKeyAssociationInventoryAndMigration(t *testing.T) {
 						duplicate.ID = 0
 						require.Error(t, db.Create(&duplicate).Error)
 					}
+					t.Run("margin-across-key-rotation", func(t *testing.T) {
+						exerciseMarginAcrossKeyRotation(t, db)
+					})
 				})
 			}
 		})
