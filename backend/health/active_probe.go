@@ -35,6 +35,7 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var firstErr, persistenceErr error
+	var retry [][]storage.HealthObservation
 	for outcome := range s.runBackfillProbes(dispatchCtx, dueTargets, settings) {
 		if outcome.err != nil && !outcome.interrupted {
 			if firstErr == nil {
@@ -49,7 +50,14 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		if len(outcome.probes) == 0 {
 			continue
 		}
-		if _, err := s.repo.UpsertObservations(s.probeObservations(outcome)); err != nil {
+		rows := s.probeObservations(outcome)
+		if _, err := s.repo.UpsertObservations(rows); err != nil {
+			// A failed or ambiguous commit may still have populated GORM IDs.
+			// Retry only by the original physical request's unique source key.
+			for i := range rows {
+				rows[i].ID = 0
+			}
+			retry = append(retry, rows)
 			if persistenceErr == nil {
 				persistenceErr = err
 				cancel()
@@ -60,6 +68,18 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 			if err := s.refreshSnapshots(dispatchCtx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil && ctx.Err() == nil {
 				persistenceErr = err
 				cancel()
+			}
+		}
+	}
+	if len(retry) != 0 {
+		// One shared retry budget, after the other completed groups. Never
+		// issue another supplier request, even after an ambiguous commit.
+		retryCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer stop()
+		repo := s.repo.WithContext(retryCtx)
+		for _, rows := range retry {
+			if _, err := repo.UpsertObservations(rows); err != nil {
+				return errors.Join(persistenceErr, fmt.Errorf("retry probe observations: %w", err))
 			}
 		}
 	}

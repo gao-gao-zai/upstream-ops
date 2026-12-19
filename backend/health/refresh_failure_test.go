@@ -17,11 +17,13 @@ func TestPersistenceFailureDrainsCompletedProbeGroups(t *testing.T) {
 	for _, tc := range []struct {
 		stage     string
 		refreshes int
+		inserts   int
 		requests  int
 		tokens    int64
 	}{
-		{"snapshot refresh", 1, 2, 30},
-		{"observation insert", 0, 1, 20},
+		{"snapshot refresh", 1, 2, 2, 30},
+		{"observation insert", 0, 3, 2, 30},
+		{"persistent insert failure", 0, 3, 1, 20},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			repo, db := openBackfillTestRepoWithDB(t)
@@ -71,7 +73,7 @@ func TestPersistenceFailureDrainsCompletedProbeGroups(t *testing.T) {
 			require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:fail-insert", func(tx *gorm.DB) {
 				if tx.Statement.Table == "health_observations" {
 					inserts++
-					if inserts == 1 && tc.stage == "observation insert" {
+					if (inserts == 1 && tc.stage == "observation insert") || (tc.stage == "persistent insert failure" && inserts != 2) {
 						fail(tx)
 					}
 				}
@@ -88,7 +90,7 @@ func TestPersistenceFailureDrainsCompletedProbeGroups(t *testing.T) {
 			require.ErrorIs(t, err, injected)
 			require.NoError(t, watchdog.Err(), "backfill waited for a blocked supplier")
 			require.EqualValues(t, 3, calls.Load())
-			require.Equal(t, 2, inserts)
+			require.Equal(t, tc.inserts, inserts)
 			require.Equal(t, tc.refreshes, refreshes)
 			rows, err := repo.ProbeConsumptionObservations(now.Add(-time.Minute), now.Add(time.Minute))
 			require.NoError(t, err)
