@@ -98,3 +98,33 @@ func TestSelectedHealthReadsPreserveLegacyOverridesBeforeMigration(t *testing.T)
 	require.Equal(t, migrated[0].BackfillDelaySecondsOverride, read[0].BackfillDelaySecondsOverride)
 	require.Equal(t, migrated[0].PollIntervalSecondsOverride, read[0].PollIntervalSecondsOverride)
 }
+
+func TestLoadHealthTargetsUsesWinningMigration(t *testing.T) {
+	repo := openHealthTestDB(t)
+	require.NoError(t, repo.db.Delete(&HealthSettings{}, 1).Error)
+	legacy := HealthTarget{DownstreamID: 1, DownstreamChannelID: 9, Name: "legacy", StaleAfterSeconds: 900}
+	require.NoError(t, repo.db.Create(&legacy).Error)
+
+	// Another writer initializes and edits the defaults after our initial
+	// lookup misses. We must neither fail on the duplicate nor reuse defaults.
+	migrated := false
+	require.NoError(t, repo.db.Callback().Query().After("gorm:query").Register("test:concurrent-initializer", func(tx *gorm.DB) {
+		if migrated || tx.Statement.Table != "health_settings" {
+			return
+		}
+		migrated = true
+		settings, err := repo.Settings()
+		require.NoError(t, err)
+		settings.BackfillDelaySeconds = 150
+		require.NoError(t, repo.UpdateSettings(*settings, nil))
+	}))
+	targets, settings, err := repo.LoadHealthTargets(false, -1, []uint{legacy.ID})
+	require.NoError(t, err)
+	require.True(t, migrated)
+	require.Equal(t, 150, settings.BackfillDelaySeconds)
+	require.Len(t, targets, 1)
+	require.Equal(t, 150, targets[0].BackfillDelaySeconds)
+	require.Nil(t, targets[0].BackfillDelaySecondsOverride)
+	require.Equal(t, &legacy.StaleAfterSeconds, targets[0].StaleAfterSecondsOverride)
+	require.Equal(t, 900, targets[0].EffectiveThresholds.Unknown.StaleAfterSeconds)
+}

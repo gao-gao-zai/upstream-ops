@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Health struct {
@@ -250,23 +251,33 @@ func legacyHealthOverrides(target *HealthTarget, settings HealthSettings) map[st
 }
 
 func (r *Health) Settings() (*HealthSettings, error) {
-	return r.settingsForTargets(nil)
+	settings, _, err := r.settingsForTargets()
+	return settings, err
 }
 
-func (r *Health) settingsForTargets(selected []HealthTarget) (*HealthSettings, error) {
+// The second result indicates a read-only load before the first migration.
+func (r *Health) settingsForTargets() (*HealthSettings, bool, error) {
 	var settings HealthSettings
 	err := r.db.First(&settings, 1).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		settings = defaultHealthSettings()
-		for i := range selected {
-			legacyHealthOverrides(&selected[i], settings)
-		}
 		if r.readOnly {
-			return &settings, nil
+			return &settings, true, nil
 		}
 		err := r.db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(&settings).Error; err != nil {
-				return err
+			result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&settings)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				// Another initializer committed both settings and overrides.
+				// Use its policy and never reapply legacy values to migrated rows.
+				settings = HealthSettings{}
+				if err := tx.First(&settings, 1).Error; err != nil {
+					return err
+				}
+				normalizeHealthSettings(&settings)
+				return nil
 			}
 			var targets []HealthTarget
 			if err := tx.Find(&targets).Error; err != nil {
@@ -283,17 +294,17 @@ func (r *Health) settingsForTargets(selected []HealthTarget) (*HealthSettings, e
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return &settings, nil
+		return &settings, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	stored := settings
 	normalizeHealthSettings(&settings)
 	if r.readOnly {
-		return &settings, nil
+		return &settings, false, nil
 	}
 	updates := map[string]any{}
 	if stored.ThresholdsJSON != settings.ThresholdsJSON {
@@ -340,10 +351,10 @@ func (r *Health) settingsForTargets(selected []HealthTarget) (*HealthSettings, e
 	}
 	if len(updates) > 0 {
 		if err := r.db.Model(&HealthSettings{}).Where("id = ?", settings.ID).Updates(updates).Error; err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return &settings, nil
+	return &settings, false, nil
 }
 
 func NormalizeHealthBackfillIntervals(settings *HealthSettings) {
@@ -482,6 +493,13 @@ func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) (
 	if ids != nil && len(ids) == 0 {
 		return nil, nil, nil
 	}
+	// Settings and migrated overrides commit together. Reading settings first
+	// prevents applying a post-migration policy to pre-migration target rows.
+	// The migration leaves the legacy columns intact if it commits between reads.
+	settings, legacy, err := r.settingsForTargets()
+	if err != nil {
+		return nil, nil, err
+	}
 	var list []HealthTarget
 	q := r.nativeScope.targets(r.db).Limit(limit).Order("retired_at IS NOT NULL ASC").Order("name ASC")
 	if ids != nil {
@@ -493,15 +511,11 @@ func (r *Health) LoadHealthTargets(includeRetired bool, limit int, ids []uint) (
 	if err := q.Find(&list).Error; err != nil {
 		return nil, nil, err
 	}
-	settings, err := r.settingsForTargets(list)
-	if err != nil {
-		return nil, nil, err
-	}
 	for i := range list {
-		hydrateHealthTarget(&list[i], *settings)
-		if list[i].ThresholdOverrides != nil && strings.TrimSpace(list[i].ThresholdOverridesJSON) == "" {
-			list[i].ThresholdOverridesJSON = EncodeHealthThresholdPolicy(*list[i].ThresholdOverrides)
+		if legacy {
+			legacyHealthOverrides(&list[i], *settings)
 		}
+		hydrateHealthTarget(&list[i], *settings)
 	}
 	return list, settings, nil
 }
