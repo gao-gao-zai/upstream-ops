@@ -647,45 +647,94 @@ func TestBackfillRetainsKeyDiagnosticsWithoutChangingAvailability(t *testing.T) 
 	}
 }
 
-func TestBackfillStaleTargetsPersistsEveryProbeAttempt(t *testing.T) {
-	repo := openBackfillTestRepo(t)
-	now := time.Now().Truncate(time.Millisecond)
-	if err := repo.SyncTargets(1, []storage.HealthTarget{{
-		DownstreamChannelID: 20, Name: "retry-counted", RemoteStatus: 1,
-		UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
-		AutoBackfillEnabled: true, BackfillModel: "probe-model",
-		BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
-	}}, now); err != nil {
-		t.Fatal(err)
-	}
-	targets, err := repo.ListTargets(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
-		{StartedAt: now, StatusCode: 503, Success: false},
-		{StartedAt: now.Add(time.Millisecond), StatusCode: 502, Success: false},
-		{StartedAt: now.Add(2 * time.Millisecond), StatusCode: 200, Success: true},
-	}}
-	service := &Service{repo: repo, upstream: upstream}
+func TestProbeRetriesOneHealthVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		success bool
+		code    int
+	}{
+		{"eventual success", true, 200},
+		{"exhausted retries", false, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := openBackfillTestRepo(t)
+			now := time.Now().Truncate(time.Millisecond)
+			start, end := now.Add(-time.Second), now.Add(time.Minute)
+			require.NoError(t, repo.SyncTargets(1, []storage.HealthTarget{{
+				DownstreamChannelID: 20, Name: "retry-counted", RemoteStatus: 1,
+				UpstreamChannelID: 2, UpstreamKeyID: 22, PollIntervalSeconds: 30,
+				AutoBackfillEnabled: true, BackfillModel: "probe-model",
+				BackfillAPIFormat: connector.HealthProbeAPIFormatOpenAIChat,
+			}}, now))
+			targets, err := repo.ListTargets(false)
+			require.NoError(t, err)
+			require.Len(t, targets, 1)
+			id := targets[0].ID
+			ids := []uint{id}
+			tokens := int64(7)
+			upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
+				{StartedAt: now, StatusCode: 503, PromptTokens: &tokens},
+				{StartedAt: now.Add(time.Millisecond), StatusCode: 502, PromptTokens: &tokens},
+				{StartedAt: now.Add(2 * time.Millisecond), StatusCode: tc.code, Success: tc.success, PromptTokens: &tokens},
+			}}
+			service := &Service{repo: repo, upstream: upstream}
+			require.NoError(t, service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}))
+			_, calls := upstream.counts()
+			require.Equal(t, 3, calls)
 
-	if err := service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := repo.Observations([]uint{targets[0].ID}, now.Add(-time.Second), now.Add(time.Second))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 3 {
-		t.Fatalf("observations = %d, want 3", len(rows))
-	}
-	metrics := summarize(rows)
-	if metrics.RequestCount != 3 || metrics.SuccessCount != 1 || metrics.FailureCount != 2 {
-		t.Fatalf("metrics = %#v, want 3 requests with 2 failures and 1 success", metrics)
+			rows, err := repo.MetricObservations(ids, start, end)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			metrics := summarize(rows)
+			assert.Equal(t, 1, metrics.RequestCount)
+			assert.Equal(t, tc.success, rows[0].Success)
+			assert.Equal(t, tc.code, rows[0].StatusCode)
+			if tc.success {
+				assert.Equal(t, 0, metrics.FailureCount)
+				assert.Equal(t, 1, metrics.SuccessCount)
+			} else {
+				assert.Equal(t, 1, metrics.FailureCount)
+				assert.Equal(t, 0, metrics.SuccessCount)
+			}
+			overview, err := repo.OverviewObservationsBounded(ids, start, end, 2)
+			require.NoError(t, err)
+			require.Len(t, overview, 1)
+			page, total, err := repo.ObservationsPage(id, start, end, 1, 1)
+			require.NoError(t, err)
+			require.Len(t, page, 1)
+			assert.Equal(t, int64(1), total)
+			assert.Equal(t, tc.success, page[0].Success)
+			recovery, err := repo.RecoveryObservations(id, start, end, storage.DefaultHealthThresholdPolicy())
+			require.NoError(t, err)
+			require.Len(t, recovery, 1)
+			assert.Equal(t, tc.success, recovery[0].Success)
+			assert.False(t, halfOpenFailureLimitReached(recovery, 2), "one probe cannot exhaust a two-failure recovery budget")
+			assert.Equal(t, metrics.FailureCount, consecutiveFailures(recovery))
+			target := targets[0]
+			target.Enabled = true
+			snapshot := evaluateTargetWithPolicy(target, rows, nil, start, now.Add(5*time.Second), storage.DefaultHealthThresholdPolicy())
+			assert.Equal(t, 1, snapshot.RequestCount)
+			assert.Equal(t, 1, snapshot.UpstreamCount)
+			assert.Equal(t, metrics.FailureCount, snapshot.FailureCount)
+
+			physical, err := repo.ProbeConsumptionObservations(start, end)
+			require.NoError(t, err)
+			require.Len(t, physical, 3)
+			cost := aggregateProbeConsumptionAggregates(physical, nil, nil)
+			assert.Equal(t, 3, cost.Total.RequestCount)
+			assert.Equal(t, int64(21), cost.Total.TotalTokens)
+
+			// A separate invocation with the same timestamp is a new probe.
+			upstream.result = &connector.HealthProbeResult{StartedAt: rows[0].StartedAt, Success: true, StatusCode: 200}
+			require.NoError(t, service.backfillStaleTargets(context.Background(), targets, now.Add(5*time.Minute), storage.HealthSettings{}))
+			rows, err = repo.MetricObservations(ids, start, end)
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+		})
 	}
 }
 
-func TestBackfillStaleTargetsFansOutEveryProbeAttempt(t *testing.T) {
+func TestSharedProbeRetriesOneVerdictPerTarget(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now().Truncate(time.Millisecond)
 	if err := repo.SyncTargets(1, []storage.HealthTarget{
@@ -727,41 +776,18 @@ func TestBackfillStaleTargetsFansOutEveryProbeAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 4 {
-		t.Fatalf("observations = %d, want 4", len(rows))
-	}
-	counts := make(map[uint]struct {
-		success int
-		failure int
-	})
-	requestCounts := make(map[string]int)
-	for _, row := range rows {
-		if row.ProbeRequestID == "" {
-			t.Fatalf("observation %#v is missing probe request ID", row)
-		}
-		requestCounts[row.ProbeRequestID]++
-		count := counts[row.TargetID]
-		if row.Success {
-			count.success++
-		} else {
-			count.failure++
-		}
-		counts[row.TargetID] = count
-	}
-	for _, target := range targets {
-		count := counts[target.ID]
-		if count.success != 1 || count.failure != 1 {
-			t.Fatalf("target %d attempts = %#v, want one success and one failure", target.ID, count)
-		}
-	}
-	if len(requestCounts) != 2 {
-		t.Fatalf("physical request IDs = %#v, want two retry attempts", requestCounts)
-	}
-	for requestID, count := range requestCounts {
-		if count != 2 {
-			t.Fatalf("request %s fan-out count = %d, want one observation per target", requestID, count)
-		}
-	}
+	require.Len(t, rows, 2)
+	assert.NotEqual(t, rows[0].TargetID, rows[1].TargetID)
+	assert.True(t, rows[0].Success && rows[1].Success)
+	assert.NotEmpty(t, rows[0].ProbeRequestID)
+	assert.Equal(t, rows[0].ProbeRequestID, rows[1].ProbeRequestID)
+
+	physical, err := repo.ProbeConsumptionObservations(now.Add(-time.Second), now.Add(time.Second))
+	require.NoError(t, err)
+	require.Len(t, physical, 4)
+	total := aggregateProbeConsumptionAggregates(physical, nil, nil).Total
+	assert.Equal(t, 2, total.RequestCount)
+	assert.Equal(t, 1, total.SuccessCount)
 }
 
 func TestClassifyErrorRecognizesContextDeadline(t *testing.T) {

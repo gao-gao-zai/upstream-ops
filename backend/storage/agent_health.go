@@ -31,7 +31,7 @@ func (r *Health) AgentHistory(ctx context.Context, targetID uint, start, end tim
 		return nil, errors.New("channel-bound native scope required")
 	}
 	targets := r.nativeScope.gateway(r.db.Model(&HealthTarget{})).Select("id")
-	q := r.db.WithContext(ctx).Where("target_id = ? AND target_id IN (?) AND started_at >= ? AND started_at < ?", targetID, targets, start, end)
+	q := healthVerdicts(r.db.WithContext(ctx)).Where("target_id = ? AND target_id IN (?) AND started_at >= ? AND started_at < ?", targetID, targets, start, end)
 	if r.nativeScope != nil && !r.nativeScope.AllUpstreams {
 		q = q.Where("(upstream_channel_id IN ? OR (upstream_channel_id = 0 AND source = ?))", r.nativeScope.UpstreamIDs, "downstream")
 	}

@@ -727,13 +727,21 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 			}
 		}
 		for _, target := range outcome.targets {
-			for _, attempt := range outcome.probes {
+			// Each target gets one verdict per scheduled probe. Keep every
+			// physical attempt for cost accounting, including failed retries.
+			rows := make([]storage.HealthObservation, 0, len(outcome.probes))
+			for i, attempt := range outcome.probes {
 				if attempt.result == nil {
 					continue
 				}
-				if err := s.saveBackfillObservation(target, attempt); err != nil {
-					return err
+				row := s.backfillObservation(target, attempt)
+				if i != len(outcome.probes)-1 {
+					row.MatchConfidence = storage.ProbeRetryAttempt
 				}
+				rows = append(rows, row)
+			}
+			if _, err := s.repo.UpsertObservations(rows); err != nil {
+				return err
 			}
 		}
 		if err := s.refreshSnapshots(ctx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil {
@@ -999,11 +1007,8 @@ func (s *Service) activeCollectTimeout(settings storage.HealthSettings) time.Dur
 	return time.Duration(storage.DefaultHealthCollectTimeout) * time.Second
 }
 
-func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt backfillProbeAttempt) error {
+func (s *Service) backfillObservation(target storage.HealthTarget, attempt backfillProbeAttempt) storage.HealthObservation {
 	probe := attempt.result
-	if probe == nil {
-		return nil
-	}
 	collectedAt := s.now()
 	startedAt := probe.StartedAt
 	if startedAt.IsZero() {
@@ -1030,8 +1035,7 @@ func (s *Service) saveBackfillObservation(target storage.HealthTarget, attempt b
 		}
 	}
 	calculateOutputSpeed(&observation)
-	_, err := s.repo.UpsertObservations([]storage.HealthObservation{observation})
-	return err
+	return observation
 }
 
 func (s *Service) probeWithRetry(ctx context.Context, target storage.HealthTarget, request connector.HealthProbeRequest) ([]backfillProbeAttempt, error) {
