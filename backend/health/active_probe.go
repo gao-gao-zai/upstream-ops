@@ -30,11 +30,12 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		return err
 	}
 
-	// Stop queued probes on early return, including persistence errors.
-	ctx, cancel := context.WithCancel(ctx)
+	// A persistence error stops dispatch and further refreshes. Drain the
+	// completed attempts so other groups do not lose their usage records.
+	dispatchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var firstErr error
-	for outcome := range s.runBackfillProbes(ctx, dueTargets, settings) {
+	var firstErr, persistenceErr error
+	for outcome := range s.runBackfillProbes(dispatchCtx, dueTargets, settings) {
 		if outcome.err != nil && !outcome.interrupted {
 			if firstErr == nil {
 				firstErr = outcome.err
@@ -49,18 +50,21 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 			continue
 		}
 		if _, err := s.repo.UpsertObservations(s.probeObservations(outcome)); err != nil {
-			return err
+			if persistenceErr == nil {
+				persistenceErr = err
+				cancel()
+			}
+			continue
 		}
-		if ctx.Err() == nil && !outcome.interrupted {
-			if err := s.refreshSnapshots(ctx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil {
-				// The dispatcher can already have other completed attempts queued.
-				// Drain their usage even if cancellation interrupted this refresh.
-				if ctx.Err() != nil {
-					continue
-				}
-				return err
+		if dispatchCtx.Err() == nil && !outcome.interrupted {
+			if err := s.refreshSnapshots(dispatchCtx, s.now(), storage.SortedTargetIDs(outcome.targets)...); err != nil && ctx.Err() == nil {
+				persistenceErr = err
+				cancel()
 			}
 		}
+	}
+	if persistenceErr != nil {
+		return persistenceErr
 	}
 	if err := ctx.Err(); err != nil {
 		return err
