@@ -34,9 +34,10 @@ it('requires an explicit fresh read and review after settings conflicts without 
       const code = ['settings_changed', 'settings_busy', 'settings_saved_not_applied'][writes.length - 1]
       return Response.json({ code, error: 'conflict' }, { status: 409 })
     }
-    if (!url.endsWith('/settings/config')) return Response.json({ data: [] })
-    if (init.cache !== 'no-store') return file('original')
-    if (++reads === 1) return Response.json({ error: 'offline' }, { status: 503 })
+    if (url.endsWith('/settings/config')) return file('original')
+    if (!url.endsWith('/settings/config?stable=true')) return Response.json({ data: [] })
+    if (init.cache !== 'no-store') return file('cached')
+    if (++reads === 1) return Response.json({ code: 'settings_busy', error: 'busy' }, { status: 409 })
     return file('server-' + reads)
   })
   render(<SettingsPage />)

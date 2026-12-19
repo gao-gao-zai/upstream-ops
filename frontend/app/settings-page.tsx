@@ -357,7 +357,7 @@ export default function SettingsPage() {
     setReloading(true);
     try {
       // Explicitly bypass the shared query cache and any pre-conflict GET.
-      const fresh = await apiFetch<SystemConfigResponse>("/settings/config", {
+      const fresh = await apiFetch<SystemConfigResponse>("/settings/config?stable=true", {
         cache: "no-store",
       });
       const config = normalizeSystemConfig(fresh.config);
