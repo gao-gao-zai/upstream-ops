@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/connector/internal/apikeylist"
 	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/go-resty/resty/v2"
 )
@@ -757,14 +758,14 @@ func (c *Client) GetSubscriptionUsage(ctx context.Context, ch *connector.Channel
 }
 
 func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.APIKeyQuery) (*connector.APIKeyPage, error) {
-	page, pageSize := normalizeAPIKeyPage(query.Page, query.PageSize)
+	query = apikeylist.NormalizeQuery(query)
 	params := url.Values{}
-	params.Set("page", strconv.Itoa(page))
-	params.Set("page_size", strconv.Itoa(pageSize))
+	params.Set("page", strconv.Itoa(query.Page))
+	params.Set("page_size", strconv.Itoa(query.PageSize))
 	params.Set("sort_by", "created_at")
 	params.Set("sort_order", "desc")
-	if search := strings.TrimSpace(query.Search); search != "" {
-		params.Set("search", search)
+	if query.Search != "" {
+		params.Set("search", query.Search)
 	}
 	if status := strings.TrimSpace(query.Status); status != "" {
 		params.Set("status", status)
@@ -776,45 +777,20 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 	if err != nil {
 		return nil, fmt.Errorf("sub2api api keys: %w", err)
 	}
-	var raw struct {
-		Items    []sub2APIKey `json:"items"`
-		Total    int64        `json:"total"`
-		Page     int          `json:"page"`
-		PageSize int          `json:"page_size"`
-		Pages    int          `json:"pages"`
-	}
+	var raw apikeylist.Page[sub2APIKey]
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("sub2api api keys decode: %w", err)
 	}
 	groups, _ := c.sub2APIGroupMap(ctx, ch, session)
-	items := make([]connector.APIKey, 0, len(raw.Items))
-	for _, item := range raw.Items {
+	return raw.Result(query, func(item sub2APIKey) connector.APIKey {
 		key := item.toConnector()
 		if key.GroupID != nil {
 			if g, ok := groups[*key.GroupID]; ok {
-				key.GroupName = g.Name
-				key.GroupDescription = g.Description
-				key.GroupRatio = g.Ratio
+				apikeylist.SetGroup(&key, g)
 			}
 		}
-		items = append(items, key)
-	}
-	if raw.Page <= 0 {
-		raw.Page = page
-	}
-	if raw.PageSize <= 0 {
-		raw.PageSize = pageSize
-	}
-	if raw.Pages <= 0 {
-		raw.Pages = pagesFromTotal(raw.Total, raw.PageSize)
-	}
-	return &connector.APIKeyPage{
-		Items:    items,
-		Total:    raw.Total,
-		Page:     raw.Page,
-		PageSize: raw.PageSize,
-		Pages:    raw.Pages,
-	}, nil
+		return key
+	}), nil
 }
 
 func (c *Client) ListAPIKeyGroups(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) ([]connector.APIKeyGroup, error) {
@@ -1483,30 +1459,6 @@ func sub2APIKeyStatusForUpdate(status string) string {
 		return "inactive"
 	}
 	return status
-}
-
-func normalizeAPIKeyPage(page, pageSize int) (int, int) {
-	if page < 1 {
-		page = 1
-	}
-	if pageSize < 1 {
-		pageSize = 20
-	}
-	if pageSize > 100 {
-		pageSize = 100
-	}
-	return page, pageSize
-}
-
-func pagesFromTotal(total int64, pageSize int) int {
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	pages := int(math.Ceil(float64(total) / float64(pageSize)))
-	if pages < 1 {
-		return 1
-	}
-	return pages
 }
 
 func safeStringSlice(in []string) []string {
