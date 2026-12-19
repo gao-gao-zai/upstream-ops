@@ -123,6 +123,9 @@ func TestOverviewConsumptionIncludesUntargetedRetriesAndIndependentCharges(t *te
 		{Source: "upstream", SourceRecordID: "retry", ProbeRequestID: "retry", ProbePlanID: &plan.ID, UpstreamChannelID: 7, StartedAt: start, MatchConfidence: storage.ProbeRetryAttempt, PromptTokens: &tokens},
 		{TargetID: 1, Source: "upstream", SourceRecordID: "a", ProbeRequestID: "final", ProbePlanID: &plan.ID, UpstreamChannelID: 7, StartedAt: start, MatchConfidence: "active_probe", Success: true, CompletionTokens: &tokens},
 		{TargetID: 2, Source: "upstream", SourceRecordID: "b", ProbeRequestID: "final", ProbePlanID: &plan.ID, UpstreamChannelID: 7, StartedAt: start, MatchConfidence: "active_probe", Success: true, CompletionTokens: &tokens},
+	}).Error)
+	// SQLite cannot mix DEFAULT and explicit probe_plan_id values in one insert.
+	require.NoError(t, db.Create(&[]storage.HealthObservation{
 		{Source: "upstream", SourceRecordID: "legacy", UpstreamChannelID: 7, StartedAt: start, MatchConfidence: "active_probe"},
 		{Source: "upstream", SourceRecordID: "hidden", ProbeRequestID: "hidden", UpstreamChannelID: 8, StartedAt: start, MatchConfidence: "active_probe"},
 		{Source: "upstream", SourceRecordID: "next", ProbeRequestID: "next", UpstreamChannelID: 7, StartedAt: end, MatchConfidence: "active_probe"},
