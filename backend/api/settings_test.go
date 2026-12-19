@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/externalapi"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/scheduler"
@@ -209,43 +210,89 @@ func TestSettingsAndNotificationsDelegationCoordination(t *testing.T) {
 	assert.Equal(t, []string{"balance_low", "monitor_failed"}, cfgResp.Data.Config.Notifications.DelegatedEvents)
 }
 
-func TestExternalSettingsBusyAndInvalidLeaveOriginalFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, config.Save(path, &config.Config{App: config.AppConfig{Title: "original"}}))
+func TestExternalSettingsBusyReplayAndRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	t.Setenv("AUTH_ENABLED", "false")
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	entered, release := make(chan struct{}), make(chan struct{})
-	mgr := runtimeconfig.New(path, "", log, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, func(sc config.SchedulerConfig, pc config.ProxyConfig) *scheduler.Scheduler {
-		close(entered)
-		<-release
-		return scheduler.New(sc, nil, nil, nil, nil, nil, nil, nil, pc, nil, nil, nil, log)
-	})
-	defer mgr.StopScheduler()
-	router := gin.New()
-	registerExternalSettings(router.Group("/v1"), &Deps{Runtime: mgr})
-	put := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPut, "/v1/settings/config", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-		return rec
-	}
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- put(`{"app":{"title":"candidate"},"scheduler":{"rateCron":"invalid"}}`) }()
-	select {
-	case <-entered:
-	case rec := <-done:
-		t.Fatalf("settings request returned early: %d", rec.Code)
-	}
-	busy := put(`{"app":{"title":"concurrent"}}`)
-	close(release)
-	invalid := <-done
-	require.Equal(t, http.StatusConflict, busy.Code)
-	require.Equal(t, "5", busy.Header().Get("Retry-After"))
-	require.Contains(t, busy.Body.String(), "settings_busy")
-	require.Equal(t, http.StatusInternalServerError, invalid.Code)
-	require.Contains(t, invalid.Body.String(), "settings_apply_failed")
-	cfg, err := config.LoadFile(path)
+	db := openTestDB(t)
+	auth := externalapi.NewAuthenticator(storage.NewExternalAPIClients(db), externalapi.DefaultCatalog())
+	credential, err := auth.Create(externalapi.ClientInput{Name: "settings", Enabled: true, Scopes: []string{externalapi.ScopeSettingsManage}})
 	require.NoError(t, err)
-	require.Equal(t, "original", cfg.App.Title)
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPut, "/v1/settings/config", `{"app":{"title":"updated"}}`},
+		{http.MethodPost, "/v1/settings/apply", `{}`},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, config.Save(path, &config.Config{App: config.AppConfig{Title: "original"}}))
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			entered, release := make(chan struct{}), make(chan struct{})
+			starts := 0
+			mgr := runtimeconfig.New(path, "", log, nil, nil, nil, nil, nil, config.ProxyConfig{}, config.UpstreamConfig{}, func(sc config.SchedulerConfig, pc config.ProxyConfig) *scheduler.Scheduler {
+				if sc.RateCron == "invalid" {
+					close(entered)
+					<-release
+				} else {
+					starts++
+				}
+				return scheduler.New(sc, nil, nil, nil, nil, nil, nil, nil, pc, nil, nil, nil, log)
+			})
+			defer mgr.StopScheduler()
+			router := gin.New()
+			RegisterExternal(router, &Deps{DB: db, ExternalAuth: auth, Runtime: mgr, Log: log})
+			request := func(method, path, body, key string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+credential.APIKey)
+				req.Header.Set("Idempotency-Key", tc.method+"-"+key)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				return rec
+			}
+			send := func(key string) *httptest.ResponseRecorder { return request(tc.method, tc.path, tc.body, key) }
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				done <- request(http.MethodPut, "/v1/settings/config", `{"app":{"title":"candidate"},"scheduler":{"rateCron":"invalid"}}`, "blocker")
+			}()
+			select {
+			case <-entered:
+			case rec := <-done:
+				t.Fatalf("settings request returned early: %d", rec.Code)
+			}
+			busy := send("busy")
+			close(release)
+			invalid := <-done
+			require.Equal(t, http.StatusInternalServerError, invalid.Code)
+			require.Contains(t, invalid.Body.String(), "settings_apply_failed")
+			require.Equal(t, http.StatusConflict, busy.Code)
+			require.Equal(t, "5", busy.Header().Get("Retry-After"))
+			var response struct {
+				Error struct {
+					Code    string
+					Details map[string]bool
+				}
+			}
+			require.NoError(t, json.Unmarshal(busy.Body.Bytes(), &response))
+			require.Equal(t, "settings_busy", response.Error.Code)
+			require.True(t, response.Error.Details["retry_with_new_idempotency_key"])
+			cfg, err := config.LoadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, "original", cfg.App.Title)
+			replay := send("busy")
+			require.Equal(t, http.StatusConflict, replay.Code)
+			require.Equal(t, "true", replay.Header().Get("X-Idempotent-Replay"))
+			require.Equal(t, busy.Body.String(), replay.Body.String())
+			conflict := request(tc.method, tc.path, `{"app":{"title":"other"}}`, "busy")
+			require.Equal(t, http.StatusConflict, conflict.Code)
+			require.Contains(t, conflict.Body.String(), "idempotency_key_reused")
+			require.NotContains(t, conflict.Body.String(), "retry_with_new_idempotency_key")
+			require.Zero(t, starts)
+			success := send("fresh")
+			require.Equal(t, http.StatusOK, success.Code, success.Body.String())
+			replay = send("fresh")
+			require.Equal(t, http.StatusOK, replay.Code)
+			require.Equal(t, "true", replay.Header().Get("X-Idempotent-Replay"))
+			require.Equal(t, success.Body.String(), replay.Body.String())
+			require.Equal(t, 1, starts)
+		})
+	}
 }

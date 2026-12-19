@@ -598,7 +598,14 @@ type externalProxyView struct {
 }
 
 func registerExternalSettings(g *gin.RouterGroup, d *Deps) {
-	g.POST("/settings/apply", func(c *gin.Context) { applySettingsConfig(c, d) })
+	g.POST("/settings/apply", func(c *gin.Context) {
+		if d == nil || d.Runtime == nil {
+			externalJSONError(c, http.StatusServiceUnavailable, "settings_unavailable", "运行时设置服务不可用", nil)
+			return
+		}
+		result, err := d.Runtime.UpdateFile(c.Request.Context(), nil, true)
+		respondExternalSettings(c, result, err)
+	})
 	g.POST("/settings/proxy/test", func(c *gin.Context) { testProxy(c) })
 	g.GET("/settings/config", func(c *gin.Context) {
 		if d == nil || d.Runtime == nil {
@@ -685,22 +692,26 @@ func registerExternalSettings(g *gin.RouterGroup, d *Deps) {
 				}
 			}
 		}, true)
-		if err != nil {
-			switch {
-			case errors.Is(err, runtimeconfig.ErrBusy):
-				c.Header("Retry-After", "5")
-				externalJSONError(c, http.StatusConflict, "settings_busy", "设置或调度任务正忙，请稍后重试", nil)
-			case errors.Is(err, runtimeconfig.ErrRead):
-				externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取当前设置失败", nil)
-			case errors.Is(err, runtimeconfig.ErrWrite):
-				externalJSONError(c, http.StatusInternalServerError, "settings_write_failed", "写入设置失败", nil)
-			default:
-				externalJSONError(c, http.StatusInternalServerError, "settings_apply_failed", "应用设置失败", nil)
-			}
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"data": result})
+		respondExternalSettings(c, result, err)
 	})
+}
+
+func respondExternalSettings(c *gin.Context, result *runtimeconfig.ApplyResult, err error) {
+	if err != nil {
+		switch {
+		case errors.Is(err, runtimeconfig.ErrBusy):
+			c.Header("Retry-After", "5")
+			externalJSONError(c, http.StatusConflict, "settings_busy", "本次设置未提交，请在 5 秒后使用新的 Idempotency-Key 重试", gin.H{"retry_with_new_idempotency_key": true})
+		case errors.Is(err, runtimeconfig.ErrRead):
+			externalJSONError(c, http.StatusInternalServerError, "settings_read_failed", "读取当前设置失败", nil)
+		case errors.Is(err, runtimeconfig.ErrWrite):
+			externalJSONError(c, http.StatusInternalServerError, "settings_write_failed", "写入设置失败", nil)
+		default:
+			externalJSONError(c, http.StatusInternalServerError, "settings_apply_failed", "应用设置失败", nil)
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": result})
 }
 
 type externalSettingsInput struct {

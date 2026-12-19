@@ -216,6 +216,10 @@ Accept: application/json
 
 ## 设置和敏感数据边界
 
+`PUT /v1/settings/config` 和 `POST /v1/settings/apply` 遇到并发修改或调度任务繁忙时可返回 `409 settings_busy`。此次请求未提交变更，首次响应包含 `Retry-After: 5`。收到 `error.details.retry_with_new_idempotency_key=true` 后，请等待 5 秒，再使用新的 `Idempotency-Key` 发起请求。原键在 24 小时内仍会重放旧的 409。其他冲突或结果未知时，请先核对原请求状态。
+
+`PUT` 会同时保存并应用变更。`POST` 应用已有文件，失败时保留原运行配置及文件中的草稿。
+
 `GET /v1/settings/config` 只返回脱敏视图：认证密码、Token Secret、数据库、加密主密钥、外部 API 监听配置等不会返回。`PUT /v1/settings/config` 只能修改 `app`、`display`、`scheduler`、`notifications`、`proxy`（代理密码仅在非空时更新）和 `upstream`；提交 `auth`、`security`、`database`、`server`、`externalAPI` 或 `log` 分区会被拒绝。
 
 渠道凭据、Cookie、Token、代理密码、通知凭据以及事件内部审计字段均不会在普通响应中返回。涉及明文的接口只在明确的创建或 reveal 操作中返回一次。

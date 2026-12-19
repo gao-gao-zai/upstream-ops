@@ -87,6 +87,8 @@ curl --fail-with-body -X POST \
 
 相同客户端在 24 小时内使用相同幂等键、方法、路径、查询参数和请求体，会重放第一次响应；把同一个键用于其他请求会得到 `409 idempotency_key_reused`。请求正在执行时会得到 `409 idempotency_in_progress`；请求完成后的响应（包括 5xx）也会被保存并重放，请先核对业务状态再决定是否使用新幂等键重试。
 
+设置变更返回 `409 settings_busy` 时，本次变更尚未提交。请等 5 秒，使用**新的** `Idempotency-Key` 重试。继续使用旧键会重放这次 409。只有 `error.details.retry_with_new_idempotency_key` 为 `true` 时才按此方式自动重试。
+
 ## 5. 订阅事件
 
 API Key 必须包含 `events:subscribe`。握手时使用 Bearer Key，连接建立后在超时时间内发送：
@@ -110,6 +112,7 @@ API Key 必须包含 `events:subscribe`。握手时使用 Bearer Key，连接建
 | `403` | `scope_required` | 在 WebUI 为客户端增加错误信息中 `details.scope` 指定的 scope |
 | `404` | `not_found` | 检查资源 ID 和路径版本 |
 | `409` | `idempotency_key_reused` / `idempotency_in_progress` | 使用新的幂等键，或等待原请求完成 |
+| `409` | `settings_busy` | 等待 5 秒后使用新的幂等键重试 |
 | `503` | `external_api_unavailable` / `settings_unavailable` | 检查服务是否启用及运行时依赖 |
 
 错误响应示例：
