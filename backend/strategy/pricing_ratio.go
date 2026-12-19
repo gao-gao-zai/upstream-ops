@@ -154,6 +154,10 @@ func scenarioResultsPassed(results []simulator.Result) bool {
 	return true
 }
 
+// A floor repair can be smaller than half a tick. Use the same numerical
+// tolerance for detecting the breach and for verifying the repair or rollback.
+const costFloorTolerance = 1e-9
+
 func ratioEqualAtPrecision(left, right float64, precision int) bool {
 	precision = optimizer.NormalizeRatioPrecision(precision)
 	return math.Abs(left-right) < 0.5/math.Pow10(precision)
