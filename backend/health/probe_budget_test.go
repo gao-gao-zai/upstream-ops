@@ -296,6 +296,40 @@ func TestProbeBudgetBackfillCancellationKeepsCompletedRetryUsage(t *testing.T) {
 	require.Equal(t, tokens, total.TotalTokens)
 }
 
+func TestProbeBudgetReducedLimitWaitsForBothOldCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		var calls atomic.Int32
+		svc := &Service{upstream: &budgetProbe{call: func() (*connector.HealthProbeResult, error) {
+			if calls.Add(1) <= 2 {
+				<-release
+			}
+			return &connector.HealthProbeResult{Success: true}, nil
+		}}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := svc.runBackfillProbes(ctx, []storage.HealthTarget{{ID: 1}, {ID: 2}}, storage.HealthSettings{ProbeConcurrency: 2})
+		synctest.Wait()
+		require.EqualValues(t, 2, calls.Load())
+		cancel()
+		_, ok := <-first
+		require.False(t, ok)
+
+		for remaining := 2; remaining >= 0; remaining-- {
+			if remaining < 2 {
+				release <- struct{}{}
+				synctest.Wait()
+			}
+			require.EqualValues(t, remaining, svc.probesInFlight.Load())
+			results := svc.runBackfillProbes(t.Context(), []storage.HealthTarget{{ID: 3}}, storage.HealthSettings{ProbeConcurrency: 1})
+			_, started := <-results
+			require.Equal(t, remaining == 0, started)
+		}
+		require.EqualValues(t, 3, calls.Load())
+	})
+}
+
 func TestProbeBudgetCountsBlockedSupplierAcrossRounds(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
