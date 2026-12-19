@@ -35,7 +35,7 @@ import { ExternalAPIClientsPanel } from "@/components/settings/external-api-clie
 import { UsersPanel } from "@/components/settings/users-panel";
 import { RolesPanel } from "@/components/settings/roles-panel";
 import { AuditLogsPanel } from "@/components/settings/audit-logs-panel";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, isApiError } from "@/lib/api";
 import { useAuth } from "@/lib/auth-context";
 import { notifyNativeParent } from "@/lib/native-auth";
 import { useTriggerRefresh } from "@/lib/refresh-context";
@@ -47,6 +47,7 @@ import type {
   NotificationChannelType,
   NotificationEvent,
   SystemConfig,
+  SystemConfigResponse,
 } from "@/lib/api-types";
 import { decimal, money, relativeTime } from "@/lib/format";
 import {
@@ -123,7 +124,12 @@ interface ProxyTestResult {
 }
 
 export default function SettingsPage() {
-  const query = useSystemConfig();
+  // Keep background refreshes from replacing the file being reviewed.
+  const [conflict, setConflict] = useState<
+    "reload" | "review" | "checked" | null
+  >(null);
+  const [reloading, setReloading] = useState(false);
+  const query = useSystemConfig(conflict === null);
   const notifications = useNotificationChannels();
   const captchas = useCaptchaConfigs();
   const summary = useDashboardSummary();
@@ -201,16 +207,28 @@ export default function SettingsPage() {
         : false,
     [form, savedConfig],
   );
-  const statusTone = formDirty
+  const blocked = conflict === "reload" || conflict === "review";
+  const saveDisabled = blocked || saving || applying || !formDirty;
+  const applyDisabled =
+    blocked || saving || applying || formDirty ||
+    (!configSavedPendingApply && conflict !== "checked");
+  const statusTone = blocked || formDirty
     ? "border-amber-300 bg-amber-50 text-amber-900"
     : configSavedPendingApply
       ? "border-sky-300 bg-sky-50 text-sky-900"
       : "border-emerald-200 bg-emerald-50 text-emerald-900";
-  const statusTitle = formDirty
-    ? "当前配置未保存"
-    : configSavedPendingApply
-      ? "配置已保存，待应用"
-      : "当前配置已保存";
+  const statusTitle = blocked
+    ? (conflict === "reload" ? "设置发生冲突" : "已重读配置，请核对")
+    : formDirty
+      ? "当前配置未保存"
+      : configSavedPendingApply
+        ? "配置已保存，待应用"
+        : "当前配置已保存";
+  const conflictHint = {
+    reload: "已保留当前输入。请先记下要保留的修改，重读文件后再合并。",
+    review: "请核对文件内容并补回需要的修改。确认核对后可手动保存或应用。",
+    checked: formDirty ? "修改尚未保存。" : "已核对文件。如需让配置生效，请点击应用。",
+  };
   const statusDescription = formDirty
     ? configSavedPendingApply
       ? "页面上有修改尚未写入配置文件；保存后仍需点击应用让运行时配置生效。"
@@ -321,8 +339,47 @@ export default function SettingsPage() {
     }
   }
 
+  function handleConfigError(err: unknown, fallback: string) {
+    if (isApiError(err, 409)) {
+      const code = (err.body as { code?: string } | undefined)?.code;
+      if (
+        code === "settings_changed" ||
+        code === "settings_saved_not_applied" ||
+        code === "settings_busy"
+      ) {
+        setConflict("reload");
+      }
+    }
+    toast.error(err instanceof Error ? err.message : fallback);
+  }
+
+  async function reloadConfig() {
+    setReloading(true);
+    try {
+      // Explicitly bypass the shared query cache and any pre-conflict GET.
+      const fresh = await apiFetch<SystemConfigResponse>("/settings/config?stable=true", {
+        cache: "no-store",
+      });
+      const config = normalizeSystemConfig(fresh.config);
+      const replace = await confirm({
+        title: "用刚读取的配置替换表单？",
+        description: "这会丢弃未保存的输入，包括新填的密码和密钥。取消可保留当前输入。此操作不会保存或应用配置。",
+        confirmLabel: "替换表单",
+        destructive: true,
+      });
+      if (!replace) return;
+      query.setData(fresh);
+      setForm(config);
+      setConflict("review");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "重新读取配置失败");
+    } finally {
+      setReloading(false);
+    }
+  }
+
   async function handleSave() {
-    if (!form) return;
+    if (!form || saveDisabled) return;
     setSaving(true);
     try {
       await apiFetch("/settings/config", {
@@ -330,8 +387,9 @@ export default function SettingsPage() {
         body: JSON.stringify(form),
       });
       toast.success("已写入配置文件");
+      setConflict(null);
       setConfigSavedPendingApply(
-        (pending) => pending || formHasPendingRuntimeChanges,
+        (pending) => pending || formHasPendingRuntimeChanges || conflict === "checked",
       );
       query.setData({
         config_path: query.data?.config_path ?? "",
@@ -341,24 +399,26 @@ export default function SettingsPage() {
       query.refetch();
       refresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存失败");
+      handleConfigError(err, "保存失败");
     } finally {
       setSaving(false);
     }
   }
 
   async function handleApply() {
+    if (applyDisabled) return;
     setApplying(true);
     try {
       const result = await apiFetch<ApplyConfigResult>("/settings/apply", {
         method: "POST",
       });
       toast.success(result.message);
+      setConflict(null);
       setConfigSavedPendingApply(false);
       query.refetch();
       refresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "应用失败");
+      handleConfigError(err, "应用失败");
     } finally {
       setApplying(false);
     }
@@ -433,13 +493,23 @@ export default function SettingsPage() {
       >
         <div className="min-w-0 space-y-0.5">
           <p className="text-sm font-semibold">{statusTitle}</p>
-          <p className="text-xs leading-5">{statusDescription}</p>
+          <p className="text-xs leading-5">
+            {conflict ? conflictHint[conflict] : statusDescription}
+          </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {conflict === "reload" && (
+            <Button size="sm" onClick={reloadConfig} disabled={reloading}>
+              {reloading ? "读取中..." : "重新读取配置"}
+            </Button>
+          )}
+          {conflict === "review" && (
+            <Button size="sm" onClick={() => setConflict("checked")}>已核对</Button>
+          )}
           <Button
             size="sm"
             onClick={handleSave}
-            disabled={saving || applying || !formDirty}
+            disabled={saveDisabled}
           >
             {saving ? "保存中..." : "保存"}
           </Button>
@@ -448,7 +518,7 @@ export default function SettingsPage() {
             variant="outline"
             className="bg-background"
             onClick={handleApply}
-            disabled={saving || applying || formDirty || !configSavedPendingApply}
+            disabled={applyDisabled}
           >
             {applying ? "应用中..." : "应用"}
           </Button>
@@ -1497,13 +1567,13 @@ export default function SettingsPage() {
           </SectionCard>
 
           <div className="flex flex-wrap items-center gap-3 border-t border-border pt-5">
-            <Button onClick={handleSave} disabled={saving || applying || !formDirty}>
+            <Button onClick={handleSave} disabled={saveDisabled}>
               {saving ? "保存中..." : "保存"}
             </Button>
             <Button
               variant="outline"
               onClick={handleApply}
-              disabled={saving || applying || formDirty || !configSavedPendingApply}
+              disabled={applyDisabled}
             >
               {applying ? "应用中..." : "应用"}
             </Button>
@@ -1517,7 +1587,9 @@ export default function SettingsPage() {
                   : "text-muted-foreground",
               )}
             >
-              {formDirty
+              {conflict
+                ? conflictHint[conflict]
+                : formDirty
                 ? "当前配置未保存，请先保存。"
                 : configSavedPendingApply
                   ? "配置已保存，点击应用让运行时配置立即生效。"

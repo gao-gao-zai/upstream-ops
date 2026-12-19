@@ -383,8 +383,8 @@ export function useCaptchaConfigs(enabled = true) {
   return useApi<CaptchaConfig[]>(enabled ? "/captcha-configs" : null)
 }
 
-export function useSystemConfig() {
-  return useApi<SystemConfigResponse>("/settings/config")
+export function useSystemConfig(enabled = true) {
+  return useApi<SystemConfigResponse>(enabled ? "/settings/config" : null)
 }
 
 export function useNotifyCoordination() {
