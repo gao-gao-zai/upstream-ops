@@ -712,7 +712,7 @@ func TestProbeRetriesOneHealthVerdict(t *testing.T) {
 			assert.Equal(t, metrics.FailureCount, consecutiveFailures(recovery))
 			target := targets[0]
 			target.Enabled = true
-			snapshot := evaluateTargetWithPolicy(target, rows, nil, start, now.Add(5 * time.Second), storage.DefaultHealthThresholdPolicy())
+			snapshot := evaluateTargetWithPolicy(target, rows, nil, start, now.Add(5*time.Second), storage.DefaultHealthThresholdPolicy())
 			assert.Equal(t, 1, snapshot.RequestCount)
 			assert.Equal(t, 1, snapshot.UpstreamCount)
 			assert.Equal(t, metrics.FailureCount, snapshot.FailureCount)
