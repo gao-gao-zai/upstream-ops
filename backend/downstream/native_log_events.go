@@ -15,6 +15,7 @@ const (
 	nativeLogPruneInterval        = time.Second
 	nativeLogCatchUpPruneInterval = 100 * time.Millisecond
 	nativeLogPruneTimeout         = time.Second
+	nativeLogPruneBatchSize       = 128 // One storage.NativeLogs.Prune batch.
 )
 
 func nativeHealthLog(row nativedata.Log) HealthLog {
@@ -50,6 +51,7 @@ func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.Native
 func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) {
 	lastPrune := time.Now()
 	pruneFailed := false
+	eventsPendingPrune := 0
 	for ctx.Err() == nil {
 		page, err := reader.LogEvents(ctx)
 		if err == nil {
@@ -70,8 +72,9 @@ func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.Even
 
 		// Keep cleanup between successful pages so SQLite writes stay serialized
 		// and an expired batch awaiting replay keeps its persisted inbox evidence.
+		eventsPendingPrune += len(page.Items)
 		interval := nativeLogPruneInterval
-		if page.More && !pruneFailed {
+		if !pruneFailed && (page.More || eventsPendingPrune >= nativeLogPruneBatchSize) {
 			interval = nativeLogCatchUpPruneInterval
 		}
 		if time.Since(lastPrune) < interval {
@@ -82,7 +85,9 @@ func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.Even
 		cancel()
 		lastPrune = time.Now()
 		pruneFailed = pruneErr != nil
-		if pruneFailed && ctx.Err() == nil {
+		if !pruneFailed {
+			eventsPendingPrune = max(eventsPendingPrune-nativeLogPruneBatchSize, 0)
+		} else if ctx.Err() == nil {
 			slog.WarnContext(ctx, "native log inbox cleanup failed", "downstream_id", s.nativeID, "error_type", fmt.Sprintf("%T", pruneErr), "timeout", errors.Is(pruneErr, context.DeadlineExceeded))
 		}
 	}

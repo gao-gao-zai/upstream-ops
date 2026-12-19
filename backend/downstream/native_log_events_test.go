@@ -180,3 +180,59 @@ func TestNativeLogFeedPruneFailureAndCadence(t *testing.T) {
 		require.Equal(t, 6, reads)
 	})
 }
+
+func TestNativeLogFeedPrunesAcrossPartialPages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := newNativeLogTestDB(t)
+		repo := storage.NewNativeLogs(db)
+		svc := &Service{nativeID: 1}
+		start := time.Now()
+		page := nativedata.LogEvents{SourceID: "log-source", StartedAt: start.Unix(), RetainedFrom: start.Unix()}
+		expiredAt := start.Add(-storage.NativeLogRetention - time.Hour).Unix()
+		expired := make([]storage.NativeLogInbox, nativeLogPruneBatchSize+1)
+		for i := range expired {
+			expired[i] = storage.NativeLogInbox{SourceID: page.SourceID, LogID: int64(i + 1), CreatedAt: expiredAt}
+		}
+		require.NoError(t, db.Create(&expired).Error)
+
+		batches := []struct {
+			size              int
+			wait              time.Duration
+			wantExpiredBefore int64
+		}{
+			{80, nativeLogCatchUpPruneInterval, 129},
+			{47, 0, 129},
+			{2, 0, 129},
+			{127, nativeLogCatchUpPruneInterval, 1},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		nextID := int64(len(expired) + 1)
+		reads := 0
+		reader := &nativeLogEventReader{
+			read: func(ctx context.Context) (*nativedata.LogEvents, error) {
+				var remaining int64
+				require.NoError(t, db.Model(&storage.NativeLogInbox{}).Where("created_at = ?", expiredAt).Count(&remaining).Error)
+				if reads == len(batches) {
+					require.Zero(t, remaining, "the one event above the first batch threshold carries over")
+					cancel()
+					return nil, ctx.Err()
+				}
+				batch := batches[reads]
+				require.Equal(t, batch.wantExpiredBefore, remaining, "expired rows before read %d", reads+1)
+				reads++
+				time.Sleep(batch.wait)
+				page.ObservedAt = time.Now().Unix()
+				page.Items = make([]nativedata.LogEvent, batch.size)
+				for i := range page.Items {
+					page.Items[i] = nativedata.LogEvent{ID: nextID, Log: nativedata.Log{ID: nextID, Type: 2, CreatedAt: page.ObservedAt}}
+					nextID++
+				}
+				return &page, nil
+			},
+			ack: func(context.Context, string, []int64) error { return nil },
+		}
+		svc.runNativeLogEvents(ctx, reader, repo, func(context.Context, []HealthLog) error { return nil })
+		require.Equal(t, len(batches), reads)
+	})
+}
