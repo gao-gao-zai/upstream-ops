@@ -194,7 +194,7 @@ export function DownstreamStatus() {
             <div className="flex items-center justify-between gap-3 px-4 py-2.5">
               <div>
                 <p className="text-xs font-medium text-foreground">毛利预览</p>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">{margins.data?.updated_at ? `${relativeTime(margins.data.updated_at)}更新 · 覆盖 ${percent(margins.data.coverage_rate)}` : margins.loading ? "正在读取毛利数据" : "等待首次采集或回填"}</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">{margins.data?.updated_at ? `${relativeTime(margins.data.updated_at)}更新 · 收入覆盖率 ${percent(margins.data.coverage_rate)}` : margins.loading ? "正在读取毛利数据" : "等待首次采集或回填"}</p>
               </div>
               <Button type="button" variant="ghost" size="sm" onClick={() => navigate("/downstream?tab=analytics")}>详情<ArrowRight /></Button>
             </div>

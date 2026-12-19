@@ -158,9 +158,10 @@ export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabl
           <Metric label="实际毛利率" value={percent(data?.gross_margin_rate)} footer={`收入 ${money(data?.revenue)} · 成本 ${money(data?.cost)}`} tone={marginClass(data?.gross_margin_rate ?? null)} />
           <Metric label="预期毛利率" value={percent(data?.expected_gross_margin_rate)} footer="按当前倍率和同期用量结构估算" />
           <Metric label="较预期偏差" value={percentagePoints(data?.variance_pp)} footer={data?.variance_pp == null ? "等待实际成本覆盖" : data.variance_pp < 0 ? "低于当前预期" : "达到或高于预期"} tone={data?.variance_pp != null && data.variance_pp < 0 ? "text-danger" : data?.variance_pp != null ? "text-success" : "text-muted-foreground"} />
-          <Metric label="已采集毛利额" value={money(data?.gross_profit)} footer={`数据覆盖率 ${percent(data?.coverage_rate)}`} tone={data?.gross_profit != null && data.gross_profit < 0 ? "text-danger" : "text-foreground"} />
+          <Metric label="已采集毛利额" value={money(data?.gross_profit)} footer={`收入覆盖率 ${percent(data?.coverage_rate)}`} tone={data?.gross_profit != null && data.gross_profit < 0 ? "text-danger" : "text-foreground"} />
           <Metric label="按消费折算毛利额" value={money(consumptionAdjustedGrossProfit)} footer="消费 × 实际毛利率" tone={consumptionAdjustedGrossProfit != null && consumptionAdjustedGrossProfit < 0 ? "text-danger" : "text-foreground"} />
         </div>
+        <p className="px-4 pb-3 text-xs text-muted-foreground">收入覆盖率表示有成本依据的下游收入占比。累计用量按快照间隔分摊，无法关联到当小时收入的扣费不计入这里的成本。</p>
       </Card>
 
       <Card className="border border-border shadow-none">
@@ -194,7 +195,7 @@ export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabl
         <CardContent>
           <div className="overflow-x-auto">
           <Table className="min-w-[720px]">
-            <TableHeader><TableRow><TableHead>名称</TableHead><TableHead>实际</TableHead><TableHead>预期</TableHead><TableHead>估算预期</TableHead><TableHead>偏差</TableHead><TableHead>已采集毛利额</TableHead><TableHead>覆盖率</TableHead><TableHead>状态</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow><TableHead>名称</TableHead><TableHead>实际</TableHead><TableHead>预期</TableHead><TableHead>估算预期</TableHead><TableHead>偏差</TableHead><TableHead>已采集毛利额</TableHead><TableHead>收入覆盖率</TableHead><TableHead>状态</TableHead></TableRow></TableHeader>
             <TableBody>
               {breakdown.loading ? <TableRow><TableCell colSpan={8} className="h-28 text-center"><Loader2 className="mx-auto animate-spin text-muted-foreground" /></TableCell></TableRow> : (breakdown.data?.items ?? []).length === 0 ? <TableRow><TableCell colSpan={8} className="h-28 text-center text-muted-foreground">暂无可分析数据</TableCell></TableRow> : (breakdown.data?.items ?? []).map((item) => (
                 <TableRow key={item.id} className="cursor-pointer" onClick={() => void openDetail(item)}>
