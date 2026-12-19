@@ -1745,21 +1745,26 @@ func (s *Service) prepareConnectorCall(ctx context.Context, channelID uint) (*st
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	resolved, err := s.Resolve(ctx, c)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
 	conn, err := connector.For(connector.ChannelType(c.Type))
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	s.applyHTTPConfig(conn)
-	applyProxy(conn, resolved)
-	session, err := s.EnsureSession(ctx, c, resolved, conn)
+	resolved, session, err := s.openConnectorSession(ctx, c, conn)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	return c, resolved, conn, session, nil
+}
+
+func (s *Service) openConnectorSession(ctx context.Context, c *storage.Channel, conn connector.Connector) (*connector.Channel, *connector.AuthSession, error) {
+	resolved, err := s.Resolve(ctx, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.applyHTTPConfig(conn)
+	applyProxy(conn, resolved)
+	session, err := s.EnsureSession(ctx, c, resolved, conn)
+	return resolved, session, err
 }
 
 func errString(err error) string {

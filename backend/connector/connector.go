@@ -177,6 +177,7 @@ type MarginUsageResult struct {
 	Records         []MarginUsageRecord
 	QuotaPerUnit    float64
 	CumulativeUsage *float64
+	DisplayOnlyIDs  bool // Supplier numbers this page by position, not by a durable log ID.
 }
 
 // RateResult 一条倍率记录。ModelName 在两个上游分别是"分组名"，Description 是该分组的描述（来自上游接口）。
