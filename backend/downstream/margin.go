@@ -93,6 +93,10 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 	}
 	const pageSize = 100
 	logs := make([]MarginLog, 0)
+	// Count before exclusions. A short page may reflect the host's own cap,
+	// and a partial response must not replace a complete settlement window.
+	received, expected := 0, -1
+	seen := make(map[int64]struct{})
 	for page := 1; ; page++ {
 		query := url.Values{}
 		query.Set("p", strconv.Itoa(page))
@@ -119,13 +123,26 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 					CompletionTokens int64           `json:"completion_tokens"`
 					Other            string          `json:"other"`
 				} `json:"items"`
-				Total int `json:"total"`
+				Total *int `json:"total"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &response); err != nil {
 			return nil, fmt.Errorf("解析下游毛利日志失败: %w", err)
 		}
+		count := len(response.Data.Items)
+		if page == 1 && response.Data.Total != nil {
+			expected = *response.Data.Total
+		}
+		if response.Data.Items == nil || response.Data.Total == nil || expected < 0 ||
+			*response.Data.Total != expected || count > expected-received || (count == 0 && received < expected) {
+			return nil, fmt.Errorf("下游毛利日志分页不完整，保留原结算结果")
+		}
+		received += count
 		for _, raw := range response.Data.Items {
+			if _, exists := seen[raw.ID]; exists {
+				return nil, fmt.Errorf("下游毛利日志分页重复，保留原结算结果")
+			}
+			seen[raw.ID] = struct{}{}
 			userID := normalizeRemoteUserID(raw.UserID)
 			if _, skip := excluded[userID]; skip {
 				continue
@@ -140,8 +157,7 @@ func (s *Service) MarginLogs(ctx context.Context, start, end time.Time) ([]Margi
 				PromptTokens: raw.PromptTokens, CompletionTokens: raw.CompletionTokens, CacheTokens: other.CacheTokens,
 			})
 		}
-		if len(response.Data.Items) == 0 || len(response.Data.Items) < pageSize ||
-			(response.Data.Total > 0 && page*pageSize >= response.Data.Total) {
+		if received == expected {
 			break
 		}
 		if err := waitMarginLogPage(ctx, time.Second); err != nil {

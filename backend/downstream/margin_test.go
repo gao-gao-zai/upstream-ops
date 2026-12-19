@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
@@ -72,5 +74,49 @@ func TestExcludedUsersDefaultToEmpty(t *testing.T) {
 	}
 	if got := DecodeExcludedUserIDs("[]"); len(got) != 0 {
 		t.Fatalf("empty exclusion list = %v, want none", got)
+	}
+}
+
+func TestMarginLogsRejectIncompleteWindows(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "margin-pages.db")})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, storage.AutoMigrate(db))
+	cipher, err := crypto.NewCipher("margin-page-fixture")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, first, second string
+		want                int
+	}{
+		{"missing items", `{"total":0}`, "", -1},
+		{"empty", `{"items":[],"total":0}`, "", 0},
+		{"missing page", `{"items":[],"total":2}`, "", -1},
+		{"capped page", `{"items":[{"id":1}],"total":2}`, `{"items":[{"id":2}],"total":2}`, 2},
+		{"duplicate page", `{"items":[{"id":1}],"total":2}`, `{"items":[{"id":1}],"total":2}`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data := tc.first
+				if r.URL.Query().Get("p") != "1" {
+					data = tc.second
+				}
+				_, _ = w.Write([]byte(`{"success":true,"data":` + data + `}`))
+			}))
+			defer server.Close()
+			svc := NewService(storage.NewDownstreams(db), cipher)
+			_, err := svc.Save(SaveInput{Name: "down", SiteURL: server.URL, UserID: "1", AccessToken: "fixture", Enabled: true})
+			require.NoError(t, err)
+			start := time.Unix(1783987100, 0)
+			logs, err := svc.MarginLogs(t.Context(), start, start.Add(time.Hour))
+			if tc.want < 0 {
+				require.Error(t, err)
+				require.Nil(t, logs)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, logs, tc.want)
+		})
 	}
 }
