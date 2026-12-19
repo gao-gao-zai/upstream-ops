@@ -675,7 +675,7 @@ func TestProbeRetriesOneHealthVerdict(t *testing.T) {
 			upstream := &fakeHealthUpstream{probeResults: []*connector.HealthProbeResult{
 				{StartedAt: now, StatusCode: 503, PromptTokens: &tokens},
 				{StartedAt: now.Add(time.Millisecond), StatusCode: 502, PromptTokens: &tokens},
-				{StartedAt: now.Add(2*time.Millisecond), StatusCode: tc.code, Success: tc.success, PromptTokens: &tokens},
+				{StartedAt: now.Add(2 * time.Millisecond), StatusCode: tc.code, Success: tc.success, PromptTokens: &tokens},
 			}}
 			service := &Service{repo: repo, upstream: upstream}
 			require.NoError(t, service.backfillStaleTargets(context.Background(), targets, now, storage.HealthSettings{}))
