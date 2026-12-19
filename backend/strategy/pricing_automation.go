@@ -8,6 +8,21 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
+// The native grant covers the largest configured raise. An individual action
+// may use the emergency allowance only when the emergency gate actually fired.
+func raiseLimit(policy storage.StrategyPolicy, control storage.EffectiveStrategyPriceControl, emergency bool) float64 {
+	if emergency && control.EmergencyRaiseEnabled {
+		return math.Max(policy.MaxRaisePct, control.EmergencyMaxRaisePct)
+	}
+	return policy.MaxRaisePct
+}
+
+// Match the host's per-command percentage tolerance. A zero limit grants no
+// raises, including moves smaller than that tolerance.
+func withinRaiseLimit(move, limit float64) bool {
+	return limit > 0 && move <= limit+1e-9
+}
+
 // costFloorRepairControl 把“证据类门禁”从成本底线修复路径上摘掉。
 //
 // 成本底线缺口是用**合同成本基准**（binding.UpstreamRatio）算出来的算术

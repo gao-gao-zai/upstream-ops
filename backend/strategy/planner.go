@@ -365,10 +365,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		lowerAutoAllowed := lowerProposalAllowed && (contractAuto || lowerEvidenceSufficient(aggregate24))
 		emergencyRaise := priceControl.EmergencyRaiseEnabled && raiseMargin != nil && *raiseMargin <= priceControl.EmergencyMargin &&
 			currentRouteMargin != nil && *currentRouteMargin < controlLow
-		maxRaisePct := policy.MaxRaisePct
-		if emergencyRaise && priceControl.EmergencyMaxRaisePct > maxRaisePct {
-			maxRaisePct = priceControl.EmergencyMaxRaisePct
-		}
+		maxRaisePct := raiseLimit(policy, priceControl, emergencyRaise)
 		gain := policy.PriceGain
 		if emergencyRaise {
 			gain = 1
@@ -380,7 +377,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		// 上游申报倍率之下（0.12 → 0.11），根因就是缺少这道不变量。
 		costFloor := simulator.RatioFloor(routes, policy.HardFloor, policy.MaxPrimaryShare)
 		costFloorGrid := ceilToPrecision(costFloor, ratioPrecision)
-		costFloorBreach := costFloorGrid > 0 && currentRatio+costFloorTolerance < costFloorGrid
+		costFloorBreach := currentRatio < costFloorGrid && !matchesFloorRatio(currentRatio, costFloorGrid)
 		rawProposedRatio := optimizer.ProposeRatioRaw(optimizer.PriceInput{
 			CurrentRatio: currentRatio, CurrentMargin: pricingMargin, WeightedCost: weightedCostBase,
 			TargetMargin: targetMargin, BandLow: controlLow, BandHigh: controlHigh,
@@ -553,6 +550,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				assessment.reasons = append(assessment.reasons, fmt.Sprintf("分组 %s 的数据置信度为 low，价格自动调整需要人工确认", group))
 				assessment.eligible = false
 			}
+			// The host's single-raise limit applies to automation only. Keep
+			// existing evidence, health and scenario blocks independent of it.
+			overRaiseLimit := direction == "raise" && !withinRaiseLimit(ratioMovePct, maxRaisePct)
+			if overRaiseLimit {
+				assessment.reasons = append(assessment.reasons, fmt.Sprintf("涨幅 %.4f%% 超过单次自动涨幅上限 %.4f%%，需要人工确认", ratioMovePct*100, maxRaisePct*100))
+			}
 			impact["automation_block_reasons"] = assessment.reasons
 			impact["daily_direction_pct"] = assessment.dailyDirectionPct
 			impact["consecutive_direction_count"] = assessment.consecutiveDirectionCount
@@ -588,14 +591,15 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				impact: impact, blockedReason: blockReason, manualOverrideAllowed: manualOverrideAllowed,
 			}
 			if proposedRatio > currentRatio {
-				action.autoEligible = priceControl.AutoRaisePrice && passed && healthAutoEligible && assessment.eligible
+				raiseGatesPassed := priceControl.AutoRaisePrice && passed && healthAutoEligible && assessment.eligible
+				action.autoEligible = raiseGatesPassed && !overRaiseLimit
 				if costFloorBreach {
 					// 成本底线缺口属于必须修复的状态：即使场景或自动化
 					// 门禁因“利润率看起来很高”而拒绝涨价，也要标记为可
 					// 人工覆盖，否则缺口无法被恢复（这正是渠道故障时
 					// 换不上渠道的死锁成因之一）。
 					action.manualOverrideAllowed = true
-					if action.blockedReason == "" && !action.autoEligible {
+					if action.blockedReason == "" && !raiseGatesPassed {
 						action.blockedReason = fmt.Sprintf("当前价格 %.4f 低于成本底线 %.4f，需要涨价修复", currentRatio, costFloorGrid)
 					}
 				}
@@ -643,7 +647,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				})
 			}
 		}
-		groupSummaries = append(groupSummaries, map[string]any{
+		groupSummary := map[string]any{
 			"pricing_evidence_source": impact["pricing_evidence_source"],
 			"group":                   group, "confidence": confidence, "current_margin": *currentMargin, "hour_margin": floatValue(aggregate1.GrossMarginRate),
 			"target_margin": targetMargin, "band_low": bandLow, "band_high": bandHigh,
@@ -660,7 +664,16 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"ratio_margin_delta":         pointerDelta(normalMargin, rawProposedMargin),
 			"ratio_quantization_blocked": quantizationBlocked,
 			"passed":                     passed, "health_auto_eligible": healthAutoEligible, "channels": channelViews,
-		})
+		}
+		if !ratioChanged && !modelsPassed && scenarioResultsPassed(results) {
+			// A passing aggregate is not authority to raise the price for a
+			// single model. Keep the actual model failure visible even when
+			// there is no linked routing action to carry its block reason.
+			groupSummary["blocked"] = true
+			groupSummary["reason_code"] = "scenario_failed"
+			groupSummary["blocked_reason"] = "当前倍率下有模型未通过压力场景，不能自动调整关联路由"
+		}
+		groupSummaries = append(groupSummaries, groupSummary)
 	}
 
 	routingActions := s.routingActions(policy, channelsByID, priorityProposals, weightProposals, healthSignals, routingGroups)
