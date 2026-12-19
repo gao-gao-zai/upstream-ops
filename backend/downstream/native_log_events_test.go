@@ -1,7 +1,11 @@
 package downstream
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
@@ -43,6 +47,10 @@ func (r *nativeLogEventReader) LogEvents(ctx context.Context) (*nativedata.LogEv
 
 func (r *nativeLogEventReader) AckLogEvents(ctx context.Context, source string, ids []int64) error {
 	return r.ack(ctx, source, ids)
+}
+
+func (s *Service) consumeNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, page *nativedata.LogEvents, ingest func(context.Context, []HealthLog) error) error {
+	return s.consumeNativeLogEventPage(ctx, reader, repo, page, ingest, &nativeLogFeedWindow{})
 }
 
 func TestNativeLogEventFailuresAndReplay(t *testing.T) {
@@ -232,7 +240,111 @@ func TestNativeLogFeedPrunesAcrossPartialPages(t *testing.T) {
 			},
 			ack: func(context.Context, string, []int64) error { return nil },
 		}
-		svc.runNativeLogEvents(ctx, reader, repo, func(context.Context, []HealthLog) error { return nil })
+		svc.runNativeLogEvents(ctx, reader, repo, func(context.Context, []HealthLog) error { return nil }, slog.Default())
 		require.Equal(t, len(batches), reads)
 	})
+}
+
+func TestNativeLogFeedReportsStageTimings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := newNativeLogTestDB(t)
+		repo := storage.NewNativeLogs(db)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var output bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&output, nil))
+		start := time.Now()
+		const source = "sensitive-source"
+		require.NoError(t, db.Create(&storage.NativeLogInbox{SourceID: source, LogID: 1, CreatedAt: start.Add(-storage.NativeLogRetention - time.Hour).Unix()}).Error)
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register("time_inbox_save", func(tx *gorm.DB) {
+			if tx.Statement.Schema.Name == "NativeLogInbox" {
+				time.Sleep(120 * time.Millisecond)
+			}
+		}))
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("time_mark_drained", func(tx *gorm.DB) {
+			if fields, ok := tx.Statement.Dest.(map[string]any); ok && fields["drained"] == true {
+				time.Sleep(90 * time.Millisecond)
+			}
+		}))
+		require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("time_prune", func(*gorm.DB) {
+			time.Sleep(40 * time.Millisecond)
+		}))
+		reads := 0
+		reader := &nativeLogEventReader{
+			read: func(ctx context.Context) (*nativedata.LogEvents, error) {
+				reads++
+				page := &nativedata.LogEvents{SourceID: source, StartedAt: start.Unix(), RetainedFrom: start.Unix(), GapCount: 2}
+				switch reads {
+				case 1:
+					time.Sleep(5 * time.Second)
+				case 2, 3:
+					require.Empty(t, output.String(), "normal long polling and a fresh partial page do not warn")
+					time.Sleep(50 * time.Millisecond)
+					page.More = reads == 2
+					createdAt := time.Now().Unix()
+					if reads == 3 {
+						createdAt -= 100
+					}
+					page.Items = []nativedata.LogEvent{{ID: int64(reads), Log: nativedata.Log{ID: int64(reads), CreatedAt: createdAt, RequestID: "sensitive-request"}}}
+				default:
+					cancel()
+					return nil, ctx.Err()
+				}
+				page.ObservedAt = time.Now().Unix()
+				return page, nil
+			},
+			ack: func(context.Context, string, []int64) error {
+				time.Sleep(300 * time.Millisecond)
+				return nil
+			},
+		}
+		svc := &Service{nativeID: 1}
+		svc.runNativeLogEvents(ctx, reader, repo, func(context.Context, []HealthLog) error {
+			if reads == 3 {
+				time.Sleep(1700 * time.Millisecond)
+			}
+			return nil
+		}, logger)
+		require.Equal(t, 4, reads)
+		require.NotContains(t, output.String(), "sensitive-")
+		var report map[string]any
+		require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+		assert.Equal(t, "WARN", report["level"])
+		assert.EqualValues(t, 2, report["received_items"])
+		assert.EqualValues(t, 2, report["acked_items"])
+		assert.EqualValues(t, 1, report["more_pages"])
+		assert.Equal(t, false, report["latest_page_more"])
+		assert.EqualValues(t, 100, report["oldest_log_age_at_snapshot_seconds"])
+		assert.EqualValues(t, 2, report["source_gap_count"])
+		for stage, wantMS := range map[string]float64{
+			"read": 50, "empty_poll": 5000, "save": 120, "ingest": 1700, "ack": 300, "mark_drained": 90, "prune": 40,
+		} {
+			timing, ok := report[stage].(map[string]any)
+			require.True(t, ok, "%s timing is missing", stage)
+			assert.Equal(t, wantMS, timing["max_ms"], stage)
+		}
+	})
+}
+
+func TestNativeLogFeedWarningRateAndSanitization(t *testing.T) {
+	var output bytes.Buffer
+	start := time.Now()
+	observer := nativeLogFeedObserver{
+		logger: slog.New(slog.NewJSONHandler(&output, nil)), window: nativeLogFeedWindow{startedAt: start},
+	}
+	ctx := t.Context()
+	err := fmt.Errorf("sensitive error detail: %w", context.DeadlineExceeded)
+	observer.window.record(nativeLogAck, time.Second, err)
+	observer.report(ctx, start.Add(time.Second))
+	initial := output.String()
+	require.NotEmpty(t, initial)
+	for i := 2; i <= 30; i++ {
+		observer.window.record(nativeLogAck, time.Second, err)
+		observer.report(ctx, start.Add(time.Duration(i)*time.Second))
+	}
+	require.Equal(t, initial, output.String())
+	observer.window.record(nativeLogAck, time.Second, err)
+	observer.report(ctx, start.Add(31*time.Second))
+	require.NotContains(t, output.String(), "sensitive error detail")
+	require.Contains(t, output.String()[len(initial):], `"ack":{"calls":30,"failures":30,"timeouts":30,"total_ms":30000,"max_ms":1000}`)
 }

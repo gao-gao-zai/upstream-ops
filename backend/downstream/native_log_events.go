@@ -43,29 +43,45 @@ func (s *Service) StartNativeLogEvents(ctx context.Context, repo *storage.Native
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.runNativeLogEvents(ctx, reader, repo, ingest)
+		s.runNativeLogEvents(ctx, reader, repo, ingest, slog.Default())
 	}()
 	return func() { cancel(); <-done }, nil
 }
 
-func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error) {
+func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, ingest func(context.Context, []HealthLog) error, logger *slog.Logger) {
 	lastPrune := time.Now()
+	observer := nativeLogFeedObserver{logger: logger, downstreamID: s.nativeID, window: nativeLogFeedWindow{startedAt: lastPrune}}
+	window := &observer.window
 	pruneFailed := false
 	eventsPendingPrune := 0
 	for ctx.Err() == nil {
+		started := time.Now()
 		page, err := reader.LogEvents(ctx)
+		elapsed := time.Since(started)
+		stage := nativeLogRead
+		if err == nil && len(page.Items) == 0 && !page.More {
+			stage = nativeLogEmptyPoll
+		}
+		window.record(stage, elapsed, err)
 		if err == nil {
-			err = s.consumeNativeLogEvents(ctx, reader, repo, page, ingest)
+			window.receive(page)
+			err = s.consumeNativeLogEventPage(ctx, reader, repo, page, ingest, window)
 		}
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
+			started = time.Now()
 			repo.Block(ctx, s.nativeID)
+			window.record(nativeLogBlock, time.Since(started), nil)
+			started = time.Now()
+			retry := time.After(2 * time.Second)
+			observer.report(ctx, started)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(2 * time.Second):
+			case <-retry:
+				window.record(nativeLogRetryWait, time.Since(started), nil)
 				continue
 			}
 		}
@@ -77,45 +93,57 @@ func (s *Service) runNativeLogEvents(ctx context.Context, reader nativedata.Even
 		if !pruneFailed && (page.More || eventsPendingPrune >= nativeLogPruneBatchSize) {
 			interval = nativeLogCatchUpPruneInterval
 		}
-		if time.Since(lastPrune) < interval {
-			continue
+		if time.Since(lastPrune) >= interval {
+			started = time.Now()
+			pruneCtx, cancel := context.WithTimeout(ctx, nativeLogPruneTimeout)
+			pruneErr := repo.Prune(pruneCtx)
+			cancel()
+			lastPrune = time.Now()
+			window.record(nativeLogPrune, lastPrune.Sub(started), pruneErr)
+			pruneFailed = pruneErr != nil
+			if !pruneFailed {
+				eventsPendingPrune = max(eventsPendingPrune-nativeLogPruneBatchSize, 0)
+			}
 		}
-		pruneCtx, cancel := context.WithTimeout(ctx, nativeLogPruneTimeout)
-		pruneErr := repo.Prune(pruneCtx)
-		cancel()
-		lastPrune = time.Now()
-		pruneFailed = pruneErr != nil
-		if !pruneFailed {
-			eventsPendingPrune = max(eventsPendingPrune-nativeLogPruneBatchSize, 0)
-		} else if ctx.Err() == nil {
-			slog.WarnContext(ctx, "native log inbox cleanup failed", "downstream_id", s.nativeID, "error_type", fmt.Sprintf("%T", pruneErr), "timeout", errors.Is(pruneErr, context.DeadlineExceeded))
-		}
+		observer.report(ctx, time.Now())
 	}
 }
 
-func (s *Service) consumeNativeLogEvents(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, page *nativedata.LogEvents, ingest func(context.Context, []HealthLog) error) error {
-	if err := repo.Save(ctx, s.nativeID, page); err != nil {
+func (s *Service) consumeNativeLogEventPage(ctx context.Context, reader nativedata.EventsReader, repo *storage.NativeLogs, page *nativedata.LogEvents, ingest func(context.Context, []HealthLog) error, window *nativeLogFeedWindow) error {
+	started := time.Now()
+	err := repo.Save(ctx, s.nativeID, page)
+	window.record(nativeLogSave, time.Since(started), err)
+	if err != nil {
 		return err
 	}
 	if len(page.Items) == 0 {
 		return nil
 	}
+	started = time.Now()
 	logs := make([]HealthLog, 0, len(page.Items))
 	ids := make([]int64, 0, len(page.Items))
 	for _, item := range page.Items {
 		logs = append(logs, nativeHealthLog(item.Log))
 		ids = append(ids, item.ID)
 	}
-	if err := ingest(ctx, logs); err != nil {
+	err = ingest(ctx, logs)
+	window.record(nativeLogIngest, time.Since(started), err)
+	if err != nil {
 		return err
 	}
-	if err := reader.AckLogEvents(ctx, page.SourceID, ids); err != nil {
+	started = time.Now()
+	err = reader.AckLogEvents(ctx, page.SourceID, ids)
+	window.record(nativeLogAck, time.Since(started), err)
+	if err != nil {
 		return err
 	}
+	window.ackedItems += len(ids)
 	// A final nonempty batch is complete at the host's read snapshot too. Do
 	// not require an idle stream: sustained traffic might never yield an empty page.
 	if !page.More {
-		return repo.MarkDrained(ctx, s.nativeID, page.SourceID)
+		started = time.Now()
+		err = repo.MarkDrained(ctx, s.nativeID, page.SourceID)
+		window.record(nativeLogMarkDrained, time.Since(started), err)
 	}
-	return nil
+	return err
 }
