@@ -243,3 +243,15 @@ func TestCostFloorTinyRepairCountsForCooldown(t *testing.T) {
 	_, ok := decodeRatioChange(change)
 	require.False(t, ok)
 }
+
+func TestCostFloorTinyRecommendationCannotConfirmLower(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	recommendation := storage.RatioActionHistory{
+		BeforeJSON: `{"ratio":0.14}`, AfterJSON: `{"ratio":0.1399999999995}`, ObservationAt: now,
+	}
+	control := storage.EffectiveStrategyPriceControl{LowerStableWindowMinutes: 5, LowerConfirmations: 2}
+	result := ratioAutomationAssessment{confirmationCount: 1}
+	result.checkLowerConfirmations([]storage.RatioActionHistory{recommendation}, control, now)
+	require.Equal(t, 1, result.confirmationCount)
+	require.Contains(t, result.reasons, "降价连续确认 1/2")
+}

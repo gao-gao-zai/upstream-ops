@@ -240,7 +240,12 @@ func decodeRatioChange(item storage.RatioActionHistory) (ratioChange, bool) {
 
 func ratioHistoryDirection(item storage.RatioActionHistory) (string, float64, bool) {
 	change, ok := decodeRatioChange(item)
-	return change.direction, change.movePct, ok
+	// Suppress noise in recommendations so a tiny move cannot confirm a
+	// lower price. Executed changes still count for cooldown and limits.
+	if !ok || math.Abs(change.after-change.before) <= 1e-12 {
+		return "", 0, false
+	}
+	return change.direction, change.movePct, true
 }
 
 // A manual adjustment outside the action log ends a streak only if it
