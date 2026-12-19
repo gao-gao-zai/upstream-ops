@@ -132,13 +132,27 @@ go test -race -count=1 -run '^Test(ProbeBudget.*|PassiveIngestionContinuesDuring
 - 探测刷新或入库出错时停止派发，继续保存已经返回的组。写入失败的观测按原请求标识重试一次，整批重试共享 1 秒。写库重试不发起新探测。持续写入失败仍可能导致费用明细不完整。
 - 半开恢复先排除无效证据，再选取最近的连续记录和必要的失败记录。最大失败次数设为零时，一次有效失败就重新熔断。设置预览按拟议策略补读历史。回归入口包括 `TestPreviewRecoveryUsesProposedFailureLimits`、`TestSnapshotRefreshHalfOpenHistoryWithDefaultFailureLimit` 和三库矩阵的 `bounded_recovery_evidence`。
 
+## API Key 清单和账号归属
+
+- NewAPI 与 Sub2API 共用分页和分组元数据补全规则。请求参数、分组标识和倍率回退仍由各自的连接器处理。分组查询失败时保留已取得的 Key 清单。清单本身解析失败时停止后续查询，并保留原有错误字段路径。
+- 当前渠道先校验候选，再根据显式绑定、指纹及账号版本消歧。共用同一账号、分组和倍率的多把 Key 可以提供路由信息，但不会指定其中一把用于探测或费用归属。仅供诊断的结果不写入关联表。
+- 结算按请求选择 Key 的时间匹配历史区间。区间包含起点，排除过期和退役时刻。缺少凭据证据或同时命中多个有效区间时，保留日志并将归属留空。每批查询最多 100 个渠道，整个窗口最多读取 10,000 条归属记录，超限返回错误。
+
+### 离线回归
+
+```sh
+go test -count=1 -run 'TestListAPIKeysContract|TestNativeKeyDecision|TestNativeOwnerStatus|TestNativeSharedBindingMetadata|TestNativeAutomaticKeyVersion|TestRequestAssociations' ./backend/connector ./backend/downstream ./backend/storage
+go test -count=1 -v -run 'TestNativeKeyAssociationInventoryAndMigration|TestNativeManualAssociationDatabaseMatrix|TestOrphanBindingCleanupDatabaseMatrix' ./backend/downstream
+```
+
+第一条命令使用本地 HTTP 桩和临时 SQLite 数据库。第二条命令的 MySQL 和 PostgreSQL 子测试需要分别设置 `TEST_NATIVE_OPS_MYSQL_DSN` 和 `TEST_NATIVE_OPS_POSTGRES_DSN`，两者都指向独占的临时库 `native_ops_test`。测试会重建表。检查 `margin-across-key-rotation` 在三个数据库的新建和迁移场景均通过，避免将跳过计作成功。
+
 ## 后续批次的并行边界
 
 | 顺序 | 可以同时开展的工作 | 合并前的约束 |
 | --- | --- | --- |
-| 1 | 两类连接器的契约测试、渠道绑定及账号解析 | 使用离线供应商桩。核对 Key 轮换、共享及历史归属 |
-| 2 | 毛利计算基线、路由覆盖、定价约束 | 冻结同一数据快照做决策对比，保留成本下限和模型覆盖约束，不执行真实写操作 |
-| 3 | 健康设置表单、渠道配置、前端数据访问 | 固定接口契约，分别验收独立和嵌入页面、权限、语言和小屏交互 |
-| 4 | 通知、运行指标、宿主与 Worker 独立升级 | 验证旧事件兼容、告警去重、后台唯一性和回退流程 |
+| 1 | 毛利计算基线、路由覆盖、定价约束 | 冻结同一数据快照做决策对比，保留成本下限和模型覆盖约束，不执行真实写操作 |
+| 2 | 健康设置表单、渠道配置、前端数据访问 | 固定接口契约，分别验收独立和嵌入页面、权限、语言和小屏交互 |
+| 3 | 通知、运行指标、宿主与 Worker 独立升级 | 验证旧事件兼容、告警去重、后台唯一性和回退流程 |
 
 每批从经过验证的集成提交新建分支。涉及公共模型、迁移或接口的改动由一条分支先提交契约，其他分支在该提交上继续。需要独立发布的修复保留自己的提交和回归测试。
