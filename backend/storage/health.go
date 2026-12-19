@@ -1521,12 +1521,22 @@ func (r *Health) PendingObservations(before time.Time, limit int) ([]HealthObser
 	return list, err
 }
 
+// ProbeRetryAttempt marks a non-final physical attempt. Existing active_probe
+// rows remain final observations; time proximity cannot identify old retries.
+const ProbeRetryAttempt = "active_probe_retry"
+
+// Filter before pagination, aggregation and projections that omit match_confidence.
+// Legacy observations may have NULL instead of an empty marker.
+func healthVerdicts(db *gorm.DB) *gorm.DB {
+	return db.Where("(match_confidence IS NULL OR match_confidence <> ?)", ProbeRetryAttempt)
+}
+
 func (r *Health) Observations(targetIDs []uint, start, end time.Time) ([]HealthObservation, error) {
 	if len(targetIDs) == 0 {
 		return nil, nil
 	}
 	var list []HealthObservation
-	err := r.db.Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
+	err := healthVerdicts(r.db).Where("target_id IN ? AND started_at >= ? AND started_at < ?", targetIDs, start, end).
 		Order("started_at ASC").Find(&list).Error
 	return list, err
 }
@@ -1542,7 +1552,7 @@ func (r *Health) OverviewObservationsBounded(targetIDs []uint, start, end time.T
 		return nil, nil
 	}
 	var list []HealthObservation
-	err := r.scopedObservations(r.db).Limit(limit).Select([]string{
+	err := r.scopedObservations(healthVerdicts(r.db)).Limit(limit).Select([]string{
 		"target_id",
 		"source",
 		"downstream_group",
@@ -1590,8 +1600,8 @@ func (r *Health) ProbeConsumptionObservations(start, end time.Time) ([]ProbeCons
 		"started_at",
 		"match_confidence",
 	}).Where(
-		"source = ? AND match_confidence = ? AND started_at >= ? AND started_at < ?",
-		"upstream", "active_probe", start, end,
+		"source = ? AND match_confidence IN ? AND started_at >= ? AND started_at < ?",
+		"upstream", []string{"active_probe", ProbeRetryAttempt}, start, end,
 	).Order("started_at ASC").Find(&list).Error
 	return list, err
 }
@@ -1648,7 +1658,7 @@ func (r *Health) MetricObservations(targetIDs []uint, start, end time.Time) ([]H
 		return nil, nil
 	}
 	var list []HealthObservation
-	err := r.scopedObservations(r.db).Select([]string{
+	err := r.scopedObservations(healthVerdicts(r.db)).Select([]string{
 		"target_id",
 		"source",
 		"probe_plan_id",
@@ -1816,7 +1826,7 @@ func (r *Health) ObservationsPage(targetID uint, start, end time.Time, page, pag
 	if pageSize > 200 {
 		pageSize = 200
 	}
-	q := r.scopedObservations(r.db.Model(&HealthObservation{})).
+	q := r.scopedObservations(healthVerdicts(r.db.Model(&HealthObservation{}))).
 		Where("target_id = ? AND started_at >= ? AND started_at < ?", targetID, start, end)
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -1829,7 +1839,7 @@ func (r *Health) ObservationsPage(targetID uint, start, end time.Time, page, pag
 
 func (r *Health) LatestObservation(targetID uint, source string) (*HealthObservation, error) {
 	var observation HealthObservation
-	q := r.db.Where("target_id = ?", targetID)
+	q := healthVerdicts(r.db).Where("target_id = ?", targetID)
 	if source != "" {
 		q = q.Where("source = ?", source)
 	}
