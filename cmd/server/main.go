@@ -269,7 +269,8 @@ func runWorker(armDeadline func()) int {
 	// only while this forwarder is active.
 	if nativeDataClient != nil && nativeDataClient.CanNotify() {
 		notifyForwarder, err := nativenotify.Start(context.Background(), nativenotify.Options{
-			Events: events, Offsets: eventRecords, States: storage.NewNativeNotifyStates(db), Channels: channels,
+			OnChannelRecoveryRejected: monitorSvc.RearmChannelRecovery,
+			Events:                    events, Offsets: eventRecords, States: storage.NewNativeNotifyStates(db), Channels: channels,
 			Client: nativeDataClient, NativeDownstreamID: downstreamSvc.NativeDownstreamID, Log: log,
 		})
 		if err != nil {
