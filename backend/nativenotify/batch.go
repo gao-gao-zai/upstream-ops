@@ -13,7 +13,7 @@ func (f *Forwarder) due(s *stream) bool {
 	if len(s.pending) == 0 {
 		return false
 	}
-	return s.batch > 0 || s.gap || len(s.pending) >= maxBatchEvents || f.batchCount(s) < len(s.pending) ||
+	return s.batch > 0 || s.pending[0].sequence <= s.splitThrough || s.gap || len(s.pending) >= maxBatchEvents || f.batchCount(s) < len(s.pending) ||
 		time.Since(s.pending[0].readAt) >= f.flushDelay
 }
 
@@ -43,10 +43,11 @@ const (
 
 func (f *Forwarder) nextBatch(s *stream) []pendingEvent {
 	if s.batch == 0 {
-		s.batch = f.batchCount(s)
-	}
-	if s.split {
-		return s.pending[:1]
+		if s.pending[0].sequence <= s.splitThrough {
+			s.batch = 1
+		} else {
+			s.batch = f.batchCount(s)
+		}
 	}
 	// Replay may append events between attempts. Keep the original prefix fixed.
 	return s.pending[:s.batch]
@@ -70,13 +71,16 @@ func (f *Forwarder) push(ctx context.Context, s *stream) pushResult {
 	case status == http.StatusBadRequest || status == http.StatusForbidden:
 		if count > 1 {
 			// Find the rejected event by sending them one at a time.
-			s.split = true
+			s.splitThrough = events[count-1].sequence
+			s.batch = 0
 			return pushSplit
 		}
 		f.log.Warn("native notify event rejected; skipped", "type", s.pending[0].eventType, "sequence", s.pending[0].sequence, "status", status)
-		// A skipped success never reached the host; forward the next one.
-		f.project.forget()
-		s.advance(1)
+		if events[0].undo.recovered != "" {
+			f.skipRecovery(s)
+		} else {
+			s.advance(1)
+		}
 		f.recordPending(len(s.pending))
 		return pushSkipped
 	default:

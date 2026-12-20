@@ -222,22 +222,15 @@ func (f *Forwarder) run(ctx context.Context) {
 	defer f.saveOffset(s, true)
 	backoff := f.backoffMin
 	for ctx.Err() == nil {
-		if err := f.checkExpired(s); err != nil {
-			f.log.Warn("native notify gap check failed", "err", err)
-		}
-		more := false
-		if !s.gap && len(s.pending) < maxPending {
-			var err error
-			if more, err = f.read(s); err != nil {
-				f.log.Warn("native notify replay failed", "sequence", s.cursor, "err", err)
-				if !wait(ctx, backoff, nil) {
-					return
-				}
-				backoff = f.nextBackoff(backoff)
-				continue
+		more, err := f.fill(s)
+		if err != nil {
+			f.log.Warn("native notify replay failed", "sequence", s.cursor, "err", err)
+			if !wait(ctx, backoff, nil) {
+				return
 			}
+			backoff = f.nextBackoff(backoff)
+			continue
 		}
-		f.checkBacklog(s)
 		advanced := false
 		if f.due(s) {
 			result := f.push(ctx, s)

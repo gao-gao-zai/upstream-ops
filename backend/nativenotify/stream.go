@@ -14,11 +14,12 @@ type pendingEvent struct {
 	readAt    time.Time
 	eventType string
 	raw       json.RawMessage
+	undo      filterChange
 }
 
 // stream tracks three positions: saved <= last <= cursor. The durable store
 // only knows saved. Events through last are acknowledged, explicitly skipped,
-// or filtered. Events through cursor have been read and projected once.
+// or filtered. Events through cursor have been read and projected.
 type stream struct {
 	source   string
 	last     uint64
@@ -28,9 +29,10 @@ type stream struct {
 
 	pending []pendingEvent
 	// batch is the size of the batch already sent once; retries resend the
-	// same events in the same order. split sends them one at a time.
-	batch int
-	split bool
+	// same events in the same order. Split through the original last sequence
+	// even if a rejected recovery forces the tail to be projected again.
+	batch        int
+	splitThrough uint64
 	// gap: pending holds only the synthetic gap event.
 	gap bool
 }
@@ -65,12 +67,39 @@ func (f *Forwarder) initialOffset() (uint64, error) {
 	return last, nil
 }
 
+// fill must settle the retention boundary before allowing replay or delivery.
+// A failed boundary lookup follows the same backoff as a failed log read.
+func (f *Forwarder) fill(s *stream) (bool, error) {
+	if err := f.checkExpired(s); err != nil {
+		return false, err
+	}
+	more := false
+	if !s.gap && len(s.pending) < maxPending {
+		var err error
+		if more, err = f.read(s); err != nil {
+			return false, err
+		}
+	}
+	if !s.gap && len(s.pending) > 0 && !s.pending[0].occurred.IsZero() && time.Since(s.pending[0].occurred) > f.backlogLimit {
+		return false, f.foldGap(s, "backlog", s.cursor)
+	}
+	return more, nil
+}
+
 // read projects the next events of the log. It reports whether the log may
 // hold more events right away.
 func (f *Forwarder) read(s *stream) (bool, error) {
 	events, err := f.events.Replay(s.cursor, 0, replayLimit)
 	if err != nil {
 		return false, err
+	}
+	// Retention can run between checkExpired and Replay. A jump in the
+	// raw log warrants a recheck, not a gap by itself: explicit sequence
+	// numbers may be sparse. Never infer expiry from filtered notifications.
+	if len(events) > 0 && events[0].Sequence > s.cursor+1 {
+		if err := f.checkExpired(s); err != nil || s.gap {
+			return false, err
+		}
 	}
 	for _, event := range events {
 		if len(s.pending) >= maxPending {
@@ -84,7 +113,10 @@ func (f *Forwarder) read(s *stream) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			s.pending = append(s.pending, pendingEvent{sequence: event.Sequence, occurred: event.OccurredAt, readAt: time.Now(), eventType: event.Type, raw: raw})
+			s.pending = append(s.pending, pendingEvent{
+				sequence: event.Sequence, occurred: event.OccurredAt, readAt: time.Now(),
+				eventType: event.Type, raw: raw, undo: f.project.undo,
+			})
 		}
 		s.cursor = event.Sequence
 	}
@@ -103,20 +135,12 @@ func (f *Forwarder) checkExpired(s *stream) error {
 	}
 	earliest, err := f.events.EarliestSequence()
 	if err != nil {
-		return err
+		return fmt.Errorf("read earliest event sequence: %w", err)
 	}
 	if earliest > s.cursor+1 {
-		f.foldGap(s, "expired")
+		return f.foldGap(s, "expired", earliest-1)
 	}
 	return nil
-}
-
-// checkBacklog folds the log into a gap when the oldest waiting event is too
-// old to be worth a push of its own.
-func (f *Forwarder) checkBacklog(s *stream) {
-	if !s.gap && len(s.pending) > 0 && !s.pending[0].occurred.IsZero() && time.Since(s.pending[0].occurred) > f.backlogLimit {
-		f.foldGap(s, "backlog")
-	}
 }
 
 // foldGap drops everything after last up to the high watermark and replaces
@@ -124,14 +148,14 @@ func (f *Forwarder) checkBacklog(s *stream) {
 // gap is a duplicate for the host; a gap folded again after a restart covers
 // a longer range under a new id, and the host ignores the part it already
 // announced. The success filter forgets what the dropped events taught it.
-func (f *Forwarder) foldGap(s *stream, reason string) {
+func (f *Forwarder) foldGap(s *stream, reason string, knownThrough uint64) error {
 	through, err := f.offsets.HighWatermark()
-	if err != nil || through < s.cursor {
-		through = s.cursor
+	if err != nil {
+		return fmt.Errorf("read %s gap high watermark: %w", reason, err)
 	}
-	if through <= s.last {
-		return
-	}
+	// Explicitly sequenced records can be ahead of the allocator. Cover
+	// at least the known expired prefix or the backlog we have read.
+	through = max(through, knownThrough)
 	oldest := int64(0)
 	if len(s.pending) > 0 && !s.pending[0].occurred.IsZero() {
 		oldest = s.pending[0].occurred.Unix()
@@ -148,7 +172,27 @@ func (f *Forwarder) foldGap(s *stream, reason string) {
 	s.pending = []pendingEvent{{sequence: through, occurred: now, readAt: now, eventType: wire.Type, raw: raw}}
 	s.cursor = through
 	f.project.forget()
-	s.batch, s.split, s.gap = 0, false, true
+	s.batch, s.splitThrough, s.gap = 0, 0, true
+	return nil
+}
+
+// skipRecovery settles only the rejected success. It may have suppressed
+// later successes that were already read. Undo speculative changes in reverse
+// order and replay strictly after the rejection, keeping the accepted prefix.
+func (f *Forwarder) skipRecovery(s *stream) {
+	for i := len(s.pending) - 1; i >= 0; i-- {
+		undo := s.pending[i].undo
+		if undo.recovered != "" {
+			delete(f.project.successes, undo.recovered)
+		}
+		for _, key := range undo.reopened {
+			f.project.successes[key] = true
+		}
+	}
+	s.last = s.pending[0].sequence
+	s.cursor = s.last
+	s.pending = nil
+	s.batch = 0
 }
 
 // advance settles a contiguous prefix. Filtered events before the next pending
@@ -156,9 +200,6 @@ func (f *Forwarder) foldGap(s *stream, reason string) {
 func (s *stream) advance(count int) {
 	s.pending = s.pending[count:]
 	s.batch -= count
-	if s.batch <= 0 {
-		s.batch, s.split = 0, false
-	}
 	s.gap = false
 	if len(s.pending) == 0 {
 		s.pending = nil
