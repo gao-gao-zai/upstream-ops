@@ -64,7 +64,7 @@ var supportedScopes = []ScopeDefinition{
 	{Scope: ScopeBindingsManage, Name: "绑定管理", Description: "创建、修改和删除上下游渠道绑定"},
 	{Scope: ScopeRatesRead, Name: "倍率只读", Description: "读取倍率分组和倍率变化历史"},
 	{Scope: ScopeHealthRead, Name: "健康只读", Description: "读取渠道健康概览、趋势和探测消费"},
-	{Scope: ScopeHealthManage, Name: "健康管理", Description: "修改健康监控目标、设置和探测计划"},
+	{Scope: ScopeHealthManage, Name: "健康管理", Description: "查询上游探测来源，管理健康监控目标、设置和探测计划"},
 	{Scope: ScopeHealthOperate, Name: "健康操作", Description: "立即执行健康采集和探测用量采集"},
 	{Scope: ScopeStrategyRead, Name: "策略只读", Description: "读取策略、计划和执行记录"},
 	{Scope: ScopeStrategyManage, Name: "策略管理", Description: "修改策略并审批或拒绝计划"},

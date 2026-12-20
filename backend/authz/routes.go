@@ -142,7 +142,7 @@ var routeRules = []RouteRule{
 	// ---------- 渠道健康 ----------
 	{Method: http.MethodGet, Pattern: "/api/health/overview", Perm: PermHealthRead},
 	{Method: http.MethodGet, Pattern: "/api/health/settings", Perm: PermHealthRead},
-	{Method: http.MethodGet, Pattern: "/api/health/probe-sources", Perm: PermHealthRead},
+	{Method: http.MethodGet, Pattern: "/api/health/probe-sources", Perm: PermHealthManage},
 	{Method: http.MethodGet, Pattern: "/api/health/targets", Perm: PermHealthRead},
 	{Method: http.MethodGet, Pattern: "/api/health/channels/:id/trend", Perm: PermHealthRead},
 	{Method: http.MethodGet, Pattern: "/api/health/channels/:id/observations", Perm: PermHealthRead},

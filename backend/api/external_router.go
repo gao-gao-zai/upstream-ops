@@ -81,7 +81,7 @@ var externalRouteRules = []externalRouteRule{
 	{http.MethodGet, "/v1/rate-changes", externalapi.ScopeRatesRead},
 	{http.MethodGet, "/v1/health/overview", externalapi.ScopeHealthRead},
 	{http.MethodGet, "/v1/health/settings", externalapi.ScopeHealthRead},
-	{http.MethodGet, "/v1/health/probe-sources", externalapi.ScopeHealthRead},
+	{http.MethodGet, "/v1/health/probe-sources", externalapi.ScopeHealthManage},
 	{http.MethodPost, "/v1/health/probe-keys", externalapi.ScopeHealthManage},
 	{http.MethodPost, "/v1/health/probe-plans/dedicated", externalapi.ScopeHealthManage},
 	{http.MethodPost, "/v1/health/probe-plans", externalapi.ScopeHealthManage},

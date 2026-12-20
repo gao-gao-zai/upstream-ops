@@ -46,6 +46,75 @@ func (f probeSourceChannelFixture) ListAPIKeys(ctx context.Context, id uint, que
 	return f.keys(ctx, id, query)
 }
 
+func TestHealthReadCannotContactProvidersOrSyncTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		native, external, partial, manage bool
+	}{
+		{name: "standalone reader"},
+		{name: "standalone manager", manage: true},
+		{name: "native reader", native: true},
+		{name: "native manager", native: true, manage: true},
+		{name: "partial native manager", native: true, manage: true, partial: true},
+		{name: "external reader", external: true},
+		{name: "external manager", external: true, manage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := gin.New()
+			prefix := "/api/health"
+			if tc.external {
+				prefix = "/v1/health"
+				scopes := []string{externalapi.ScopeHealthRead}
+				if tc.manage {
+					scopes = append(scopes, externalapi.ScopeHealthManage)
+				}
+				r.Use(func(c *gin.Context) {
+					c.Set(externalAuthorizedClientKey, &externalapi.AuthorizedClient{Permissions: externalapi.ClientPermissions{Scopes: scopes}})
+				}, externalRouteGuard(nil))
+			} else {
+				p := &authz.Principal{Permissions: []string{authz.PermHealthRead}, AllChannels: !tc.partial}
+				if tc.native {
+					p.NativeProvider = "newapi"
+				}
+				if tc.manage {
+					p.Permissions = append(p.Permissions, authz.PermHealthManage)
+				}
+				r.Use(func(c *gin.Context) { authz.WithPrincipal(c, p) }, authz.Guard(nil), nativeScopeGuard())
+			}
+			calls := 0
+			for _, route := range []string{"/settings", "/targets", "/probe-sources"} {
+				r.GET(prefix+route, func(c *gin.Context) { calls++; c.Status(http.StatusNoContent) })
+			}
+			check := func(path string, status int) {
+				t.Helper()
+				before := calls
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, prefix+path, nil))
+				require.Equal(t, status, rec.Code, path)
+				if status == http.StatusNoContent {
+					before++
+				}
+				require.Equal(t, before, calls, path)
+			}
+			action := http.StatusForbidden
+			if tc.manage && !tc.partial {
+				action = http.StatusNoContent
+			}
+			check("/probe-sources", action)
+			check("/probe-sources?channel_id=1&groups_only=true", action)
+			syncStatus := action
+			if tc.external {
+				syncStatus = http.StatusBadRequest
+			}
+			for _, path := range []string{"/settings", "/targets"} {
+				check(path, http.StatusNoContent)
+				check(path+"?sync=false", http.StatusNoContent)
+				check(path+"?sync=true", syncStatus)
+			}
+		})
+	}
+}
+
 func TestHealthProbeSourcesFiltersRequestsAndKeepsCredentialsPrivate(t *testing.T) {
 	db := openTestDB(t)
 	channels := storage.NewChannels(db)
