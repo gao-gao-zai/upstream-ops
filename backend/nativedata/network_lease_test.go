@@ -2,10 +2,14 @@ package nativedata
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -64,4 +68,47 @@ func TestNetworkLeaseHandoffFencesOldWorker(t *testing.T) {
 	c.Close()
 	c.Close()
 	require.EqualValues(t, 1, releases.Load())
+}
+
+type leaseTransport func(*http.Request) (*http.Response, error)
+
+func (f leaseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestNetworkLeaseCloseWaitsForInFlightRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		unblock := make(chan struct{})
+		var operations []string
+		n := &networkClient{
+			owner: "test", term: 17, stop: make(chan struct{}), done: make(chan struct{}),
+		}
+		n.client = &Client{http: &http.Client{Transport: leaseTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var op struct{ Operation string }
+			if err := json.NewDecoder(r.Body).Decode(&op); err != nil {
+				return nil, err
+			}
+			operations = append(operations, op.Operation)
+			if op.Operation == "renew" {
+				<-unblock
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("{\"owner\":\"test\",\"term\":17}")),
+			}, nil
+		})}}
+		go n.renew()
+		synctest.Wait()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		go n.close()
+		go n.close()
+		synctest.Wait()
+		assert.Equal(t, []string{"renew"}, operations)
+		close(unblock)
+		synctest.Wait()
+		require.Equal(t, []string{"renew", "release"}, operations)
+		require.True(t, n.lost)
+	})
 }
