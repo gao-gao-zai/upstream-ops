@@ -1053,6 +1053,11 @@ it.each([
   expect(save).toBeEnabled()
   fireEvent.click(save)
   expect(settingsWrites()).toEqual([])
+  const alert = within(sheet).getByRole('alert')
+  expect(alert).toHaveTextContent('全局默认')
+  expect(alert).toHaveTextContent(value === '' ? '保守可用率' : '30–86400')
+  fireEvent.click(within(alert).getByRole('button', { name: '定位设置' }))
+  expect(await within(sheet).findByLabelText(label)).toHaveValue(value === '' ? null : 0)
 })
 
 it('rejects a hidden channel policy with a zero window, then saves valid zeros and inherited timing', async () => {
@@ -1074,7 +1079,10 @@ it('rejects a hidden channel policy with a zero window, then saves valid zeros a
   fireEvent.click(save)
   expect(settingsWrites()).toEqual([])
 
-  const reopened = await editPolicy()
+  const alert = within(sheet).getByRole('alert')
+  expect(alert).toHaveTextContent(/Channel 1.*评估窗口.*30–86400/)
+  fireEvent.click(within(alert).getByRole('button', { name: '定位设置' }))
+  const reopened = await screen.findByRole('dialog', { name: 'Channel 1 的渠道策略' })
   const evaluationWindow = within(reopened).getByLabelText('评估窗口（秒）')
   expect(evaluationWindow).toHaveValue(0)
   fireEvent.change(evaluationWindow, { target: { value: '31' } })
@@ -1102,6 +1110,11 @@ it('checks the channel poll interval only for supplied policies and preserves va
   const policy = structuredClone(defaults.thresholds)
   target.threshold_overrides = policy
   expect(snapshot().invalidRange).toBe(true)
+  expect(snapshot().issue).toMatchObject({
+    targetID: target.id,
+    section: 'thresholds',
+    message: expect.stringMatching(/观察时间.*至少为 120/),
+  })
   policy.half_open.observation_seconds = 120
   policy.half_open.maximum_failures = 0
   policy.half_open.open_cooldown_seconds = 0
