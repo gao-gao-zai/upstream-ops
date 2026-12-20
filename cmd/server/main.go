@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -49,7 +50,7 @@ func main() {
 	os.Exit(runServer())
 }
 
-// Return synchronous startup errors through the cleanup stack. In network
+// Return startup and listener errors through the cleanup stack. In network
 // mode the host lease can already be held before configuration is loaded.
 func runServer() int {
 	configPath := flag.String("config", "", "path to config.yaml (optional; env vars also supported)")
@@ -382,6 +383,14 @@ func runServer() int {
 
 	networkHandlers := map[string]http.Handler{"admin": router}
 
+	// Keep failure latched even if a signal or lease loss wins the select.
+	// Concurrent listener failures must never wait for a second receiver.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	listenerFailed := make(chan struct{})
+	reportFailure := sync.OnceFunc(func() { close(listenerFailed) })
+	var listeners sync.WaitGroup
+
 	var healthHTTPServer *http.Server
 	if integration.healthUnix != "" || mode == startupNetwork {
 		healthHTTPServer = &http.Server{
@@ -390,12 +399,12 @@ func runServer() int {
 		}
 		networkHandlers["health"] = healthHTTPServer.Handler
 		if mode != startupNetwork {
-			go func() {
+			listeners.Go(func() {
 				if err := serve(healthHTTPServer, integration.healthUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					reportFailure()
 					log.Error("managed health server error")
-					os.Exit(1)
 				}
-			}()
+			})
 		}
 	}
 	var externalHTTPServer *http.Server
@@ -447,16 +456,17 @@ func runServer() int {
 		}
 		networkHandlers["external"] = externalMux
 		if mode != startupNetwork {
-			go func() {
+			listeners.Go(func() {
 				if err := integration.validateExternalListener(mode); err != nil {
+					reportFailure()
 					log.Error(err.Error())
-					os.Exit(1)
+					return
 				}
 				if err := serve(externalHTTPServer, integration.externalUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					reportFailure()
 					log.Error("external API server error", "err", err)
-					os.Exit(1)
 				}
-			}()
+			})
 		}
 		if mode == startupNetwork {
 			log.Info("external API available through mutual-TLS bridge", "path", "/v1/")
@@ -477,7 +487,7 @@ func runServer() int {
 			return 1
 		}
 	}
-	go func() {
+	listeners.Go(func() {
 		var err error
 		if mode == startupNetwork {
 			err = srv.ListenAndServeTLS("", "")
@@ -485,30 +495,36 @@ func runServer() int {
 			err = serve(srv, integration.managedUnix)
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			reportFailure()
 			log.Error("http server error", "err", err)
-			os.Exit(1)
 		}
-	}()
-	log.Info("http server listening", "addr", srv.Addr)
-	_ = events.Publish(context.Background(), eventbus.Event{
-		Type:    "system.started",
-		Source:  "system",
-		Summary: "UpstreamOps 服务已启动",
-		Data:    map[string]any{"port": cfg.Server.Port, "mode": cfg.Server.Mode},
 	})
+	log.Info("http server listening", "addr", srv.Addr)
+	// Publishing can wait for the database. Keep the shutdown deadline
+	// reachable even when a listener fails during that write.
+	startupPublished := make(chan struct{})
+	go func() {
+		defer close(startupPublished)
+		_ = events.Publish(context.Background(), eventbus.Event{
+			Type:    "system.started",
+			Source:  "system",
+			Summary: "UpstreamOps 服务已启动",
+			Data:    map[string]any{"port": cfg.Server.Port, "mode": cfg.Server.Mode},
+		})
+	}()
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	var leaseDone <-chan struct{}
 	if mode == startupNetwork {
 		leaseDone = nativeDataClient.NetworkLeaseDone()
 	}
 	select {
 	case <-stop:
+		log.Info("shutdown signal received")
+	case <-listenerFailed:
+		log.Error("shutting down after listener failure")
 	case <-leaseDone:
 		log.Error("network bridge lease lost; stopping independent worker")
 	}
-	log.Info("shutdown signal received")
 	// Hard deadline below docker stop's 60s used by deployments: if any step
 	// still hangs, exit with a log line instead of being SIGKILLed silently.
 	// Never stopped: it must also cover the deferred cleanup after "bye".
@@ -536,6 +552,7 @@ func runServer() int {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("http shutdown error", "err", err)
 	}
+	listeners.Wait()
 	// Background jobs used to be stopped only by deferred calls after "bye",
 	// waiting without bound for in-flight upstream collection. Stop them here,
 	// bounded, and log each step so a slow exit is attributable.
@@ -545,13 +562,19 @@ func runServer() int {
 	stepStarted = time.Now()
 	strategyEventTriggers.Close()
 	log.Info("strategy event triggers stopped", "duration_ms", time.Since(stepStarted).Milliseconds())
+	<-startupPublished
 	_ = events.Publish(context.Background(), eventbus.Event{
 		Type:    "system.shutdown",
 		Source:  "system",
 		Summary: "UpstreamOps 服务已停止",
 	})
 	log.Info("bye")
-	return 0
+	select {
+	case <-listenerFailed:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // Managed mode has no TCP listener. Socket access is limited to the parent
