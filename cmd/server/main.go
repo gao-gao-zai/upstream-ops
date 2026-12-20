@@ -222,7 +222,6 @@ func runWorker(armDeadline func()) int {
 	externalAuth := externalapi.NewAuthenticator(externalClients, externalCatalog)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
-	channelSvc.SetEventPublisher(events)
 	downstreamSvc := downstream.NewService(downstreams, cipher)
 	downstreamSvc.SetEventPublisher(events)
 	downstreamSvc.SetMarginRepository(margins)
@@ -245,8 +244,6 @@ func runWorker(armDeadline func()) int {
 	}
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
-	closeNativeKeys := downstreamSvc.StartNativeKeyInventory(context.Background(), channelSvc, log)
-	defer cleanup(closeNativeKeys)
 	dispatcher := notify.NewDispatcher(notifies, cipher, log, notify.Policy{
 		NotificationPrefix:                       cfg.App.NotificationPrefix,
 		BatchRateChanges:                         cfg.Notifications.BatchRateChanges,
@@ -263,6 +260,9 @@ func runWorker(armDeadline func()) int {
 	dispatcher.UpdateProxyConfig(cfg.Proxy)
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
 	monitorSvc.SetEventPublisher(events)
+	channelSvc.SetEventPublisher(monitorSvc.ChannelEventPublisher())
+	closeNativeKeys := downstreamSvc.StartNativeKeyInventory(context.Background(), channelSvc, log)
+	defer cleanup(closeNativeKeys)
 	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
 	marginSvc.SetEventPublisher(events)
 	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)

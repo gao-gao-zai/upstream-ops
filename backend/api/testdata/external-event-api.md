@@ -173,8 +173,9 @@ Connection: Upgrade
 `data` 只返回经过事件目录声明的字段，未声明字段不会对外发送。
 
 `monitor.channel.failed` 的 `data` 带 `job`（`balance`、`rates` 或 `subscription`），升级前记录的历史事件没有该字段。
-`monitor.channel.succeeded`（`channel_id`、`job`）和 `temporary_group_ratios` 的 `scheduler.job.completed` 只在同一渠道/任务
-失败之后或进程启动后的首次成功时发布，不是每轮采集都发。
+`monitor.channel.succeeded`（`channel_id`、`job`）在同一渠道、同一任务失败后的首次成功或进程启动后的首次成功时发布。
+同一渠道登录失败且尚未恢复时，任一监控任务首次成功也会发布该事件，同时表示登录已恢复。后续正常采集不重复发布。
+`temporary_group_ratios` 的 `scheduler.job.completed` 只在该任务失败后或进程启动后的首次成功时发布。
 
 嵌入 NewAPI 且宿主开启 `UPSTREAMOPS_NATIVE_NOTIFY_ENABLED` 与工单通知时，Ops 另有一个内部转发器（持久消费者
 `newapi_notify_v1`）把需关注的事件经私有 socket 交给 NewAPI 工单通知系统，只发送白名单字段和错误分类码，不发送错误原文。

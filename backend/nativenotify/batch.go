@@ -76,7 +76,7 @@ func (f *Forwarder) push(ctx context.Context, s *stream) pushResult {
 			return pushSplit
 		}
 		f.log.Warn("native notify event rejected; skipped", "type", s.pending[0].eventType, "sequence", s.pending[0].sequence, "status", status)
-		if events[0].undo.recovered != "" {
+		if len(events[0].undo.recovered) > 0 {
 			f.skipRecovery(s)
 		} else {
 			s.advance(1)

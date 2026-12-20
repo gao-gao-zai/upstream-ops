@@ -206,8 +206,8 @@ func (f *Forwarder) replaceWithGap(s *stream, reason string, through uint64) {
 func (f *Forwarder) skipRecovery(s *stream) {
 	for i := len(s.pending) - 1; i >= 0; i-- {
 		undo := s.pending[i].undo
-		if undo.recovered != "" {
-			delete(f.project.successes, undo.recovered)
+		for _, key := range undo.recovered {
+			delete(f.project.successes, key)
 		}
 		for _, key := range undo.reopened {
 			f.project.successes[key] = true

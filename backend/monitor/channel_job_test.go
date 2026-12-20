@@ -46,11 +46,79 @@ func TestRecoveryDuringSlowFailureNotificationKeepsOutcomeOrder(t *testing.T) {
 	assert.Len(t, publisher.events, 2, "the final outcome remains successful")
 }
 
-type recordingPublisher struct{ events []eventbus.Event }
+type recordingPublisher struct {
+	events []eventbus.Event
+	err    error
+}
 
 func (p *recordingPublisher) Publish(_ context.Context, event eventbus.Event) error {
+	if p.err != nil {
+		return p.err
+	}
 	p.events = append(p.events, event)
 	return nil
+}
+
+func TestChannelLoginFailureAllowsOneRecoveryAcrossJobs(t *testing.T) {
+	publisher := &recordingPublisher{}
+	svc := &Service{dispatcher: notify.NewDispatcher(storage.NewNotifications(openTestDB(t)), nil, nil, notify.Policy{})}
+	svc.SetEventPublisher(publisher)
+	channelEvents := svc.ChannelEventPublisher()
+	ctx := t.Context()
+	c, other := &storage.Channel{ID: 3}, &storage.Channel{ID: 4}
+	login := func(kind string) {
+		t.Helper()
+		require.NoError(t, channelEvents.Publish(ctx, eventbus.Event{Type: kind, Data: map[string]any{"channel_id": c.ID}}))
+	}
+	svc.channelJobSucceeded(ctx, c, channelJobBalance)
+	svc.channelJobSucceeded(ctx, c, channelJobSubscription)
+	svc.channelJobSucceeded(ctx, other, channelJobBalance)
+	login("channel.login.failed")
+	login("channel.login.failed")
+	svc.channelJobSucceeded(ctx, other, channelJobBalance)
+	svc.channelJobSucceeded(ctx, c, channelJobBalance)
+	svc.channelJobSucceeded(ctx, c, channelJobSubscription)
+	svc.channelJobSucceeded(ctx, c, channelJobBalance)
+	require.Len(t, publisher.events, 6)
+	require.Equal(t, "monitor.channel.succeeded", publisher.events[5].Type)
+	require.Equal(t, map[string]any{"channel_id": c.ID, "job": channelJobBalance}, publisher.events[5].Data)
+
+	for _, kind := range []string{"channel.login.succeeded", "channel.session.refreshed"} {
+		login("channel.login.failed")
+		login(kind)
+		svc.channelJobSucceeded(ctx, c, channelJobBalance)
+	}
+	require.Len(t, publisher.events, 10, "independent login recovery suppresses redundant monitor successes")
+
+	svc.notifyError(ctx, c, storage.EventLoginFailed, channelJobBalance, "failed", errors.New("login failed"))
+	svc.channelJobSucceeded(ctx, c, channelJobSubscription)
+	svc.channelJobSucceeded(ctx, c, channelJobSubscription)
+	svc.channelJobSucceeded(ctx, c, channelJobBalance)
+	require.Len(t, publisher.events, 13)
+	require.Equal(t, channelJobSubscription, publisher.events[11].Data["job"])
+	require.Equal(t, channelJobBalance, publisher.events[12].Data["job"], "the failed job retains its own recovery")
+}
+
+func TestUnpublishedRecoveryDoesNotSuppressNextSuccess(t *testing.T) {
+	publisher := &recordingPublisher{err: errors.New("append failed")}
+	svc := &Service{}
+	svc.SetEventPublisher(publisher)
+	c := &storage.Channel{ID: 3}
+	svc.channelJobSucceeded(t.Context(), c, channelJobRates)
+	publisher.err = nil
+	svc.channelJobSucceeded(t.Context(), c, channelJobRates)
+	require.Len(t, publisher.events, 1)
+
+	channelEvents := svc.ChannelEventPublisher()
+	login := map[string]any{"channel_id": c.ID}
+	require.NoError(t, channelEvents.Publish(t.Context(), eventbus.Event{Type: "channel.login.failed", Data: login}))
+	publisher.err = errors.New("append failed")
+	require.Error(t, channelEvents.Publish(t.Context(), eventbus.Event{Type: "channel.login.succeeded", Data: login}))
+	svc.channelJobSucceeded(t.Context(), c, channelJobRates)
+	publisher.err = nil
+	svc.channelJobSucceeded(t.Context(), c, channelJobRates)
+	require.Len(t, publisher.events, 3)
+	require.Equal(t, "monitor.channel.succeeded", publisher.events[2].Type)
 }
 
 func TestChannelJobSucceededFollowsFailures(t *testing.T) {

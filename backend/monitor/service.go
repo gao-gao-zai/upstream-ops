@@ -47,6 +47,9 @@ const (
 	channelJobSubscription = "subscription"
 )
 
+// Internal condition shared by all jobs, never sent as a monitor job.
+const channelLogin = "login"
+
 func NewService(
 	channels *storage.Channels,
 	announcements *storage.UpstreamAnnouncements,
@@ -75,11 +78,38 @@ func (s *Service) SetEventPublisher(p eventbus.Publisher) {
 	s.events = p
 }
 
-func (s *Service) publish(ctx context.Context, event eventbus.Event) {
+func (s *Service) publish(ctx context.Context, event eventbus.Event) error {
 	if s.events == nil {
-		return
+		return nil
 	}
-	_ = s.events.Publish(ctx, event)
+	return s.events.Publish(ctx, event)
+}
+
+// ChannelEventPublisher passes channel events to the same bus. Serialize login
+// outcomes with monitor publication: an asynchronous subscriber could miss a
+// failure or observe it only after a successful refresh was suppressed.
+func (s *Service) ChannelEventPublisher() eventbus.Publisher {
+	return channelEventPublisher{s}
+}
+
+type channelEventPublisher struct{ monitor *Service }
+
+func (p channelEventPublisher) Publish(ctx context.Context, event eventbus.Event) error {
+	s := p.monitor
+	switch event.Type {
+	case "channel.login.failed", "channel.login.succeeded", "channel.session.refreshed":
+		// Live events come directly from channel.Service, before JSON encoding.
+		if id, ok := event.Data["channel_id"].(uint); ok && id != 0 {
+			s.jobMu.Lock()
+			defer s.jobMu.Unlock()
+			if err := s.publish(ctx, event); err != nil {
+				return err
+			}
+			s.setChannelJobFailedLocked(id, channelLogin, event.Type == "channel.login.failed")
+			return nil
+		}
+	}
+	return s.publish(ctx, event)
 }
 
 // ScanAllBalances 扫描所有启用监控的渠道余额。单个失败不影响其他。
@@ -704,6 +734,9 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 	// refresh of the same channel and job cannot log them in another order.
 	s.jobMu.Lock()
 	s.setChannelJobFailedLocked(c.ID, job, true)
+	if event == storage.EventLoginFailed {
+		s.setChannelJobFailedLocked(c.ID, channelLogin, true)
+	}
 	s.publish(ctx, eventbus.Event{
 		Type:          "monitor.channel.failed",
 		Source:        "monitor",
@@ -730,38 +763,33 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 	})
 }
 
-// setChannelJobFailed records an outcome and returns whether the previous one
-// was a failure or missing.
-func (s *Service) setChannelJobFailed(channelID uint, job string, failed bool) bool {
+func (s *Service) setChannelJobFailed(channelID uint, job string, failed bool) {
 	s.jobMu.Lock()
 	defer s.jobMu.Unlock()
-	return s.setChannelJobFailedLocked(channelID, job, failed)
+	s.setChannelJobFailedLocked(channelID, job, failed)
 }
 
 // setChannelJobFailedLocked is setChannelJobFailed for a caller holding jobMu.
-func (s *Service) setChannelJobFailedLocked(channelID uint, job string, failed bool) bool {
+func (s *Service) setChannelJobFailedLocked(channelID uint, job string, failed bool) {
 	if s.jobFailed == nil {
 		s.jobFailed = make(map[channelJob]bool)
 	}
-	key := channelJob{channelID: channelID, job: job}
-	previous, known := s.jobFailed[key]
-	s.jobFailed[key] = failed
-	return previous || !known
+	s.jobFailed[channelJob{channelID: channelID, job: job}] = failed
 }
 
-// channelJobSucceeded publishes monitor.channel.succeeded after a failure of
-// the same channel and job, or for the first success since process start, so
-// a failure reported by an earlier process can still be cleared.
+// The first success per job after restart clears failures from an earlier
+// process. Any successful job also recovers a pending login for this channel.
 func (s *Service) channelJobSucceeded(ctx context.Context, c *storage.Channel, job string) {
 	if c == nil {
 		return
 	}
 	s.jobMu.Lock()
 	defer s.jobMu.Unlock()
-	if !s.setChannelJobFailedLocked(c.ID, job, false) {
+	failed, known := s.jobFailed[channelJob{c.ID, job}]
+	if known && !failed && !s.jobFailed[channelJob{c.ID, channelLogin}] {
 		return
 	}
-	s.publish(ctx, eventbus.Event{
+	err := s.publish(ctx, eventbus.Event{
 		Type:          "monitor.channel.succeeded",
 		Source:        "monitor",
 		AggregateType: "channel",
@@ -769,6 +797,11 @@ func (s *Service) channelJobSucceeded(ctx context.Context, c *storage.Channel, j
 		Summary:       fmt.Sprintf("%s 采集恢复正常", c.Name),
 		Data:          map[string]any{"channel_id": c.ID, "job": job},
 	})
+	// A failed append leaves both conditions eligible for the next success.
+	if err == nil {
+		s.setChannelJobFailedLocked(c.ID, job, false)
+		s.setChannelJobFailedLocked(c.ID, channelLogin, false)
+	}
 }
 
 func (s *Service) syncAnnouncements(ctx context.Context, c *storage.Channel, resolved *connector.Channel, conn connector.Connector, session *connector.AuthSession) error {
