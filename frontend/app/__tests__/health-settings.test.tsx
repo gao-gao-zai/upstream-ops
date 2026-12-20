@@ -280,6 +280,84 @@ it('keeps a cleared numeric field empty and blocks submitting the invalid draft'
   )
 })
 
+it('saves whole-second intervals and timeouts with the editors expanded', async () => {
+  const fixture = structuredClone(settings)
+  const timing = {
+    poll_interval_seconds: 11,
+    backfill_interval_healthy_seconds: 3599,
+    backfill_interval_degraded_seconds: 12,
+    backfill_interval_open_seconds: 13,
+    backfill_interval_half_open_seconds: 14,
+    backfill_interval_unknown_seconds: 16,
+    probe_timeout_seconds: 6,
+    collect_timeout_seconds: 61,
+  }
+  Object.assign(fixture.defaults, timing)
+  fixture.targets[0].poll_interval_seconds_override = 17
+  vi.mocked(apiFetch).mockResolvedValueOnce(fixture)
+  const sheet = await openSettings()
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Edit policy for Channel 1' })
+  )
+  const policy = await screen.findByRole('dialog', { name: 'Channel 1 的渠道策略' })
+  const override = within(policy).getByLabelText('采集间隔（秒）')
+  expect(override).toBeValid()
+  for (const value of ['9', '10.5', '3601']) {
+    fireEvent.change(override, { target: { value } })
+    expect(override).toBeInvalid()
+  }
+  for (const value of ['10', '3600', '19']) {
+    fireEvent.change(override, { target: { value } })
+    expect(override).toBeValid()
+  }
+  fireEvent.click(
+    within(policy).getByRole('button', { name: 'Back to channels' })
+  )
+  await waitFor(() => expect(policy).not.toBeInTheDocument())
+  fireEvent.mouseDown(within(sheet).getByRole('tab', { name: '高级策略' }), {
+    button: 0,
+    ctrlKey: false,
+  })
+  for (const name of ['Probe intervals by health state', 'Execution limits']) {
+    fireEvent.click(within(sheet).getByRole('button', { name }))
+  }
+  expect(within(sheet).getByLabelText('健康数据采集间隔（秒）')).toHaveValue(11)
+  expect(within(sheet).getByLabelText('未知探测间隔（秒）')).toHaveValue(16)
+  expect(within(sheet).getByLabelText('整轮采集超时（秒，60–900）')).toHaveValue(61)
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() => expect(settingsWrites()).toHaveLength(1))
+  const [path, options] = settingsWrites()[0]
+  expect(path).toBe('/health/settings')
+  expect(options?.method).toBe('PUT')
+  const payload = JSON.parse(String(options?.body))
+  expect(payload.defaults).toMatchObject(timing)
+  expect(payload.channels[0].overrides.poll_interval_seconds).toBe(19)
+})
+
+it.each([
+  ['poll_interval_seconds', 10, 3600],
+  ['backfill_interval_healthy_seconds', 10, 3600],
+  ['backfill_interval_degraded_seconds', 10, 3600],
+  ['backfill_interval_open_seconds', 10, 3600],
+  ['backfill_interval_half_open_seconds', 10, 3600],
+  ['backfill_interval_unknown_seconds', 10, 3600],
+  ['probe_timeout_seconds', 5, 120],
+  ['collect_timeout_seconds', 60, 900],
+] as const)('checks whole seconds and inclusive bounds for %s', (field, min, max) => {
+  const { defaults, targets } = structuredClone(settings)
+  // Keep both policy durations valid even at a one-hour polling interval.
+  defaults.thresholds.unknown.stale_after_seconds = 7200
+  defaults.thresholds.half_open.observation_seconds = 7200
+  for (const value of [min, min + 1, max - 1, max]) {
+    defaults[field] = value
+    expect(healthSettingsSnapshot(defaults, targets).invalidRange).toBe(false)
+  }
+  for (const value of [min - 1, min + 0.5, max + 1]) {
+    defaults[field] = value
+    expect(healthSettingsSnapshot(defaults, targets).invalidRange).toBe(true)
+  }
+})
+
 it('clears hidden selections when filtering and offers bulk monitoring controls', async () => {
   const sheet = await openSettings()
   fireEvent.click(

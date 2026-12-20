@@ -2180,7 +2180,6 @@ export default function TargetSettingsSheet({
                             value={defaults.poll_interval_seconds}
                             min='10'
                             max='3600'
-                            step='5'
                             onChange={(value) =>
                               updateDefault('poll_interval_seconds', value)
                             }
@@ -2206,7 +2205,6 @@ export default function TargetSettingsSheet({
                                 }
                                 min='10'
                                 max='3600'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault(
                                     'backfill_interval_healthy_seconds',
@@ -2221,7 +2219,6 @@ export default function TargetSettingsSheet({
                                 }
                                 min='10'
                                 max='3600'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault(
                                     'backfill_interval_degraded_seconds',
@@ -2234,7 +2231,6 @@ export default function TargetSettingsSheet({
                                 value={defaults.backfill_interval_open_seconds}
                                 min='10'
                                 max='3600'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault(
                                     'backfill_interval_open_seconds',
@@ -2249,7 +2245,6 @@ export default function TargetSettingsSheet({
                                 }
                                 min='10'
                                 max='3600'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault(
                                     'backfill_interval_half_open_seconds',
@@ -2264,7 +2259,6 @@ export default function TargetSettingsSheet({
                                 }
                                 min='10'
                                 max='3600'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault(
                                     'backfill_interval_unknown_seconds',
@@ -2295,7 +2289,6 @@ export default function TargetSettingsSheet({
                                 value={defaults.probe_timeout_seconds}
                                 min='5'
                                 max='120'
-                                step='5'
                                 onChange={(value) =>
                                   updateDefault('probe_timeout_seconds', value)
                                 }
@@ -2305,7 +2298,6 @@ export default function TargetSettingsSheet({
                                 value={defaults.collect_timeout_seconds}
                                 min='60'
                                 max='900'
-                                step='30'
                                 onChange={(value) =>
                                   updateDefault(
                                     'collect_timeout_seconds',
@@ -2554,7 +2546,6 @@ export default function TargetSettingsSheet({
                         label='采集间隔（秒）'
                         min='10'
                         max='3600'
-                        step='5'
                         value={expandedTarget.poll_interval_seconds_override}
                         onChange={(value) =>
                           update(expandedTarget.id, {
