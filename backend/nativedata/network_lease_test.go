@@ -103,9 +103,11 @@ func TestNetworkLeaseCloseWaitsForInFlightRenewal(t *testing.T) {
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
 		go n.close()
-		go n.close()
 		synctest.Wait()
 		assert.Equal(t, []string{"renew"}, operations)
+		// A second caller can block on sync.Once's mutex, which does not
+		// count as durably blocked for synctest.Wait.
+		go n.close()
 		close(unblock)
 		synctest.Wait()
 		require.Equal(t, []string{"renew", "release"}, operations)
