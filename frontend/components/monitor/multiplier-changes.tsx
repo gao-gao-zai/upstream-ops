@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { apiFetch } from "@/lib/api"
+import { useAuth } from "@/lib/auth-context"
 import type { RateChangeLog, RateChangeLogPage } from "@/lib/api-types"
 import { absoluteTime, channelTypeLabel, formatRatio, ratioDelta, relativeTime } from "@/lib/format"
 import { useRateChanges, useSystemConfig } from "@/lib/queries"
@@ -25,7 +26,13 @@ import {
 const DIALOG_SIZE = 20
 
 export function MultiplierChanges() {
-  const config = useSystemConfig()
+  const { can, nativePartialScope } = useAuth()
+  if (!can("rates:read")) return null
+  return <MultiplierChangesPanel readSettings={!nativePartialScope && can("settings:read")} />
+}
+
+function MultiplierChangesPanel({ readSettings }: { readSettings: boolean }) {
+  const config = useSystemConfig(readSettings)
   const scope = config.data?.config.display?.rateChangesScope ?? "all"
   const [fields, setFields] = useState<RateChangeField[]>(() => {
     if (typeof window === "undefined") return defaultRateChangeFields

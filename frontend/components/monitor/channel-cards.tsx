@@ -57,7 +57,8 @@ import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, decimal, formatRatio, money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { syncAllChannelsStream, syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
-import type { Channel, ChannelRedeemResult, RateScope, RateSnapshot } from "@/lib/api-types"
+import type { Channel, ChannelRedeemResult, RateSnapshot } from "@/lib/api-types"
+import { useAuth } from "@/lib/auth-context"
 import { useAddChannel } from "@/lib/add-channel-context"
 import { ChannelRedeemDialog } from "@/components/monitor/channel-redeem-dialog"
 import { ChannelRechargeDialog } from "@/components/monitor/channel-recharge-dialog"
@@ -220,15 +221,14 @@ function InlineRates({ rates: sourceRates, loading }: { rates: RateSnapshot[]; l
 function ChannelGroupsDialog({
   open,
   onOpenChange,
-  scope,
+  result,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  scope: RateScope
+  result: ReturnType<typeof useRateGroups>
 }) {
   const [query, setQuery] = useState("")
   const [sortMode, setSortMode] = useState<GroupSortMode>("channel-asc")
-  const result = useRateGroups(scope)
   const rows = result.data ?? []
 
   const filteredRows = useMemo(() => {
@@ -489,10 +489,15 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
 }
 
 export function ChannelCards() {
+  const { can, nativePartialScope } = useAuth()
+  const canOperate = can("channels:operate")
+  const canSyncAll = canOperate && !nativePartialScope
+  const canReadKeys = can("channels:credentials:read")
+  const canReadRates = can("rates:read")
   const { data: channels, loading: channelsLoading } = useChannels()
-  const config = useSystemConfig()
+  const config = useSystemConfig(canReadRates && !nativePartialScope && can("settings:read"))
   const channelRateScope = config.data?.config.display?.channelRateScope ?? "all"
-  const channelRates = useRateGroups(channelRateScope)
+  const channelRates = useRateGroups(channelRateScope, canReadRates)
   const ratesByChannel = useMemo(() => {
     const grouped = new Map<number, RateSnapshot[]>()
     for (const rate of channelRates.data ?? []) {
@@ -512,6 +517,14 @@ export function ChannelCards() {
   const [redeeming, setRedeeming] = useState<Channel | null>(null)
   const [recharging, setRecharging] = useState<Channel | null>(null)
   const [managingKeys, setManagingKeys] = useState<Channel | null>(null)
+  useEffect(() => {
+    if (!canReadRates) setGroupsOpen(false)
+    if (!canReadKeys) setManagingKeys(null)
+    if (!canOperate) {
+      setRedeeming(null)
+      setRecharging(null)
+    }
+  }, [canReadRates, canReadKeys, canOperate])
   const [busyAction, setBusyAction] = useState<string | null>(null)
   // 每个渠道当前 sync 进度（最新一条事件） + 历史事件
   const [syncState, setSyncState] = useState<Record<number, ChannelSyncState>>({})
@@ -576,6 +589,7 @@ export function ChannelCards() {
   }
 
   async function startStream(channel: Channel, action: "sync" | "test-login") {
+    if (!canOperate) return
     clearHideTimer(channel.id)
     patchSync(channel.id, () => ({
       running: true,
@@ -624,6 +638,7 @@ export function ChannelCards() {
   }
 
   async function startBulkSync() {
+    if (!canSyncAll) return
     const list = channels ?? []
     if (list.length === 0) return
 
@@ -734,26 +749,30 @@ export function ChannelCards() {
           <span className="text-xs text-muted-foreground">
             {totalChannels}{" 个渠道"}
           </span>
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-1.5 text-xs"
-            disabled={anySyncRunning}
-            onClick={() => void startBulkSync()}
-          >
-            <RefreshCw className={cn("size-3.5", bulkSync.running && "animate-spin")} />
-            {bulkSync.running ? `同步中 ${bulkSync.completed}/${bulkSync.total}` : "同步"}
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-1.5 text-xs"
-            disabled={channelsLoading || totalChannels === 0}
-            onClick={() => setGroupsOpen(true)}
-          >
-            <Tags className="size-3.5" />
-            {"分组"}
-          </Button>
+          {canOperate && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5 text-xs"
+              disabled={anySyncRunning || !canSyncAll}
+              onClick={() => void startBulkSync()}
+            >
+              <RefreshCw className={cn("size-3.5", bulkSync.running && "animate-spin")} />
+              {bulkSync.running ? `同步中 ${bulkSync.completed}/${bulkSync.total}` : "同步"}
+            </Button>
+          )}
+          {canReadRates && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5 text-xs"
+              disabled={channelsLoading || totalChannels === 0}
+              onClick={() => setGroupsOpen(true)}
+            >
+              <Tags className="size-3.5" />
+              {"分组"}
+            </Button>
+          )}
           {canConfigure && (
             <Button size="sm" className="gap-1.5 text-xs" onClick={openAdd}>
               <Plus className="size-3.5" />
@@ -839,9 +858,11 @@ export function ChannelCards() {
                         <TooltipTrigger asChild>
                           <span className="block truncate">{money(c.last_balance)}</span>
                         </TooltipTrigger>
-                        <TooltipContent side="top" className="text-xs">
-                          {rechargeMultiplierTip(c)}
-                        </TooltipContent>
+                        {canReadRates && (
+                          <TooltipContent side="top" className="text-xs">
+                            {rechargeMultiplierTip(c)}
+                          </TooltipContent>
+                        )}
                       </Tooltip>
                     </StatTile>
                     <StatTile label="今日消费">{money(c.today_cost)}</StatTile>
@@ -876,58 +897,64 @@ export function ChannelCards() {
                     ) : null}
                   </div>
 
-                  <InlineRates rates={ratesByChannel.get(c.id) ?? []} loading={channelRates.loading} />
+                  {canReadRates && <InlineRates rates={ratesByChannel.get(c.id) ?? []} loading={channelRates.loading} />}
 
                   <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      disabled={!!syncState[c.id]?.running || anySyncRunning}
-                      onClick={() => startStream(c, "sync")}
-                    >
-                      <RefreshCw
-                        className={cn("size-3", syncState[c.id]?.running && "animate-spin")}
-                      />
-                      {"同步"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      disabled={!!syncState[c.id]?.running || anySyncRunning}
-                      onClick={() => startStream(c, "test-login")}
+                    {canOperate && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1 text-xs"
+                          disabled={!!syncState[c.id]?.running || anySyncRunning}
+                          onClick={() => startStream(c, "sync")}
+                        >
+                          <RefreshCw
+                            className={cn("size-3", syncState[c.id]?.running && "animate-spin")}
+                          />
+                          {"同步"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1 text-xs"
+                          disabled={!!syncState[c.id]?.running || anySyncRunning}
+                          onClick={() => startStream(c, "test-login")}
+                        >
+                          <LogIn className="size-3" />
+                          {"测试登录"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1 text-xs"
+                          onClick={() => setRecharging(c)}
+                        >
+                          <CreditCard className="size-3" />
+                          {"充值"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="gap-1 text-xs"
+                          onClick={() => setRedeeming(c)}
+                        >
+                          <Gift className="size-3" />
+                          {"兑换"}
+                        </Button>
+                      </>
+                    )}
+                    {canReadKeys && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="gap-1 text-xs"
+                        onClick={() => setManagingKeys(c)}
                       >
-                        <LogIn className="size-3" />
-                        {"测试登录"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      onClick={() => setRecharging(c)}
-                    >
-                      <CreditCard className="size-3" />
-                      {"充值"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      onClick={() => setRedeeming(c)}
-                    >
-                      <Gift className="size-3" />
-                      {"兑换"}
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      onClick={() => setManagingKeys(c)}
-                    >
-                      <KeyRound className="size-3" />
-                      {"密钥"}
-                    </Button>
+                        <KeyRound className="size-3" />
+                        {"密钥"}
+                      </Button>
+                    )}
                     {canConfigure && (
                       <Button
                         variant="outline"
@@ -1122,38 +1149,46 @@ export function ChannelCards() {
         </>
       )}
 
-      <ChannelGroupsDialog
-        open={groupsOpen}
-        onOpenChange={setGroupsOpen}
-        scope={channelRateScope}
-      />
+      {canReadRates && (
+        <ChannelGroupsDialog
+          open={groupsOpen}
+          onOpenChange={setGroupsOpen}
+          result={channelRates}
+        />
+      )}
 
-      <ChannelRedeemDialog
-        open={redeeming != null}
-        onOpenChange={(v) => {
-          if (!v) setRedeeming(null)
-        }}
-        channel={redeeming}
-        onSuccess={(result) => {
-          toast.success(renderRedeemSummary(result))
-        }}
-      />
+      {canOperate && (
+        <>
+          <ChannelRedeemDialog
+            open={redeeming != null}
+            onOpenChange={(v) => {
+              if (!v) setRedeeming(null)
+            }}
+            channel={redeeming}
+            onSuccess={(result) => {
+              toast.success(renderRedeemSummary(result))
+            }}
+          />
 
-      <ChannelRechargeDialog
-        open={recharging != null}
-        onOpenChange={(v) => {
-          if (!v) setRecharging(null)
-        }}
-        channel={recharging}
-      />
+          <ChannelRechargeDialog
+            open={recharging != null}
+            onOpenChange={(v) => {
+              if (!v) setRecharging(null)
+            }}
+            channel={recharging}
+          />
+        </>
+      )}
 
-      <ChannelAPIKeysDialog
-        open={managingKeys != null}
-        onOpenChange={(v) => {
-          if (!v) setManagingKeys(null)
-        }}
-        channel={managingKeys}
-      />
+      {canReadKeys && (
+        <ChannelAPIKeysDialog
+          open={managingKeys != null}
+          onOpenChange={(v) => {
+            if (!v) setManagingKeys(null)
+          }}
+          channel={managingKeys}
+        />
+      )}
 
       {confirmDialog}
     </section>

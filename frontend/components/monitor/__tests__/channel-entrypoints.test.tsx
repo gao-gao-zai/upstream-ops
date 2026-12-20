@@ -6,10 +6,14 @@ import { setStepUpPrompter } from '@/lib/api'
 import type { Channel } from '@/lib/api-types'
 import { ChannelCards } from '../channel-cards'
 import { DockBar } from '../dock-bar'
+import { MultiplierChanges } from '../multiplier-changes'
 
 const state = vi.hoisted(() => ({
   manage: true,
   partial: false,
+  permissions: [] as string[],
+  config: vi.fn(),
+  rates: vi.fn(),
   channels: [] as Channel[],
   pages: 1,
   loadingPage: null as number | null,
@@ -18,20 +22,28 @@ const state = vi.hoisted(() => ({
 
 vi.mock('@/lib/auth-context', () => ({
   useAuth: () => ({
-    can: (perm: string) => state.manage && perm === 'channels:manage',
+    can: (perm: string) => (state.manage && perm === 'channels:manage') || state.permissions.includes(perm),
     nativePartialScope: state.partial,
   }),
 }))
 vi.mock('@/lib/queries', () => ({
   useChannels: () => ({ data: state.channels, loading: false }),
+  useRateChanges: () => ({ data: { items: [] }, loading: false }),
   useChannelsPage: (page: number) => page === state.loadingPage
     ? { data: null, loading: true }
     : {
         data: { items: state.channels, total: (state.pages - 1) * 9 + state.channels.length, pages: state.pages },
         loading: false,
       },
-  useSystemConfig: () => ({}),
-  useRateGroups: () => ({ data: [], loading: false }),
+  useSystemConfig: (enabled: boolean) => {
+    state.config(enabled)
+    return {}
+  },
+  useRateGroups: (scope: string, enabled: boolean) => {
+    state.rates(scope, enabled)
+    const rate = { id: 1, channel_id: 8, upstream_name: 'supplier', upstream_type: 'newapi', model_name: 'fixture-group', ratio: 1 }
+    return { data: [rate], loading: false }
+  },
   useCaptchaConfigs: () => ({ data: [] }),
 }))
 vi.mock('@/lib/refresh-context', () => ({ useTriggerRefresh: () => state.refresh }))
@@ -50,6 +62,7 @@ const request = vi.fn<typeof fetch>()
 beforeEach(() => {
   state.manage = true
   state.partial = false
+  state.permissions = []
   state.channels = []
   state.pages = 1
   state.loadingPage = null
@@ -128,6 +141,57 @@ it.each([
     expect(screen.queryByRole('button', { name: /暂停监控|更多/ })).toBeNull()
   }
   expect(request).not.toHaveBeenCalled()
+})
+
+it('gates operations, keys and rate queries independently and blocks partial bulk sync', () => {
+  state.channels = [channel]
+  const view = render(<Entries />)
+  expect(screen.queryByRole('button', { name: /^(同步|测试登录|充值|兑换|密钥|分组)$/ })).toBeNull()
+  expect(screen.queryByText('fixture-group')).toBeNull()
+  expect(state.rates).toHaveBeenLastCalledWith('all', false)
+  expect(state.config).toHaveBeenLastCalledWith(false)
+
+  state.manage = false
+  state.permissions = ['rates:read', 'channels:credentials:read']
+  view.rerender(<Entries />)
+  expect(screen.getByRole('button', { name: '密钥' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: '分组' })).toBeEnabled()
+  expect(screen.getByText('fixture-group')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '同步' })).toBeNull()
+  expect(state.rates).toHaveBeenLastCalledWith('all', true)
+  expect(state.config).toHaveBeenLastCalledWith(false)
+
+  state.permissions.push('channels:operate', 'settings:read')
+  view.rerender(<Entries />)
+  expect(state.config).toHaveBeenLastCalledWith(true)
+  for (const name of ['充值', '兑换', '测试登录']) {
+    expect(screen.getByRole('button', { name })).toBeEnabled()
+  }
+  expect(screen.getAllByRole('button', { name: '同步' })[0]).toBeEnabled()
+  state.partial = true
+  view.rerender(<Entries />)
+  const sync = screen.getAllByRole('button', { name: '同步' })
+  expect(sync).toHaveLength(2)
+  expect(sync[0]).toBeDisabled()
+  expect(sync[1]).toBeEnabled()
+  expect(state.config).toHaveBeenLastCalledWith(false)
+  expect(state.rates).toHaveBeenLastCalledWith('all', true)
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('gates rate changes and checks settings access before requesting display defaults', () => {
+  const view = render(<MultiplierChanges />)
+  expect(screen.queryByText('最近倍率变动')).toBeNull()
+  state.permissions = ['rates:read']
+  view.rerender(<MultiplierChanges />)
+  expect(screen.getByText('最近倍率变动')).toBeVisible()
+  expect(state.config).toHaveBeenLastCalledWith(false)
+  state.permissions.push('settings:read')
+  view.rerender(<MultiplierChanges />)
+  expect(state.config).toHaveBeenLastCalledWith(true)
+  state.partial = true
+  view.rerender(<MultiplierChanges />)
+  expect(state.config).toHaveBeenLastCalledWith(false)
 })
 
 it('discards the active editor when channel scope is reduced', () => {

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { Copy, Loader2, Pencil, Plus, Search, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/table"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
+import { useAuth } from "@/lib/auth-context"
 import { isNativeAuth } from "@/lib/native-auth"
 import { channelTypeLabel, dateTime, decimal, formatRatio } from "@/lib/format"
 import type {
@@ -210,13 +211,8 @@ function localDateTimeToISO(value: string): string | undefined {
   return d.toISOString()
 }
 
-function maskKey(key: string) {
-  if (!key) return "—"
-  if (key.length <= 12) return key
-  return `${key.slice(0, 8)}…${key.slice(-6)}`
-}
-
-async function copyText(text: string, label = "已复制") {
+async function copyText(text: string, signal: AbortSignal, label = "已复制") {
+  if (signal.aborted) return
   const writeClipboard = navigator.clipboard?.writeText?.bind(navigator.clipboard)
   if (writeClipboard) {
     try {
@@ -228,6 +224,7 @@ async function copyText(text: string, label = "已复制") {
     }
   }
 
+  if (signal.aborted) return
   const textarea = document.createElement("textarea")
   textarea.value = text
   textarea.setAttribute("readonly", "")
@@ -243,11 +240,21 @@ async function copyText(text: string, label = "已复制") {
   toast.success(label)
 }
 
-export function ChannelAPIKeysDialog({
+export function ChannelAPIKeysDialog(props: ChannelAPIKeysDialogProps) {
+  const { can, nativeUserID, username, nativePartialScope, permissionsVersion } = useAuth()
+  if (!props.open || !props.channel || !can("channels:credentials:read")) return null
+  const canWrite = can("channels:credentials:write")
+  // A new session discards drafts and revealed keys before rendering with changed permissions.
+  const session = [nativeUserID ?? username, nativePartialScope, permissionsVersion, props.channel.id, canWrite].join(":")
+  return <ChannelAPIKeysSession key={session} {...props} canWrite={canWrite} />
+}
+
+function ChannelAPIKeysSession({
   open,
   onOpenChange,
   channel,
-}: ChannelAPIKeysDialogProps) {
+  canWrite,
+}: ChannelAPIKeysDialogProps & { canWrite: boolean }) {
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [mode, setMode] = useState<Mode>("list")
   const [editing, setEditing] = useState<ChannelAPIKey | null>(null)
@@ -272,21 +279,16 @@ export function ChannelAPIKeysDialog({
   const groupByName = new Map(groups.map((g) => [g.name, g]))
   const groupByID = new Map(groups.filter((g) => g.id != null).map((g) => [String(g.id), g]))
 
-  useEffect(() => {
-    if (!open) return
-    setMode("list")
-    setEditing(null)
-    setForm(emptyForm)
-    setPage(1)
-    setSearch("")
-    setStatus("all")
-    setError(null)
-    setRevealingID(null)
-    setRevealedKeys({})
-  }, [open, channel?.id])
+  const writes = useRef<AbortController | null>(null)
+  useLayoutEffect(() => {
+    if (!canWrite) return
+    const controller = new AbortController()
+    writes.current = controller
+    return () => controller.abort()
+  }, [canWrite])
 
   useEffect(() => {
-    if (!open || !channel) return
+    if (!open || !channel || !canWrite) return
     let cancelled = false
     setGroupsLoading(true)
     apiFetch<ChannelAPIKeyGroup[]>(`/channels/${channel.id}/api-keys/groups`)
@@ -306,7 +308,7 @@ export function ChannelAPIKeysDialog({
     return () => {
       cancelled = true
     }
-  }, [open, channel])
+  }, [open, channel, canWrite])
 
   useEffect(() => {
     if (!open || !channel || mode !== "list") return
@@ -323,7 +325,8 @@ export function ChannelAPIKeysDialog({
       .then((res) => {
         if (cancelled) return
         setData({
-          items: Array.isArray(res?.items) ? res.items : [],
+          // Older servers may still include plaintext. Only use a deliberate reveal or create response.
+          items: Array.isArray(res?.items) ? res.items.map(item => ({ ...item, key: "" })) : [],
           total: res?.total ?? 0,
           page: res?.page ?? page,
           page_size: res?.page_size ?? PAGE_SIZE,
@@ -348,6 +351,7 @@ export function ChannelAPIKeysDialog({
   }
 
   function openCreate() {
+    if (!canWrite) return
     setEditing(null)
     setForm(() => {
       const next = { ...emptyForm }
@@ -363,7 +367,7 @@ export function ChannelAPIKeysDialog({
   }
 
   function openEdit(key: ChannelAPIKey) {
-    if (!channel) return
+    if (!channel || !canWrite) return
     setEditing(key)
     setForm(formFromKey(key, channel))
     setError(null)
@@ -414,7 +418,8 @@ export function ChannelAPIKeysDialog({
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
-    if (!channel) return
+    const signal = writes.current?.signal
+    if (!channel || !signal || signal.aborted) return
     setSubmitting(true)
     setError(null)
     try {
@@ -422,22 +427,26 @@ export function ChannelAPIKeysDialog({
       if (mode === "create") {
         const created = await apiFetch<ChannelAPIKey>(`/channels/${channel.id}/api-keys`, {
           method: "POST",
+          signal,
           body: JSON.stringify(payload),
         })
+        if (signal.aborted) return
         if (created?.key) {
           if (created.id) {
             setRevealedKeys((prev) => ({ ...prev, [created.id]: created.key }))
           }
-          void copyText(created.key, "密钥已创建并复制")
+          void copyText(created.key, signal, "密钥已创建并复制")
         }
       } else if (editing) {
-        const impact = await confirmKeyImpact(editing, "update")
-        if (impact === false) return
+        const impact = await confirmKeyImpact(editing, "update", signal)
+        if (impact === false || signal.aborted) return
         if (impact) payload.native_impact = impact
         await apiFetch<ChannelAPIKey>(`/channels/${channel.id}/api-keys/${editing.id}`, {
           method: "PUT",
+          signal,
           body: JSON.stringify(payload),
         })
+        if (signal.aborted) return
         toast.success("密钥已更新")
         setRevealedKeys((prev) => { const next = { ...prev }; delete next[editing.id]; return next })
       }
@@ -454,7 +463,7 @@ export function ChannelAPIKeysDialog({
     }
   }
 
-  async function revealKey(key: ChannelAPIKey) {
+  async function revealKey(key: ChannelAPIKey, signal: AbortSignal) {
     if (!channel) throw new Error("渠道不存在")
     const cached = revealedKeys[key.id]
     if (cached) return cached
@@ -462,7 +471,9 @@ export function ChannelAPIKeysDialog({
     try {
       const res = await apiFetch<ChannelAPIKeyReveal>(`/channels/${channel.id}/api-keys/${key.id}/reveal`, {
         method: "POST",
+        signal,
       })
+      if (signal.aborted) return
       if (!res?.key) throw new Error("上游未返回完整密钥")
       setRevealedKeys((prev) => ({ ...prev, [key.id]: res.key }))
       return res.key
@@ -471,30 +482,25 @@ export function ChannelAPIKeysDialog({
     }
   }
 
-  async function revealAndShow(key: ChannelAPIKey) {
+  async function reveal(key: ChannelAPIKey, copy = false) {
+    const signal = writes.current?.signal
+    if (!signal || signal.aborted) return
     try {
-      await revealKey(key)
+      const fullKey = await revealKey(key, signal)
+      if (copy && fullKey) await copyText(fullKey, signal)
     } catch (e) {
+      if (signal.aborted) return
       const err = e as Error
       toast.error(err.message || "获取完整密钥失败")
     }
   }
 
-  async function revealAndCopy(key: ChannelAPIKey) {
-    try {
-      const fullKey = await revealKey(key)
-      await copyText(fullKey)
-    } catch (e) {
-      const err = e as Error
-      toast.error(err.message || "获取完整密钥失败")
-    }
-  }
-
-  async function confirmKeyImpact(key: ChannelAPIKey, operation: "update" | "delete") {
+  async function confirmKeyImpact(key: ChannelAPIKey, operation: "update" | "delete", signal: AbortSignal) {
     if (!channel) return false as const
     const impact = isNativeAuth()
-      ? await apiFetch<NativeKeyImpact>(`/channels/${channel.id}/api-keys/${key.id}/native-impact`)
+      ? await apiFetch<NativeKeyImpact>(`/channels/${channel.id}/api-keys/${key.id}/native-impact`, { signal })
       : null
+    if (signal.aborted) return false as const
     if (operation === "update" && !impact?.native) return null
     const channels = impact?.native ? impact.channels.map((row) => {
       const slots = row.key_slots > 0 ? `当前使用 ${row.key_slots} 个槽位（${row.active_slots} 个启用）` : "当前 Key 未匹配"
@@ -517,19 +523,23 @@ export function ChannelAPIKeysDialog({
   }
 
   async function deleteKey(key: ChannelAPIKey) {
-    if (!channel || deleting) return
+    const signal = writes.current?.signal
+    if (!channel || deleting || !signal || signal.aborted) return
     setDeleting(true)
     try {
-      const impact = await confirmKeyImpact(key, "delete")
-      if (impact === false) return
+      const impact = await confirmKeyImpact(key, "delete", signal)
+      if (impact === false || signal.aborted) return
       await apiFetch(`/channels/${channel.id}/api-keys/${key.id}`, {
         method: "DELETE",
+        signal,
         ...(impact ? { body: JSON.stringify({ native_impact: impact }) } : {}),
       })
+      if (signal.aborted) return
       toast.success("密钥已删除")
       setRevealedKeys((prev) => { const next = { ...prev }; delete next[key.id]; return next })
       reload()
     } catch (e) {
+      if (signal.aborted) return
       const err = e as Error
       toast.error(err.message || "删除密钥失败")
     } finally {
@@ -585,10 +595,12 @@ export function ChannelAPIKeysDialog({
                     </SelectContent>
                   </Select>
                 </div>
-                <Button type="button" size="sm" className="w-full gap-1.5 sm:w-auto" onClick={openCreate}>
-                  <Plus className="size-4" />
-                  新建密钥
-                </Button>
+                {canWrite && (
+                  <Button type="button" size="sm" className="w-full gap-1.5 sm:w-auto" onClick={openCreate}>
+                    <Plus className="size-4" />
+                    新建密钥
+                  </Button>
+                )}
               </div>
 
               <div className="overflow-hidden rounded-lg border border-border">
@@ -596,45 +608,47 @@ export function ChannelAPIKeysDialog({
                   <TableHeader>
                     <TableRow>
                       <TableHead className="min-w-28">名称</TableHead>
-                      <TableHead className="min-w-40">密钥</TableHead>
+                      {canWrite && <TableHead className="min-w-40">密钥</TableHead>}
                       <TableHead>状态</TableHead>
-                          <TableHead className="min-w-52">分组</TableHead>
+                      <TableHead className="min-w-52">分组</TableHead>
                       <TableHead className="min-w-24">额度</TableHead>
                       <TableHead className="min-w-32">过期</TableHead>
-                      <TableHead className="min-w-28 text-right">操作</TableHead>
+                      {canWrite && <TableHead className="min-w-28 text-right">操作</TableHead>}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {loading ? (
                       <TableRow>
-                        <TableCell colSpan={7} className="h-28 text-center text-muted-foreground">
+                        <TableCell colSpan={canWrite ? 7 : 5} className="h-28 text-center text-muted-foreground">
                           <Loader2 className="mx-auto mb-2 size-4 animate-spin" />
                           加载中…
                         </TableCell>
                       </TableRow>
                     ) : items.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={7} className="h-28 text-center text-muted-foreground">
+                        <TableCell colSpan={canWrite ? 7 : 5} className="h-28 text-center text-muted-foreground">
                           暂无密钥
                         </TableCell>
                       </TableRow>
                     ) : (
                       items.map((item) => {
-                        const displayKey = revealedKeys[item.id] || maskKey(item.key)
+                        const displayKey = revealedKeys[item.id] || "—"
                         const isRevealing = revealingID === item.id
                         return (
                         <TableRow key={item.id}>
                           <TableCell className="font-medium">{item.name || "未命名"}</TableCell>
-                          <TableCell className="min-w-40">
-                            <Input
-                              readOnly
-                              value={isRevealing ? "加载中…" : displayKey}
-                              className="h-8 w-40 cursor-pointer truncate font-mono text-xs sm:w-48"
-                              title="点击显示完整密钥"
-                              disabled={isRevealing}
-                              onClick={() => void revealAndShow(item)}
-                            />
-                          </TableCell>
+                          {canWrite && (
+                            <TableCell className="min-w-40">
+                              <Input
+                                readOnly
+                                value={isRevealing ? "加载中…" : displayKey}
+                                className="h-8 w-40 cursor-pointer truncate font-mono text-xs sm:w-48"
+                                title="点击显示完整密钥"
+                                disabled={isRevealing}
+                                onClick={() => void reveal(item)}
+                              />
+                            </TableCell>
+                          )}
                           <TableCell>
                             <Badge variant="outline" className={cn(statusClass(item.status))}>
                               {statusLabel(item.status)}
@@ -667,45 +681,47 @@ export function ChannelAPIKeysDialog({
                                 ? dateTime(item.expires_at)
                                 : "永不过期"}
                           </TableCell>
-                          <TableCell>
-                            <div className="flex justify-end gap-1">
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                title="复制完整密钥"
-                                disabled={isRevealing}
-                                onClick={() => void revealAndCopy(item)}
-                              >
-                                {isRevealing ? (
-                                  <Loader2 className="size-4 animate-spin" />
-                                ) : (
-                                  <Copy className="size-4" />
-                                )}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                title="编辑"
-                                disabled={deleting || submitting}
-                                onClick={() => openEdit(item)}
-                              >
-                                <Pencil className="size-4" />
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-sm"
-                                title="删除"
-                                disabled={deleting || submitting}
-                                className="text-destructive hover:text-destructive"
-                                onClick={() => void deleteKey(item)}
-                              >
-                                <Trash2 className="size-4" />
-                              </Button>
-                            </div>
-                          </TableCell>
+                          {canWrite && (
+                            <TableCell>
+                              <div className="flex justify-end gap-1">
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  title="复制完整密钥"
+                                  disabled={isRevealing}
+                                  onClick={() => void reveal(item, true)}
+                                >
+                                  {isRevealing ? (
+                                    <Loader2 className="size-4 animate-spin" />
+                                  ) : (
+                                    <Copy className="size-4" />
+                                  )}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  title="编辑"
+                                  disabled={deleting || submitting}
+                                  onClick={() => openEdit(item)}
+                                >
+                                  <Pencil className="size-4" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  title="删除"
+                                  disabled={deleting || submitting}
+                                  className="text-destructive hover:text-destructive"
+                                  onClick={() => void deleteKey(item)}
+                                >
+                                  <Trash2 className="size-4" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          )}
                         </TableRow>
                         )
                       })
