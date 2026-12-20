@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,6 +10,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { apiFetch } from '@/lib/api'
+import * as auth from '@/lib/auth-context'
 import type { HealthSettings } from '@/lib/api-types'
 import { healthSettingsSnapshot } from '@/components/health/health-settings-draft'
 
@@ -25,7 +27,7 @@ vi.mock('@/lib/i18n', async () => {
   return { rechargeI18n: instance }
 })
 vi.mock('@/lib/auth-context', () => ({
-  useAuth: () => ({ nativePartialScope: false }),
+  useAuth: () => ({ nativePartialScope: false, can: () => true }),
 }))
 vi.mock('@/lib/api', () => ({
   apiFetch: vi.fn(),
@@ -192,6 +194,91 @@ function settingsWrites() {
       (path === '/health/settings' && options?.method === 'PUT')
   )
 }
+
+function mockHealthReader() {
+  vi.spyOn(auth, 'useAuth').mockReturnValue({
+    nativePartialScope: false,
+    can: (permission: string) => permission === 'health:read',
+  } as ReturnType<typeof auth.useAuth>)
+}
+
+it('lets readers inspect settings without editing, contacting providers or writing', async () => {
+  mockHealthReader()
+  const fixture = structuredClone(settings)
+  fixture.targets[0].threshold_overrides = structuredClone(thresholds)
+  const key = {
+    id: 7, operation_id: 'prepared-operation', upstream_channel_id: 1,
+    upstream_key_id: 0, name: 'Pending', group_key: 'id:1',
+    group_name: 'Standard', source: 'system', state: 'prepared',
+    budget: 1, quota_per_unit: 500000,
+  }
+  fixture.probe_keys = [
+    key,
+    { ...key, id: 8, name: 'Spare', state: 'unused', upstream_key_id: 77 },
+  ]
+  vi.mocked(apiFetch).mockResolvedValueOnce(fixture)
+  const sheet = await openSettings()
+  const ui = within(sheet)
+  fireEvent.change(ui.getByRole('textbox', { name: 'Search channels' }), {
+    target: { value: '101' },
+  })
+  expect(ui.queryByText('Channel 2')).toBeNull()
+  expect(ui.getByRole('combobox', { name: 'Monitoring filter' })).toBeEnabled()
+  expect(ui.getByRole('checkbox', { name: '选择 Channel 1' })).toBeDisabled()
+  expect(ui.getByRole('switch', { name: 'Channel 1 监控开关' })).toBeDisabled()
+  expect(ui.getByRole('combobox', { name: 'Probe plan for Channel 1' })).toBeDisabled()
+  fireEvent.click(ui.getByRole('button', { name: 'Channel policy · Channel 1' }))
+  const policy = await screen.findByRole('dialog', { name: 'Channel 1 的渠道策略' })
+  expect(within(policy).getByLabelText('保守可用率 ≤ (%)')).toBeDisabled()
+  expect(within(policy).getByRole('switch', { name: 'Override collection interval' })).toBeDisabled()
+  fireEvent.click(within(policy).getByRole('button', { name: 'Back to channels' }))
+  await waitFor(() => expect(policy).not.toBeInTheDocument())
+
+  fireEvent.mouseDown(ui.getByRole('tab', { name: '探测计划' }), { button: 0, ctrlKey: false })
+  for (const name of [
+    '新建计划', '编辑 Shared plan', '删除 Shared plan',
+    'Use key Spare', 'Continue key Pending', 'Load upstream groups and keys',
+  ]) {
+    expect(ui.getByRole('button', { name })).toBeDisabled()
+  }
+  fireEvent.mouseDown(ui.getByRole('tab', { name: '高级策略' }), { button: 0, ctrlKey: false })
+  fireEvent.click(ui.getByRole('button', { name: 'Health state thresholds' }))
+  expect(ui.getByLabelText('健康数据采集间隔（秒）')).toBeDisabled()
+  expect(ui.getByLabelText('保守可用率 ≤ (%)')).toBeDisabled()
+  expect(ui.queryByRole('button', { name: '预演阈值影响' })).toBeNull()
+  const save = ui.getByRole('button', { name: 'Save settings' })
+  expect(save).toBeDisabled()
+  fireEvent.submit((save as HTMLButtonElement).form!)
+  expect(vi.mocked(apiFetch).mock.calls).toEqual([['/health/settings']])
+  fireEvent.keyDown(sheet, { key: 'Escape' })
+  await waitFor(() => expect(sheet).not.toBeInTheDocument())
+})
+
+it('drops the pending save if management access is revoked during preview', async () => {
+  const { rerender } = render(<HealthPage />)
+  fireEvent.click(screen.getByRole('button', { name: '健康配置', exact: true }))
+  await screen.findByText('Channel 1', { exact: true })
+  const sheet = screen.getByRole('dialog', { name: '健康监控配置' })
+  editOpenThreshold(sheet, '65.5')
+  let finish!: () => void
+  const pending = new Promise((resolve) => {
+    finish = () => resolve({ changed: 0, pending: 0, items: [] })
+  })
+  vi.mocked(apiFetch).mockReturnValueOnce(pending)
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() => expect(settingsWrites()).toHaveLength(1))
+  mockHealthReader()
+  rerender(<HealthPage />)
+  await act(async () => {
+    finish()
+    await pending
+  })
+  expect(settingsWrites()).toEqual([
+    ['/health/settings/preview', expect.objectContaining({ method: 'POST' })],
+  ])
+  expect(await screen.findByRole('switch', { name: 'Channel 1 监控开关' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled()
+})
 
 it('opens settings without contacting providers and protects unsaved changes on Escape', async () => {
   const sheet = await openSettings()
