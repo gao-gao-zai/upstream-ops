@@ -16,6 +16,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
+import { useConfirm } from "@/components/ui/confirm-dialog"
 import { Textarea } from "@/components/ui/textarea"
 import {
   Select,
@@ -252,6 +253,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
   const [tokenTutorialOpen, setTokenTutorialOpen] = useState(false)
   const refresh = useTriggerRefresh()
   const captchas = useCaptchaConfigs(open)
+  const { confirm, dialog } = useConfirm()
 
   // 打开 / 切换目标渠道时重置表单。
   useEffect(() => {
@@ -266,13 +268,30 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
   const supportsSubscription = form.type === "sub2api"
   // 编辑模式下，若 credential_mode 没变，token / password 都可以留空表示不修改。
   const modeChanged = isEdit && form.credential_mode !== (channel?.credential_mode ?? "password")
+  // The API replaces the entire encrypted credential. Never reuse a refresh
+  // token from a possibly different account or infer that one is stored.
+  const editingSub2Token = channel?.type === "sub2api" && isTokenMode && !modeChanged
+  const replacingAccessOnly =
+    editingSub2Token && form.sub2api_access_token.trim() !== "" && form.sub2api_refresh_token.trim() === ""
+  const accessOnlyWarning = t("Saving only the Access Token removes any saved Refresh Token. Automatic renewal will be unavailable.")
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    if (submitting) return
     setError(null)
     setSubmitting(true)
     try {
       const body = buildChannelBody(form, channel, t)
+      if (replacingAccessOnly) {
+        const accepted = await confirm({
+          title: t("Replace the Access Token without a Refresh Token?"),
+          description: accessOnlyWarning,
+          confirmLabel: t("Save without automatic renewal"),
+          cancelLabel: t("Keep editing"),
+          destructive: true,
+        })
+        if (!accepted) return
+      }
       await apiFetch(channel ? `/channels/${channel.id}` : "/channels", {
         method: channel ? "PUT" : "POST",
         body: JSON.stringify(body),
@@ -404,7 +423,9 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             </div>
             <p className="text-[11px] text-muted-foreground">
               {isTokenMode
-                ? "粘贴浏览器里已登录后的 Token / Cookie。失效时需要手动重新粘贴。"
+                ? form.type === "sub2api"
+                  ? t("Enter both tokens to enable automatic renewal.")
+                  : "粘贴浏览器里已登录后的 Token / Cookie。失效时需要手动重新粘贴。"
                 : "提供账号密码，系统自动登录并续期。可能需要配打码 provider。"}
             </p>
           </div>
@@ -565,8 +586,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     <Textarea
                       id="sub2api-token"
                       placeholder={
-                        isEdit
-                          ? "留空 = 不修改；填写则覆盖原 token"
+                        editingSub2Token
+                          ? t("Leave both fields blank to keep the current credentials.")
                           : "粘贴 access_token"
                       }
                       value={form.sub2api_access_token}
@@ -582,11 +603,8 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                     <Label htmlFor="sub2api-refresh-token">Refresh Token</Label>
                     <Textarea
                       id="sub2api-refresh-token"
-                      placeholder={
-                        isEdit
-                          ? "留空 = 不修改；如填写需同时填写 Access Token"
-                          : "粘贴 refresh_token（建议填写，用于后续续期）"
-                      }
+                      placeholder="refresh_token"
+                      aria-describedby={replacingAccessOnly ? "sub2api-renewal-warning" : undefined}
                       value={form.sub2api_refresh_token}
                       onChange={(e) =>
                         setForm({ ...form, sub2api_refresh_token: e.target.value })
@@ -595,6 +613,11 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
                       className="field-sizing-fixed text-xs font-mono break-all"
                       disabled={submitting}
                     />
+                    {replacingAccessOnly && (
+                      <p id="sub2api-renewal-warning" role="status" className="text-xs text-destructive">
+                        {accessOnlyWarning}
+                      </p>
+                    )}
                   </div>
                 </div>
               ) : null}
@@ -824,6 +847,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         </form>
       </DialogContent>
       </Dialog>
+      {dialog}
       <Sub2APITokenTutorial
         open={tokenTutorialOpen}
         websiteUrl={form.site_url}
