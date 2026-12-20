@@ -1,5 +1,7 @@
 type QueryLoader = <T>(path: string) => Promise<T>
 
+export type SharedQueryFetcher = ReturnType<typeof createSharedQueryFetcher>
+
 interface PendingQuery {
   promise: Promise<unknown>
   follow: (replacement: Promise<unknown>) => void

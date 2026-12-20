@@ -8,6 +8,12 @@ import {
   useEffect,
   type ReactNode,
 } from "react"
+import { apiFetch } from "@/lib/api"
+import { createSharedQueryFetcher, type SharedQueryFetcher } from "@/lib/shared-query"
+
+// Standalone hook consumers share a default pool. The application always
+// supplies an isolated pool from AuthProvider, above the polling provider.
+export const QuerySessionContext = createContext<SharedQueryFetcher | null>(createSharedQueryFetcher(apiFetch))
 
 interface RefreshContextValue {
   tick: number
