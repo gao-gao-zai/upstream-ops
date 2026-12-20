@@ -2,7 +2,6 @@ package notify
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -35,17 +34,21 @@ func NewDispatcher(repo *storage.Notifications, cipher *crypto.Cipher, log *slog
 }
 
 func NewDispatcherWithCooldown(repo *storage.Notifications, cipher *crypto.Cipher, log *slog.Logger, policy Policy, cooldown CooldownStore) *Dispatcher {
-	if policy.SendMaxAttempts <= 0 {
-		policy.SendMaxAttempts = 1
-	}
-	policy.DelegatedEvents = normalizeDelegatedEvents(policy.DelegatedEvents)
 	return &Dispatcher{
 		repo:     repo,
 		cipher:   cipher,
 		log:      log,
-		policy:   policy,
+		policy:   normalizePolicy(policy),
 		cooldown: cooldown,
 	}
+}
+
+func normalizePolicy(policy Policy) Policy {
+	if policy.SendMaxAttempts <= 0 {
+		policy.SendMaxAttempts = 1
+	}
+	policy.DelegatedEvents = normalizeDelegatedEvents(policy.DelegatedEvents)
+	return policy
 }
 
 // Policy 返回当前策略，便于调用方做条件分支（如是否走批量路径）。
@@ -58,51 +61,10 @@ func (d *Dispatcher) Policy() Policy {
 }
 
 func (d *Dispatcher) UpdatePolicy(policy Policy) {
-	if policy.SendMaxAttempts <= 0 {
-		policy.SendMaxAttempts = 1
-	}
-	policy.DelegatedEvents = normalizeDelegatedEvents(policy.DelegatedEvents)
+	policy = normalizePolicy(policy)
 	d.mu.Lock()
 	d.policy = policy
 	d.mu.Unlock()
-}
-
-// SetNativeBridgeStatusProvider 注入 NewAPI 通知桥运行态探针。
-// 仅当桥实际启用（Enabled=true）时，DelegatedEvents 才会抑制 Ops 自带通知。
-func (d *Dispatcher) SetNativeBridgeStatusProvider(fn func() NativeBridgeStatus) {
-	d.mu.Lock()
-	d.bridgeStatusFn = fn
-	d.mu.Unlock()
-}
-
-// CoordinationState 返回当前生效的通知协调快照（桥状态、已配置委托事件与实际生效委托事件）。
-func (d *Dispatcher) CoordinationState() CoordinationState {
-	d.mu.RLock()
-	configured := slices.Clone(d.policy.DelegatedEvents)
-	statusFn := d.bridgeStatusFn
-	d.mu.RUnlock()
-
-	var bridge NativeBridgeStatus
-	if statusFn != nil {
-		bridge = statusFn()
-	}
-	effective := []storage.NotificationEvent{}
-	if bridge.Enabled {
-		effective = slices.Clone(configured)
-	}
-	return CoordinationState{
-		Bridge:           bridge,
-		ConfiguredEvents: configured,
-		EffectiveEvents:  effective,
-	}
-}
-
-func (d *Dispatcher) isDelegated(event storage.NotificationEvent) bool {
-	if event == "" {
-		return false
-	}
-	state := d.CoordinationState()
-	return slices.Contains(state.EffectiveEvents, event)
 }
 
 func (d *Dispatcher) UpdateProxyConfig(cfg config.ProxyConfig) {
@@ -146,201 +108,14 @@ func (d *Dispatcher) Send(ctx context.Context, ch *storage.NotificationChannel, 
 // 去抖：balance_low 同渠道在 BalanceLowCooldown 内不重复推送，状态在数据库里持久化。
 // 失败：按 SendMaxAttempts 进行指数退避重试。
 func (d *Dispatcher) Dispatch(ctx context.Context, msg Message) error {
-	if d.isDelegated(msg.Event) {
-		if d.log != nil {
-			d.log.Debug("notification delegated to NewAPI bridge",
-				"event", msg.Event,
-				"channel_id", msg.ChannelID,
-			)
-		}
+	if !d.shouldDeliverLocally(msg) {
 		return nil
 	}
-	if d.suppress(msg) {
-		return nil
-	}
-	return d.fanout(ctx, msg, nil)
-}
-
-// DispatchRateBatch 把一次扫描收集到的多条 RateChange 按 Policy 合并 / 过滤后推送。
-//
-//   - 先按 MinChangePct 过滤掉小变动
-//   - 然后对每个通知渠道：先用它自己的 Subscriptions 切片出它关心的 changes，
-//     再按 BatchRateChanges 决定合并发送 1 条还是逐条发送
-//
-// 关键：合并消息只包含订阅匹配的子集，避免"全合并后 ModelName=” 被 groups 模式订阅过滤掉"的边界。
-func (d *Dispatcher) DispatchRateBatch(ctx context.Context, channel *storage.Channel, changes []RateChange) error {
-	return d.DispatchRateEventBatch(ctx, channel, storage.EventRateChanged, changes)
-}
-
-func (d *Dispatcher) DispatchRateEventBatch(ctx context.Context, channel *storage.Channel, event storage.NotificationEvent, changes []RateChange) error {
-	if channel == nil || len(changes) == 0 {
-		return nil
-	}
-	policy := d.Policy()
-
-	filtered := make([]RateChange, 0, len(changes))
-	for _, c := range changes {
-		if event != storage.EventRateChanged || c.ChangePctAbove(policy.MinChangePct) {
-			filtered = append(filtered, c)
+	return d.fanout(ctx, func(subs []Subscription, send func(Message)) {
+		if len(subs) == 0 || AnyMatch(subs, msg) {
+			send(msg)
 		}
-	}
-	if len(filtered) == 0 {
-		return nil
-	}
-
-	notifyChannels, err := d.repo.ListEnabledChannels()
-	if err != nil {
-		return err
-	}
-	if len(notifyChannels) == 0 {
-		return nil
-	}
-
-	var errs []error
-	for i := range notifyChannels {
-		nch := notifyChannels[i]
-		subs, _ := ParseSubscriptions(nch.Subscriptions)
-
-		// 切出该通知渠道关心的 changes 子集。
-		matching := subsetForSubscriptions(channel.ID, event, filtered, subs)
-		if len(matching) == 0 {
-			continue
-		}
-
-		if policy.BatchRateChanges {
-			merged := BuildRateBatchMessage(channel, event, matching)
-			if err := d.sendOne(ctx, &nch, merged); err != nil {
-				errs = append(errs, err)
-			}
-		} else {
-			// 用户显式关掉合并：仍按订阅切片，但逐条发。
-			for _, c := range matching {
-				single := BuildRateBatchMessage(channel, event, []RateChange{c})
-				if err := d.sendOne(ctx, &nch, single); err != nil {
-					errs = append(errs, err)
-				}
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (d *Dispatcher) DispatchRateStructureBatch(ctx context.Context, channel *storage.Channel, change RateStructureChange) error {
-	if channel == nil || len(change.Added)+len(change.Removed) == 0 {
-		return nil
-	}
-	notifyChannels, err := d.repo.ListEnabledChannels()
-	if err != nil {
-		return err
-	}
-	if len(notifyChannels) == 0 {
-		return nil
-	}
-
-	var errs []error
-	for i := range notifyChannels {
-		nch := notifyChannels[i]
-		subs, _ := ParseSubscriptions(nch.Subscriptions)
-		matching := RateStructureChange{
-			Added:   subsetForSubscriptions(channel.ID, storage.EventRateStructureChanged, change.Added, subs),
-			Removed: subsetForSubscriptions(channel.ID, storage.EventRateStructureChanged, change.Removed, subs),
-		}
-		if len(matching.Added)+len(matching.Removed) == 0 {
-			continue
-		}
-		msg := BuildRateStructureMessage(channel, matching)
-		if err := d.sendOne(ctx, &nch, msg); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// subsetForSubscriptions 把 changes 过滤成"匹配 subs 订阅规则"的子集。
-// subs 为空（订阅一切）→ 返回全部。
-func subsetForSubscriptions(upstreamID uint, event storage.NotificationEvent, changes []RateChange, subs []Subscription) []RateChange {
-	if len(subs) == 0 {
-		return changes
-	}
-	out := make([]RateChange, 0, len(changes))
-	for _, c := range changes {
-		stub := Message{
-			Event:     event,
-			ChannelID: upstreamID,
-			GroupID:   c.GroupID,
-			ModelName: c.GroupName,
-		}
-		if AnyMatch(subs, stub) {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-// suppress 判断是否要按 cooldown 跳过本次发送。
-func (d *Dispatcher) suppress(msg Message) bool {
-	policy := d.Policy()
-	if msg.ChannelID == 0 {
-		return false
-	}
-
-	cooldown := time.Duration(0)
-	switch msg.Event {
-	case storage.EventBalanceLow:
-		cooldown = policy.BalanceLowCooldown
-	case storage.EventSubscriptionDailyLow, storage.EventSubscriptionWeeklyLow, storage.EventSubscriptionMonthlyLow, storage.EventSubscriptionExpiring:
-		cooldown = policy.SubscriptionAlertCooldown
-	default:
-		return false
-	}
-	if cooldown <= 0 {
-		return false
-	}
-	ok, err := d.cooldown.TryClaimCooldown(msg.ChannelID, msg.Event, cooldown)
-	if err != nil {
-		if d.log != nil {
-			d.log.Warn("cooldown lookup failed, sending anyway",
-				"err", err, "channel_id", msg.ChannelID, "event", msg.Event)
-		}
-		return false
-	}
-	if !ok && d.log != nil {
-		d.log.Debug("notification suppressed by cooldown",
-			"event", msg.Event,
-			"channel_id", msg.ChannelID,
-			"cooldown", cooldown,
-		)
-	}
-	return !ok
-}
-
-// fanout 广播给所有启用的通知渠道（仅给 Dispatch 用，DispatchRateBatch 自己控订阅切片）。
-//
-// extraFilter 可选：用于在 ParseSubscriptions / AnyMatch 之后做额外裁剪；
-// 当前没有调用方传入，保留参数位是为以后扩展。
-func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*storage.NotificationChannel) bool) error {
-	channels, err := d.repo.ListEnabledChannels()
-	if err != nil {
-		return err
-	}
-	if len(channels) == 0 {
-		return nil
-	}
-	var errs []error
-	for i := range channels {
-		ch := channels[i]
-		subs, _ := ParseSubscriptions(ch.Subscriptions)
-		if len(subs) > 0 && !AnyMatch(subs, msg) {
-			continue
-		}
-		if extraFilter != nil && !extraFilter(&ch) {
-			continue
-		}
-		if err := d.sendOne(ctx, &ch, msg); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	})
 }
 
 // sendOne 给单个通知渠道发送一条消息，包含"解密配置 → 构造 Notifier → 重试发送 → 写日志"。
