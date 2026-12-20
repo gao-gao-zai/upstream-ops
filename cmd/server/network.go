@@ -40,8 +40,7 @@ func networkBootstrap() (nativeDependencies, error) {
 		return nativeDependencies{}, err
 	}
 	if err := verifier.BindNetworkInstance(client.NetworkInstance()); err != nil {
-		client.Close()
-		return nativeDependencies{}, err
+		return nativeDependencies{client: client}, err
 	}
 	return nativeDependencies{verifier: verifier, client: client}, nil
 }
