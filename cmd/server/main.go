@@ -19,7 +19,6 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
-	"github.com/bejix/upstream-ops/backend/egress"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/externalapi"
 	healthservice "github.com/bejix/upstream-ops/backend/health"
@@ -36,7 +35,6 @@ import (
 	strategyservice "github.com/bejix/upstream-ops/backend/strategy"
 	"github.com/bejix/upstream-ops/web"
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 
 	// 注册 connector 实现。
 	_ "github.com/bejix/upstream-ops/backend/connector/newapi"
@@ -118,32 +116,9 @@ func main() {
 		log.Error("open database failed", "err", err)
 		os.Exit(1)
 	}
-	if nativeDataClient != nil && nativeDataClient.ClusterEnabled() {
-		if err := nativeDataClient.CheckLease(context.Background()); err != nil {
-			log.Error("cluster lease unavailable")
-			os.Exit(1)
-		}
-		egress.SetClusterLeaseCheck(nativeDataClient.CheckLease)
-		// Recheck before database work as well as outgoing requests, rejecting
-		// resumed jobs once the host lease has been revoked.
-		guard := func(tx *gorm.DB) {
-			if tx.Error == nil {
-				_ = tx.AddError(nativeDataClient.CheckLease(tx.Statement.Context))
-			}
-		}
-		for _, register := range []func(string, func(*gorm.DB)) error{
-			db.Callback().Create().Before("gorm:begin_transaction").Register,
-			db.Callback().Update().Before("gorm:begin_transaction").Register,
-			db.Callback().Delete().Before("gorm:begin_transaction").Register,
-			db.Callback().Query().Before("gorm:query").Register,
-			db.Callback().Row().Before("gorm:row").Register,
-			db.Callback().Raw().Before("gorm:raw").Register,
-		} {
-			if err := register("upstreamops:cluster_lease", guard); err != nil {
-				log.Error("cluster database guard unavailable")
-				os.Exit(1)
-			}
-		}
+	if err := native.guardDatabase(db); err != nil {
+		log.Error("cluster database guard unavailable", "err", err)
+		os.Exit(1)
 	}
 	if err := storage.AutoMigrate(db); err != nil {
 		log.Error("auto migrate failed", "err", err)
@@ -365,24 +340,7 @@ func main() {
 	var nativeMiddleware gin.HandlerFunc
 	if nativeVerifier != nil {
 		nativeMiddleware = api.NativeAuthMiddleware(nativeVerifier)
-		// This private probe has no Principal and cannot dispatch business work.
-		router.GET("/native-capabilities", func(c *gin.Context) {
-			c.Header("Cache-Control", "no-store")
-			nonce, err := nativeVerifier.VerifyCapabilityChallenge(c.GetHeader("X-NewAPI-UpstreamOps-Capabilities"))
-			if err != nil {
-				c.AbortWithStatus(http.StatusUnauthorized)
-				return
-			}
-			if mode == startupNetwork && nativeDataClient.CheckLease(c.Request.Context()) != nil {
-				c.AbortWithStatus(http.StatusServiceUnavailable)
-				return
-			}
-			capability := gin.H{"version": 1, "native_auth": true, "authorization_version": 2, "nonce": nonce}
-			if mode == startupNetwork {
-				capability["instance"] = nativeDataClient.NetworkInstance()
-			}
-			c.JSON(http.StatusOK, capability)
-		})
+		router.GET("/native-capabilities", native.capabilityHandler(mode))
 	}
 	api.Register(router, &api.Deps{
 		DB:              db,

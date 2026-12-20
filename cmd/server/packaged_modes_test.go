@@ -49,14 +49,16 @@ func TestPackagedModes(t *testing.T) {
 				"EXTERNAL_API_ENABLED=false",
 			}
 			base, prefix := "http://127.0.0.1:18418", "/"
+			var nonce, challenge string
 			tr := &http.Transport{}
 			defer tr.CloseIdleConnections()
 			if mode == "managed" {
 				prefix = "/upstreamops-app/"
 				socket := filepath.Join(dir, "ops.sock")
 				cmd.Args = append(cmd.Args, "-managed-unix", socket, "-native-auth-stdin")
-				pub, _, err := ed25519.GenerateKey(rand.Reader)
+				pub, private, err := ed25519.GenerateKey(rand.Reader)
 				require.NoError(t, err)
+				nonce, challenge = hostChallenge(private)
 				cmd.Stdin = strings.NewReader(fmt.Sprintf(`{"version":1,"public_key":"%s"}`, base64.RawURLEncoding.EncodeToString(pub)))
 				tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -91,6 +93,17 @@ func TestPackagedModes(t *testing.T) {
 			get("/api/channels", http.StatusUnauthorized)
 			if mode == "managed" {
 				get("/native-capabilities", http.StatusUnauthorized)
+				req, err := http.NewRequest(http.MethodGet, base+"/native-capabilities", nil)
+				require.NoError(t, err)
+				req.Header.Set("X-NewAPI-UpstreamOps-Capabilities", challenge)
+				reply, err := client.Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(io.LimitReader(reply.Body, 1025))
+				reply.Body.Close()
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, reply.StatusCode)
+				require.LessOrEqual(t, len(body), 1024)
+				require.JSONEq(t, `{"version":1,"authorization_version":2,"native_auth":true,"nonce":"`+nonce+`"}`, string(body))
 				conn, err := net.DialTimeout("tcp", "127.0.0.1:18418", time.Second)
 				if err == nil {
 					conn.Close()
