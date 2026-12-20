@@ -7,13 +7,8 @@ package nativenotify
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net/http"
 	"sync"
 	"time"
 
@@ -219,33 +214,6 @@ func (f *Forwarder) Close() {
 	})
 }
 
-type pendingEvent struct {
-	sequence  uint64
-	occurred  time.Time
-	readAt    time.Time
-	eventType string
-	raw       json.RawMessage
-}
-
-// stream is the forwarder state of one process. Every event at or below last
-// was acknowledged by the host or filtered out; cursor is the last event read
-// and projected, so no event is projected twice.
-type stream struct {
-	source   string
-	last     uint64
-	cursor   uint64
-	saved    uint64
-	lastSave time.Time
-
-	pending []pendingEvent
-	// batch is the size of the batch already sent once; retries resend the
-	// same events in the same order. split sends them one at a time.
-	batch int
-	split bool
-	// gap: pending holds only the synthetic gap event.
-	gap bool
-}
-
 func (f *Forwarder) run(ctx context.Context) {
 	s, ok := f.open(ctx)
 	if !ok {
@@ -270,21 +238,21 @@ func (f *Forwarder) run(ctx context.Context) {
 			}
 		}
 		f.checkBacklog(s)
-		acked := false
+		advanced := false
 		if f.due(s) {
-			var retry bool
-			acked, retry = f.push(ctx, s)
-			if retry {
+			result := f.push(ctx, s)
+			if result == pushRetry {
 				if !wait(ctx, backoff, nil) {
 					return
 				}
 				backoff = f.nextBackoff(backoff)
 				continue
 			}
+			advanced = result == pushAccepted || result == pushSkipped
 			backoff = f.backoffMin
 		}
-		f.saveOffset(s, acked)
-		if more || acked || f.due(s) {
+		f.saveOffset(s, advanced)
+		if more || advanced || f.due(s) {
 			continue
 		}
 		delay := f.idlePoll
@@ -316,246 +284,8 @@ func (f *Forwarder) open(ctx context.Context) (*stream, bool) {
 	}
 }
 
-// load starts a first run (no saved offset) at the high watermark instead of
-// replaying the whole event retention. A saved 0 is an offset like any other.
-func (f *Forwarder) load() (*stream, error) {
-	source, err := f.states.SourceID()
-	if err != nil {
-		return nil, fmt.Errorf("load native notify source: %w", err)
-	}
-	last, err := f.initialOffset()
-	if err != nil {
-		return nil, err
-	}
-	return &stream{source: source, last: last, cursor: last, saved: last, lastSave: time.Now()}, nil
-}
-
-func (f *Forwarder) initialOffset() (uint64, error) {
-	last, found, err := f.offsets.LoadConsumerOffset(Consumer)
-	if err != nil {
-		return 0, fmt.Errorf("load native notify offset: %w", err)
-	}
-	if !found {
-		if last, err = f.offsets.HighWatermark(); err != nil {
-			return 0, fmt.Errorf("load event high watermark: %w", err)
-		}
-		if err := f.offsets.SaveConsumerOffset(Consumer, last); err != nil {
-			return 0, fmt.Errorf("save native notify offset: %w", err)
-		}
-	}
-	return last, nil
-}
-
-// read projects the next events of the log. It reports whether the log may
-// hold more events right away.
-func (f *Forwarder) read(s *stream) (bool, error) {
-	events, err := f.events.Replay(s.cursor, 0, replayLimit)
-	if err != nil {
-		return false, err
-	}
-	for _, event := range events {
-		if len(s.pending) >= maxPending {
-			return false, nil
-		}
-		if event.Sequence <= s.cursor {
-			continue
-		}
-		if wire, ok := f.project.project(event); ok {
-			raw, err := json.Marshal(wire)
-			if err != nil {
-				return false, err
-			}
-			s.pending = append(s.pending, pendingEvent{sequence: event.Sequence, occurred: event.OccurredAt, readAt: time.Now(), eventType: event.Type, raw: raw})
-		}
-		s.cursor = event.Sequence
-	}
-	if len(s.pending) == 0 {
-		s.last = s.cursor
-	}
-	f.recordPending(len(s.pending))
-	return len(events) == replayLimit, nil
-}
-
-// due reports whether the batch is sent now: a full batch at once, a partial
-// one a moment after its first event, so a burst shares one request.
-func (f *Forwarder) due(s *stream) bool {
-	if len(s.pending) == 0 {
-		return false
-	}
-	return s.batch > 0 || s.gap || len(s.pending) >= maxBatchEvents || f.batchCount(s) < len(s.pending) ||
-		time.Since(s.pending[0].readAt) >= f.flushDelay
-}
-
-// batchCount is the number of leading events that fit one request; a single
-// event is always sent.
-func (f *Forwarder) batchCount(s *stream) int {
-	size := 0
-	for index, event := range s.pending {
-		size += len(event.raw)
-		if index > 0 && (index >= maxBatchEvents || batchSize(s.source, size, index+1) > f.maxBody) {
-			return index
-		}
-	}
-	return min(len(s.pending), maxBatchEvents)
-}
-
-// checkExpired folds the log into a gap when unread events were already
-// removed by retention.
-func (f *Forwarder) checkExpired(s *stream) error {
-	if s.gap {
-		return nil
-	}
-	earliest, err := f.events.EarliestSequence()
-	if err != nil {
-		return err
-	}
-	if earliest > s.cursor+1 {
-		f.foldGap(s, "expired")
-	}
-	return nil
-}
-
-// checkBacklog folds the log into a gap when the oldest waiting event is too
-// old to be worth a push of its own.
-func (f *Forwarder) checkBacklog(s *stream) {
-	if !s.gap && len(s.pending) > 0 && !s.pending[0].occurred.IsZero() && time.Since(s.pending[0].occurred) > f.backlogLimit {
-		f.foldGap(s, "backlog")
-	}
-}
-
-// foldGap drops everything after last up to the high watermark and replaces
-// it with one synthetic event. Its id is derived from the range, so a resent
-// gap is a duplicate for the host; a gap folded again after a restart covers
-// a longer range under a new id, and the host ignores the part it already
-// announced. The success filter forgets what the dropped events taught it.
-func (f *Forwarder) foldGap(s *stream, reason string) {
-	through, err := f.offsets.HighWatermark()
-	if err != nil || through < s.cursor {
-		through = s.cursor
-	}
-	if through <= s.last {
-		return
-	}
-	oldest := int64(0)
-	if len(s.pending) > 0 && !s.pending[0].occurred.IsZero() {
-		oldest = s.pending[0].occurred.Unix()
-	}
-	from := s.last + 1
-	sum := sha256.Sum256(fmt.Appendf(nil, "%s|%d|%d", s.source, from, through))
-	now := time.Now()
-	wire := wireEvent{
-		ID: "gap-" + hex.EncodeToString(sum[:16]), Sequence: int64(through), Type: "notify.event_gap", OccurredAt: now.Unix(),
-		Data: wireData{FromSequence: int64(from), ThroughSequence: int64(through), Skipped: int64(through - s.last), Reason: reason, OldestUnix: oldest},
-	}
-	raw, _ := json.Marshal(wire)
-	f.log.Warn("native notify events folded into a gap", "reason", reason, "from", from, "through", through)
-	s.pending = []pendingEvent{{sequence: through, occurred: now, readAt: now, eventType: wire.Type, raw: raw}}
-	s.cursor = through
-	f.project.forget()
-	s.batch, s.split, s.gap = 0, false, true
-}
-
-// push sends the batch, or its first event after a deterministic rejection.
-// It reports whether events were acknowledged and whether to back off.
-func (f *Forwarder) push(ctx context.Context, s *stream) (acked, retry bool) {
-	if s.batch == 0 {
-		s.batch = f.batchCount(s)
-	}
-	count := s.batch
-	if s.split {
-		count = 1
-	}
-	status, err := f.client.PushNotifyEvents(ctx, encodeBatch(s.source, s.pending[:count]))
-	switch {
-	case err != nil:
-		if ctx.Err() == nil {
-			f.log.Warn("native notify push unavailable", "sequence", s.pending[0].sequence, "events", count)
-			f.recordError(len(s.pending), 0)
-		}
-		return false, true
-	case status >= 200 && status < 300:
-		f.acknowledge(s, count)
-		f.recordAck(len(s.pending))
-		return true, false
-	case status == http.StatusBadRequest || status == http.StatusForbidden:
-		if count > 1 {
-			// Find the rejected event by sending them one at a time.
-			s.split = true
-			return false, false
-		}
-		f.log.Warn("native notify event rejected; skipped", "type", s.pending[0].eventType, "sequence", s.pending[0].sequence, "status", status)
-		// A skipped success never reached the host; forward the next one.
-		f.project.forget()
-		f.acknowledge(s, 1)
-		f.recordPending(len(s.pending))
-		return true, false
-	default:
-		// 401/404 mean a capability or generation mismatch, 503 a paused host:
-		// never skip; the backlog rule folds a long outage into a gap.
-		f.log.Warn("native notify push rejected; retrying", "sequence", s.pending[0].sequence, "events", count, "status", status)
-		f.recordError(len(s.pending), status)
-		return false, true
-	}
-}
-
-func (f *Forwarder) acknowledge(s *stream, count int) {
-	s.pending = s.pending[count:]
-	s.batch -= count
-	if s.batch <= 0 {
-		s.batch, s.split = 0, false
-	}
-	s.gap = false
-	if len(s.pending) == 0 {
-		s.pending = nil
-		s.last = s.cursor
-		return
-	}
-	s.last = s.pending[0].sequence - 1
-}
-
-// saveOffset persists last after an acknowledgement, and otherwise at most
-// every saveEvery while only filtered events pass.
-func (f *Forwarder) saveOffset(s *stream, force bool) {
-	if s.last <= s.saved || (!force && time.Since(s.lastSave) < f.saveEvery) {
-		return
-	}
-	// A failed save is retried after saveEvery, never in a tight loop.
-	s.lastSave = time.Now()
-	if err := f.offsets.SaveConsumerOffset(Consumer, s.last); err != nil {
-		f.log.Warn("save native notify offset failed", "sequence", s.last, "err", err)
-		return
-	}
-	s.saved = s.last
-}
-
 func (f *Forwarder) nextBackoff(current time.Duration) time.Duration {
 	return min(current*2, f.backoffMax)
-}
-
-const batchPrefix = `{"version":1,"source":`
-
-func encodeBatch(source string, events []pendingEvent) []byte {
-	encodedSource, _ := json.Marshal(source)
-	body := make([]byte, 0, batchSize(source, 0, len(events)))
-	body = append(body, batchPrefix...)
-	body = append(body, encodedSource...)
-	body = append(body, `,"events":[`...)
-	for index, event := range events {
-		if index > 0 {
-			body = append(body, ',')
-		}
-		body = append(body, event.raw...)
-	}
-	return append(body, "]}"...)
-}
-
-// batchSize is the encoded size of a batch whose events take eventBytes.
-func batchSize(source string, eventBytes, count int) int {
-	size := len(batchPrefix) + len(source) + 2 + len(`,"events":[`) + eventBytes + len("]}")
-	if count > 1 {
-		size += count - 1
-	}
-	return size
 }
 
 // wait sleeps for delay, returning early on wake; false when ctx ended.
