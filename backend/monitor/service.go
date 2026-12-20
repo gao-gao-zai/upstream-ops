@@ -29,10 +29,10 @@ type Service struct {
 	events        eventbus.Publisher
 	log           *slog.Logger
 
-	// jobFailed tracks, per channel and job, whether the last outcome since
-	// process start was a failure; a missing entry means no outcome yet.
-	jobMu     sync.Mutex
-	jobFailed map[channelJob]bool
+	// Missing means no outcome yet, empty means awaiting recovery. Otherwise
+	// keep the latest success ID so a late rejection cannot undo a newer event.
+	jobMu      sync.Mutex
+	jobSuccess map[channelJob]string
 }
 
 type channelJob struct {
@@ -102,10 +102,17 @@ func (p channelEventPublisher) Publish(ctx context.Context, event eventbus.Event
 		if id, ok := event.Data["channel_id"].(uint); ok && id != 0 {
 			s.jobMu.Lock()
 			defer s.jobMu.Unlock()
+			if event.ID == "" {
+				event.ID = eventbus.NewID()
+			}
 			if err := s.publish(ctx, event); err != nil {
 				return err
 			}
-			s.setChannelJobFailedLocked(id, channelLogin, event.Type == "channel.login.failed")
+			successID := event.ID
+			if event.Type == "channel.login.failed" {
+				successID = ""
+			}
+			s.recordChannelOutcomeLocked(id, channelLogin, successID)
 			return nil
 		}
 	}
@@ -733,9 +740,9 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 	// The outcome and its event change under one lock, so a concurrent
 	// refresh of the same channel and job cannot log them in another order.
 	s.jobMu.Lock()
-	s.setChannelJobFailedLocked(c.ID, job, true)
+	s.recordChannelOutcomeLocked(c.ID, job, "")
 	if event == storage.EventLoginFailed {
-		s.setChannelJobFailedLocked(c.ID, channelLogin, true)
+		s.recordChannelOutcomeLocked(c.ID, channelLogin, "")
 	}
 	s.publish(ctx, eventbus.Event{
 		Type:          "monitor.channel.failed",
@@ -763,18 +770,27 @@ func (s *Service) notifyError(ctx context.Context, c *storage.Channel, event sto
 	})
 }
 
-func (s *Service) setChannelJobFailed(channelID uint, job string, failed bool) {
-	s.jobMu.Lock()
-	defer s.jobMu.Unlock()
-	s.setChannelJobFailedLocked(channelID, job, failed)
+func (s *Service) recordChannelOutcomeLocked(channelID uint, job, successID string) {
+	if s.jobSuccess == nil {
+		s.jobSuccess = make(map[channelJob]string)
+	}
+	s.jobSuccess[channelJob{channelID, job}] = successID
 }
 
-// setChannelJobFailedLocked is setChannelJobFailed for a caller holding jobMu.
-func (s *Service) setChannelJobFailedLocked(channelID uint, job string, failed bool) {
-	if s.jobFailed == nil {
-		s.jobFailed = make(map[channelJob]bool)
+// RearmChannelRecovery allows the next real successful collection to report
+// a permanently rejected recovery. Never republish directly from the callback.
+func (s *Service) RearmChannelRecovery(channelID uint, eventID, job string, login bool) {
+	if eventID == "" {
+		return
 	}
-	s.jobFailed[channelJob{channelID: channelID, job: job}] = failed
+	s.jobMu.Lock()
+	defer s.jobMu.Unlock()
+	if job != "" && s.jobSuccess[channelJob{channelID, job}] == eventID {
+		s.recordChannelOutcomeLocked(channelID, job, "")
+	}
+	if login && s.jobSuccess[channelJob{channelID, channelLogin}] == eventID {
+		s.recordChannelOutcomeLocked(channelID, channelLogin, "")
+	}
 }
 
 // The first success per job after restart clears failures from an earlier
@@ -785,11 +801,12 @@ func (s *Service) channelJobSucceeded(ctx context.Context, c *storage.Channel, j
 	}
 	s.jobMu.Lock()
 	defer s.jobMu.Unlock()
-	failed, known := s.jobFailed[channelJob{c.ID, job}]
-	if known && !failed && !s.jobFailed[channelJob{c.ID, channelLogin}] {
+	if s.jobSuccess[channelJob{c.ID, job}] != "" && s.jobSuccess[channelJob{c.ID, channelLogin}] != "" {
 		return
 	}
+	eventID := eventbus.NewID()
 	err := s.publish(ctx, eventbus.Event{
+		ID:            eventID,
 		Type:          "monitor.channel.succeeded",
 		Source:        "monitor",
 		AggregateType: "channel",
@@ -799,8 +816,8 @@ func (s *Service) channelJobSucceeded(ctx context.Context, c *storage.Channel, j
 	})
 	// A failed append leaves both conditions eligible for the next success.
 	if err == nil {
-		s.setChannelJobFailedLocked(c.ID, job, false)
-		s.setChannelJobFailedLocked(c.ID, channelLogin, false)
+		s.recordChannelOutcomeLocked(c.ID, job, eventID)
+		s.recordChannelOutcomeLocked(c.ID, channelLogin, eventID)
 	}
 }
 

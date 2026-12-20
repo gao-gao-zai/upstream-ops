@@ -61,6 +61,9 @@ type Options struct {
 	Client             Pusher
 	NativeDownstreamID func() uint
 	Log                *slog.Logger
+	// Called only for a single permanently rejected recovery. Empty job
+	// means only login changed. The producer must ignore superseded IDs.
+	OnChannelRecoveryRejected func(channelID uint, eventID, job string, login bool)
 }
 
 // BridgeStatus describes the runtime delivery health of the native notify
@@ -81,6 +84,8 @@ type Forwarder struct {
 	client  Pusher
 	project *projector
 	log     *slog.Logger
+
+	onChannelRecoveryRejected func(uint, string, string, bool)
 
 	flushDelay   time.Duration
 	idlePoll     time.Duration
@@ -111,6 +116,8 @@ func newForwarder(options Options) (*Forwarder, error) {
 	return &Forwarder{
 		events: options.Events, offsets: options.Offsets, states: options.States, client: options.Client,
 		project: newProjector(options.Channels, options.NativeDownstreamID), log: log,
+		onChannelRecoveryRejected: options.OnChannelRecoveryRejected,
+
 		flushDelay: time.Second, idlePoll: 5 * time.Second, saveEvery: 5 * time.Second,
 		backoffMin: time.Second, backoffMax: time.Minute, backlogLimit: 6 * time.Hour, maxBody: maxBatchBody,
 		status: BridgeStatus{Enabled: true, Healthy: true},

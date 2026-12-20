@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
+	"strconv"
 	"time"
 )
 
@@ -78,6 +80,7 @@ func (f *Forwarder) push(ctx context.Context, s *stream) pushResult {
 		f.log.Warn("native notify event rejected; skipped", "type", s.pending[0].eventType, "sequence", s.pending[0].sequence, "status", status)
 		if len(events[0].undo.recovered) > 0 {
 			f.skipRecovery(s)
+			f.rearmChannelRecovery(events[0])
 		} else {
 			s.advance(1)
 		}
@@ -89,6 +92,27 @@ func (f *Forwarder) push(ctx context.Context, s *stream) pushResult {
 		f.log.Warn("native notify push rejected; retrying", "sequence", s.pending[0].sequence, "events", count, "status", status)
 		f.recordError(len(s.pending), status)
 		return pushRetry
+	}
+}
+
+// Only decode on a permanent rejection. A monitor success may have changed
+// just one condition, so don't rearm the other one at the producer.
+func (f *Forwarder) rearmChannelRecovery(pending pendingEvent) {
+	if f.onChannelRecoveryRejected == nil {
+		return
+	}
+	var event wireEvent
+	if json.Unmarshal(pending.raw, &event) != nil || event.Data.UpstreamChannelID == 0 {
+		return
+	}
+	channel := strconv.FormatInt(event.Data.UpstreamChannelID, 10)
+	login := slices.Contains(pending.undo.recovered, "login:"+channel)
+	job := event.Data.Job
+	if !slices.Contains(pending.undo.recovered, "monitor:"+channel+":"+job) {
+		job = ""
+	}
+	if login || job != "" {
+		f.onChannelRecoveryRejected(uint(event.Data.UpstreamChannelID), event.ID, job, login)
 	}
 }
 

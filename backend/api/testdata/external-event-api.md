@@ -175,6 +175,7 @@ Connection: Upgrade
 `monitor.channel.failed` 的 `data` 带 `job`（`balance`、`rates` 或 `subscription`），升级前记录的历史事件没有该字段。
 `monitor.channel.succeeded`（`channel_id`、`job`）在同一渠道、同一任务失败后的首次成功或进程启动后的首次成功时发布。
 同一渠道登录失败且尚未恢复时，任一监控任务首次成功也会发布该事件，同时表示登录已恢复。后续正常采集不重复发布。
+若 NewAPI 单条拒绝了恢复通知，下一次对应采集成功时可再次发布恢复事件。
 `temporary_group_ratios` 的 `scheduler.job.completed` 只在该任务失败后或进程启动后的首次成功时发布。
 
 嵌入 NewAPI 且宿主开启 `UPSTREAMOPS_NATIVE_NOTIFY_ENABLED` 与工单通知时，Ops 另有一个内部转发器（持久消费者

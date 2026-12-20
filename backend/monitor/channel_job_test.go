@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/eventbus"
+	"github.com/bejix/upstream-ops/backend/nativenotify"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/assert"
@@ -121,6 +122,83 @@ func TestUnpublishedRecoveryDoesNotSuppressNextSuccess(t *testing.T) {
 	require.Equal(t, "monitor.channel.succeeded", publisher.events[2].Type)
 }
 
+func markJobFailed(svc *Service, channelID uint, job string) {
+	svc.jobMu.Lock()
+	defer svc.jobMu.Unlock()
+	svc.recordChannelOutcomeLocked(channelID, job, "")
+}
+
+type rejectFirstRecovery struct{ calls int }
+
+func (p *rejectFirstRecovery) PushNotifyEvents(context.Context, []byte) (int, error) {
+	p.calls++
+	if p.calls == 1 {
+		return 403, nil
+	}
+	return 204, nil
+}
+
+func TestRejectedChannelRecoveryRearmsProducer(t *testing.T) {
+	db := openTestDB(t)
+	log := storage.NewEvents(db)
+	bus := eventbus.New(log, nil)
+	svc := &Service{}
+	svc.SetEventPublisher(bus)
+	client := &rejectFirstRecovery{}
+	forwarder, err := nativenotify.Start(t.Context(), nativenotify.Options{
+		Events: bus, Offsets: log, States: storage.NewNativeNotifyStates(db), Client: client,
+		OnChannelRecoveryRejected: svc.RearmChannelRecovery,
+	})
+	require.NoError(t, err)
+	defer forwarder.Close()
+	c := &storage.Channel{ID: 3}
+	for _, offset := range []uint64{1, 2} {
+		svc.channelJobSucceeded(t.Context(), c, channelJobBalance)
+		require.Eventually(t, func() bool {
+			got, err := log.ConsumerOffset(nativenotify.Consumer)
+			return err == nil && got == offset
+		}, 5*time.Second, 20*time.Millisecond)
+	}
+	forwarder.Close()
+	require.Equal(t, 2, client.calls)
+	require.False(t, forwarder.Status().LastAckAt.IsZero())
+	svc.channelJobSucceeded(t.Context(), c, channelJobBalance)
+	events, err := bus.Replay(0, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, events, 2, "a later accepted recovery suppresses subsequent successes")
+	require.NotEqual(t, events[0].ID, events[1].ID)
+}
+
+func TestRearmIgnoresSupersededOutcomesAndOnlyResetsRejectedKeys(t *testing.T) {
+	publisher := &recordingPublisher{}
+	svc := &Service{}
+	svc.SetEventPublisher(publisher)
+	c := &storage.Channel{ID: 3}
+	success := func(job string) { svc.channelJobSucceeded(t.Context(), c, job) }
+	success(channelJobRates)
+	success(channelJobBalance)
+	balance := publisher.events[1].ID
+	svc.RearmChannelRecovery(c.ID, balance, channelJobBalance, false)
+	success(channelJobRates)
+	require.Len(t, publisher.events, 2, "a job-only rejection leaves login healthy")
+	success(channelJobBalance)
+	require.Len(t, publisher.events, 3)
+	svc.RearmChannelRecovery(c.ID, balance, channelJobBalance, true)
+	success(channelJobBalance)
+	require.Len(t, publisher.events, 3, "a late rejection must not override a newer success")
+
+	err := svc.ChannelEventPublisher().Publish(t.Context(), eventbus.Event{
+		Type: "channel.session.refreshed", Data: map[string]any{"channel_id": c.ID},
+	})
+	require.NoError(t, err)
+	require.Len(t, publisher.events, 4)
+	svc.RearmChannelRecovery(c.ID, publisher.events[3].ID, "", true)
+	success(channelJobRates)
+	success(channelJobBalance)
+	require.Len(t, publisher.events, 5, "any job can recover a rejected login")
+	require.Equal(t, channelJobRates, publisher.events[4].Data["job"])
+}
+
 func TestChannelJobSucceededFollowsFailures(t *testing.T) {
 	publisher := &recordingPublisher{}
 	svc := &Service{}
@@ -134,7 +212,7 @@ func TestChannelJobSucceededFollowsFailures(t *testing.T) {
 	if len(publisher.events) != 2 {
 		t.Fatalf("first successes per job = %d, want 2", len(publisher.events))
 	}
-	svc.setChannelJobFailed(channel.ID, channelJobBalance, true)
+	markJobFailed(svc, channel.ID, channelJobBalance)
 	svc.channelJobSucceeded(ctx, channel, channelJobRates)
 	svc.channelJobSucceeded(ctx, channel, channelJobBalance)
 	svc.channelJobSucceeded(ctx, channel, channelJobBalance)
@@ -176,7 +254,7 @@ func TestChannelJobOutcomeAndEventChangeTogether(t *testing.T) {
 	<-publisher.entered
 	done := make(chan struct{})
 	go func() {
-		svc.setChannelJobFailed(channel.ID, channelJobBalance, true)
+		markJobFailed(svc, channel.ID, channelJobBalance)
 		close(done)
 	}()
 	select {
