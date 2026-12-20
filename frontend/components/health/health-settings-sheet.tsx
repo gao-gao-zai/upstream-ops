@@ -491,6 +491,8 @@ function SettingsForm({
     body: string
     result: HealthThresholdPreview
   } | null>(null)
+  const [sections, setSections] = useState<string[]>([])
+  const [showIssue, setShowIssue] = useState(false)
   const [activeTab, setActiveTab] = useState('channels')
   const [expandedTargetID, setExpandedTargetID] = useState<number | null>(null)
   const [selectedTargetIDs, setSelectedTargetIDs] = useState<Set<number>>(
@@ -540,6 +542,8 @@ function SettingsForm({
     setDefaults(nextDefaults)
     setLastPreview(null)
     setActiveTab('channels')
+    setSections([])
+    setShowIssue(false)
     setExpandedTargetID(null)
     setSelectedTargetIDs(new Set())
     setEditingPlanID(null)
@@ -883,6 +887,7 @@ function SettingsForm({
     () => (settings && defaults ? healthSettingsSnapshot(defaults, draft) : null),
     [settings, defaults, draft]
   )
+  const issue = canManage && showIssue ? snapshot?.issue : null
   const thresholdsChanged =
     snapshot != null && snapshot.thresholds !== initialSettings?.thresholds
   const dirty = snapshot != null && snapshot.body !== initialSettings?.body
@@ -1308,14 +1313,15 @@ function SettingsForm({
 
   async function submitSettings(action: 'preview' | 'save') {
     if (!canSubmitSettings || !snapshot) return
+    if (snapshot.issue) {
+      setShowIssue(true)
+      formRef.current?.reportValidity()
+      return
+    }
     if (!formRef.current?.reportValidity()) return
     const { body } = snapshot
     if (body == null) {
       toast.error(t('Complete all numeric fields before saving.'))
-      return
-    }
-    if (snapshot.invalidRange) {
-      toast.error(t('Enter a number within the allowed range.'))
       return
     }
     setSubmitting(action)
@@ -2216,7 +2222,7 @@ function SettingsForm({
                   </div>
                 </TabsContent>
 
-                <TabsContent value='advanced' className='mt-5 space-y-5'>
+                <TabsContent data-settings-section='timing' value='advanced' className='mt-5 space-y-5'>
                   {defaults ? (
                     <>
                       <section className='space-y-3'>
@@ -2246,8 +2252,8 @@ function SettingsForm({
                           />
                         </fieldset>
                       </section>
-                      <Accordion type='multiple'>
-                        <AccordionItem value='probe-intervals'>
+                      <Accordion type='multiple' value={sections} onValueChange={setSections}>
+                        <AccordionItem data-settings-section='probe-intervals' value='probe-intervals'>
                           <AccordionTrigger>
                             {t('Probe intervals by health state')}
                           </AccordionTrigger>
@@ -2329,7 +2335,7 @@ function SettingsForm({
                             </fieldset>
                           </AccordionContent>
                         </AccordionItem>
-                        <AccordionItem value='execution'>
+                        <AccordionItem data-settings-section='execution' value='execution'>
                           <AccordionTrigger>
                             {t('Execution limits')}
                           </AccordionTrigger>
@@ -2368,7 +2374,7 @@ function SettingsForm({
                             </fieldset>
                           </AccordionContent>
                         </AccordionItem>
-                        <AccordionItem value='thresholds'>
+                        <AccordionItem data-settings-section='thresholds' value='thresholds'>
                           <AccordionTrigger>
                             {t('Health state thresholds')}
                             {thresholdsChanged ? (
@@ -2453,6 +2459,36 @@ function SettingsForm({
             </div>
           ) : null}
         </form>
+        {issue ? (
+          <div role='alert' className='text-destructive flex shrink-0 items-center gap-2 px-4 py-1 text-sm'>
+            <span className='min-w-0 flex-1 break-words'>{issue.message}</span>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={(event) => {
+                if (issue.targetID != null) {
+                  policyTrigger.current = event.currentTarget
+                  setActiveTab('channels')
+                  setExpandedTargetID(issue.targetID)
+                  return
+                }
+                setActiveTab('advanced')
+                const section = issue.section
+                if (section !== 'timing') {
+                  setSections((open) => open.includes(section) ? open : [...open, section])
+                }
+                requestAnimationFrame(() => {
+                  formRef.current?.querySelector<HTMLElement>(
+                    '[data-settings-section="' + section + '"]'
+                  )?.scrollIntoView?.({ block: 'start' })
+                })
+              }}
+            >
+              定位设置
+            </Button>
+          </div>
+        ) : null}
         <SheetFooter className='border-border bg-background shrink-0 border-t sm:flex-row sm:items-center'>
           <p className='text-muted-foreground mr-auto text-xs' role='status'>
             {dirty
@@ -2508,6 +2544,9 @@ function SettingsForm({
               <fieldset disabled={!canManage} className='border-border min-w-0 border-y py-4'>
                 <div>
                   <DialogTitle>{expandedTarget.name} 的渠道策略</DialogTitle>
+                  {issue?.targetID === expandedTarget.id ? (
+                    <p role='alert' className='text-destructive text-sm'>{issue.message}</p>
+                  ) : null}
                   <DialogDescription>
                     {canManage
                       ? t('Changes here are drafts. Use Save settings to apply them.')
