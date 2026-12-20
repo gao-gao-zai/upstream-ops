@@ -1030,7 +1030,7 @@ it('accepts positive percentages below one hundredth with the editor open or clo
   const sheet = await openSettings()
   editOpenThreshold(sheet, '0.005')
   expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toBeValid()
-  fireEvent.click(within(sheet).getByRole('button', { name: 'Health state thresholds' }))
+  fireEvent.click(within(sheet).getByRole('button', { name: /Health state thresholds/ }))
   fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
   await waitFor(() => expect(settingsWrites()).toHaveLength(2))
   for (const [, init] of settingsWrites()) {
