@@ -119,11 +119,13 @@ func TestRejectedMonitorSuccessUndoesOnlyNewRecoveries(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		prefix []string
+		job    string
+		login  bool
 		want   []int64
 	}{
-		{"both", nil, []int64{2, 3}},
-		{"job only", []string{"channel.login.succeeded"}, []int64{4}},
-		{"login only", []string{"monitor.channel.succeeded", "channel.login.failed"}, []int64{4}},
+		{"both", nil, "balance", true, []int64{2, 3}},
+		{"job only", []string{"channel.login.succeeded"}, "balance", false, []int64{4}},
+		{"login only", []string{"monitor.channel.succeeded", "channel.login.failed"}, "", true, []int64{4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bus := newFakeBus()
@@ -145,8 +147,17 @@ func TestRejectedMonitorSuccessUndoesOnlyNewRecoveries(t *testing.T) {
 			_, err := f.read(s)
 			require.NoError(t, err)
 			require.Len(t, s.pending, 1)
+			var rearmed bool
+			f.onChannelRecoveryRejected = func(channelID uint, eventID, job string, login bool) {
+				require.Equal(t, uint(3), channelID)
+				require.Equal(t, bus.events[len(tc.prefix)].ID, eventID)
+				require.Equal(t, tc.job, job)
+				require.Equal(t, tc.login, login)
+				rearmed = true
+			}
 			client.respond = func(decodedBatch) int { return 403 }
 			require.Equal(t, pushSkipped, f.push(t.Context(), s))
+			require.True(t, rearmed)
 			require.EqualValues(t, len(tc.prefix)+1, s.last)
 			_, err = f.read(s)
 			require.NoError(t, err)
