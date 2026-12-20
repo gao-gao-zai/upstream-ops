@@ -58,7 +58,7 @@ import { channelTypeLabel, decimal, formatRatio, money, relativeTime } from "@/l
 import { cn } from "@/lib/utils"
 import { syncAllChannelsStream, syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
 import type { Channel, ChannelRedeemResult, RateScope, RateSnapshot } from "@/lib/api-types"
-import { ChannelFormDialog } from "@/components/monitor/channel-form-dialog"
+import { useAddChannel } from "@/lib/add-channel-context"
 import { ChannelRedeemDialog } from "@/components/monitor/channel-redeem-dialog"
 import { ChannelRechargeDialog } from "@/components/monitor/channel-recharge-dialog"
 import { ChannelAPIKeysDialog } from "@/components/monitor/channel-api-keys-dialog"
@@ -507,8 +507,7 @@ export function ChannelCards() {
   const pageQuery = useChannelsPage(page, pageSize === "all" ? -1 : pageSize)
   const refresh = useTriggerRefresh()
   const { confirm, dialog: confirmDialog } = useConfirm()
-  const [editing, setEditing] = useState<Channel | null>(null)
-  const [creating, setCreating] = useState(false)
+  const { canManage, canConfigure, openAdd, openEdit } = useAddChannel()
   const [groupsOpen, setGroupsOpen] = useState(false)
   const [redeeming, setRedeeming] = useState<Channel | null>(null)
   const [recharging, setRecharging] = useState<Channel | null>(null)
@@ -542,8 +541,10 @@ export function ChannelCards() {
   }, [])
 
   useEffect(() => {
-    setPage((prev) => Math.min(prev, totalPages))
-  }, [totalPages])
+    // The next page has no data while its request is pending. Its fallback
+    // page count cannot tell us whether the requested page still exists.
+    if (channelPage && page > totalPages) setPage(totalPages)
+  }, [channelPage, page, totalPages])
 
   function clearHideTimer(id: number) {
     const t = hideTimers.current.get(id)
@@ -753,17 +754,12 @@ export function ChannelCards() {
             <Tags className="size-3.5" />
             {"分组"}
           </Button>
-          <Button
-            size="sm"
-            className="gap-1.5 text-xs"
-            onClick={() => {
-              setEditing(null)
-              setCreating(true)
-            }}
-          >
-            <Plus className="size-3.5" />
-            {"新增"}
-          </Button>
+          {canConfigure && (
+            <Button size="sm" className="gap-1.5 text-xs" onClick={openAdd}>
+              <Plus className="size-3.5" />
+              新增
+            </Button>
+          )}
         </div>
       </div>
 
@@ -774,17 +770,12 @@ export function ChannelCards() {
       ) : totalChannels === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-10 text-center">
           <p className="text-sm text-muted-foreground">{"还没有任何渠道。"}</p>
-          <Button
-            size="sm"
-            className="mt-3 gap-1.5"
-            onClick={() => {
-              setEditing(null)
-              setCreating(true)
-            }}
-          >
-            <Plus className="size-3.5" />
-            {"添加第一个渠道"}
-          </Button>
+          {canConfigure && (
+            <Button size="sm" className="mt-3 gap-1.5" onClick={openAdd}>
+              <Plus className="size-3.5" />
+              添加第一个渠道
+            </Button>
+          )}
         </div>
       ) : (
         <>
@@ -937,100 +928,105 @@ export function ChannelCards() {
                       <KeyRound className="size-3" />
                       {"密钥"}
                     </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="gap-1 text-xs"
-                      onClick={() => {
-                        setEditing(c)
-                        setCreating(true)
-                      }}
-                    >
-                      <Pencil className="size-3" />
-                      {"编辑"}
-                    </Button>
+                    {canConfigure && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="gap-1 text-xs"
+                        onClick={() => openEdit(c)}
+                      >
+                        <Pencil className="size-3" />
+                        编辑
+                      </Button>
+                    )}
                   </div>
 
                   <SyncProgressStrip state={syncState[c.id] ?? emptySyncState()} />
 
-                  <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="gap-1 text-xs text-muted-foreground"
-                      disabled={busyAction === `toggle-${c.id}`}
-                      onClick={() =>
-                        withBusy(`toggle-${c.id}`, () =>
-                          apiFetch(`/channels/${c.id}/${c.monitor_enabled ? "disable" : "enable"}`, {
-                            method: "POST",
-                          }),
-                        )
-                      }
-                    >
-                      {c.monitor_enabled ? (
-                        <Pause className="size-3" />
-                      ) : (
-                        <Play className="size-3" />
-                      )}
-                      {c.monitor_enabled ? "暂停监控" : "恢复监控"}
-                    </Button>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="gap-1 text-xs text-muted-foreground"
-                          disabled={busyAction === `clear-login-${c.id}` || busyAction === `delete-${c.id}`}
-                        >
-                          <MoreHorizontal className="size-3" />
-                          {"更多"}
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="w-44">
-                        <DropdownMenuItem
-                          disabled={busyAction === `clear-login-${c.id}`}
-                          onSelect={async (e) => {
-                            e.preventDefault()
-                            const ok = await confirm({
-                              title: `清空 ${c.name} 的登录信息？`,
-                              description: "将清空缓存会话；Token 模式还会清空已保存的 Access Token、Refresh Token 和 NewAPI Cookie。账号密码本身不会删除。",
-                              confirmLabel: "清空",
-                              destructive: true,
-                            })
-                            if (!ok) return
-                            void withBusy(`clear-login-${c.id}`, async () => {
-                              await apiFetch(`/channels/${c.id}/clear-login-info`, { method: "POST" })
-                              toast.success("已清空登录信息")
-                            })
-                          }}
-                        >
-                          <XCircle className="size-3.5" />
-                          {"清空登录信息"}
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          variant="destructive"
-                          disabled={busyAction === `delete-${c.id}`}
-                          onSelect={async (e) => {
-                            e.preventDefault()
-                            const ok = await confirm({
-                              title: `删除渠道 ${c.name}？`,
-                              description: "删除后该渠道的余额历史、倍率快照与登录凭据都将一并清除，且无法恢复。",
-                              confirmLabel: "删除",
-                              destructive: true,
-                            })
-                            if (!ok) return
-                            void withBusy(`delete-${c.id}`, () =>
-                              apiFetch(`/channels/${c.id}`, { method: "DELETE" }),
-                            )
-                          }}
-                        >
-                          <Trash2 className="size-3.5" />
-                          {"删除"}
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
+                  {canManage && (
+                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="gap-1 text-xs text-muted-foreground"
+                        disabled={busyAction === `toggle-${c.id}`}
+                        onClick={() =>
+                          withBusy(`toggle-${c.id}`, () =>
+                            apiFetch(`/channels/${c.id}/${c.monitor_enabled ? "disable" : "enable"}`, {
+                              method: "POST",
+                            }),
+                          )
+                        }
+                      >
+                        {c.monitor_enabled ? (
+                          <Pause className="size-3" />
+                        ) : (
+                          <Play className="size-3" />
+                        )}
+                        {c.monitor_enabled ? "暂停监控" : "恢复监控"}
+                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="gap-1 text-xs text-muted-foreground"
+                            disabled={busyAction === `clear-login-${c.id}` || busyAction === `delete-${c.id}`}
+                          >
+                            <MoreHorizontal className="size-3" />
+                            {"更多"}
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" className="w-44">
+                          <DropdownMenuItem
+                            disabled={busyAction === `clear-login-${c.id}`}
+                            onSelect={async (e) => {
+                              e.preventDefault()
+                              const ok = await confirm({
+                                title: `清空 ${c.name} 的登录信息？`,
+                                description: "将清空缓存会话；Token 模式还会清空已保存的 Access Token、Refresh Token 和 NewAPI Cookie。账号密码本身不会删除。",
+                                confirmLabel: "清空",
+                                destructive: true,
+                              })
+                              if (!ok) return
+                              void withBusy(`clear-login-${c.id}`, async () => {
+                                await apiFetch(`/channels/${c.id}/clear-login-info`, { method: "POST" })
+                                toast.success("已清空登录信息")
+                              })
+                            }}
+                          >
+                            <XCircle className="size-3.5" />
+                            {"清空登录信息"}
+                          </DropdownMenuItem>
+                          {canConfigure && (
+                            <>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                disabled={busyAction === `delete-${c.id}`}
+                                onSelect={async (e) => {
+                                  e.preventDefault()
+                                  const ok = await confirm({
+                                    title: `删除渠道 ${c.name}？`,
+                                    description: "删除后该渠道的余额历史、倍率快照与登录凭据都将一并清除，且无法恢复。",
+                                    confirmLabel: "删除",
+                                    destructive: true,
+                                  })
+                                  if (!ok) return
+                                  void withBusy(`delete-${c.id}`, () =>
+                                    apiFetch(`/channels/${c.id}`, { method: "DELETE" }),
+                                  )
+                                }}
+                              >
+                                <Trash2 className="size-3.5" />
+                                {"删除"}
+                              </DropdownMenuItem>
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </div>
+                  )}
                 </Card>
               )
             })}
@@ -1125,15 +1121,6 @@ export function ChannelCards() {
           </div>
         </>
       )}
-
-      <ChannelFormDialog
-        open={creating}
-        onOpenChange={(v) => {
-          setCreating(v)
-          if (!v) setEditing(null)
-        }}
-        channel={editing}
-      />
 
       <ChannelGroupsDialog
         open={groupsOpen}

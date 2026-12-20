@@ -145,7 +145,7 @@ function DockIcon({
 export function DockBar() {
   const navigate = useNavigate()
   const location = useLocation()
-  const { openAdd } = useAddChannel()
+  const { canConfigure, openAdd } = useAddChannel()
 
   const items: DockItem[] = [
     {
@@ -154,12 +154,12 @@ export function DockBar() {
       path: "/",
       gradient: "from-sky-400 via-blue-500 to-blue-600",
     },
-    {
+    ...(canConfigure ? [{
       icon: Plus,
       label: "添加渠道",
       onAction: openAdd,
       gradient: "from-emerald-400 via-emerald-500 to-teal-600",
-    },
+    }] : []),
     {
       icon: Network,
       label: "下游 NewAPI",
