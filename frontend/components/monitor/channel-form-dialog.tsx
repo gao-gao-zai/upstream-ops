@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useState, type FormEvent } from "react"
+import type { TFunction } from "i18next"
 import { HelpCircle } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { rechargeI18n } from "@/lib/i18n"
@@ -142,28 +143,105 @@ function initialState(c?: Channel | null): FormState {
   }
 }
 
-/**
- * buildTokenCredential 把当前表单里的 token 字段序列化成后端期望的 JSON 字符串。
- * 字段命名与 channel/service.go 里的 NewAPITokenCredential / Sub2APITokenCredential 对齐。
- */
-function buildTokenCredential(form: FormState): string {
-  if (form.type === "newapi") {
-    if (form.newapi_token_kind === "access_token") {
-      return JSON.stringify({
-        access_token: form.newapi_access_token.trim(),
-        user_id: form.newapi_user_id.trim(),
-      })
-    }
-    return JSON.stringify({
-      cookie: form.newapi_cookie.trim(),
-      user_id: form.newapi_user_id.trim(),
-    })
+// 编辑时只有当前模式的非空凭据可以覆盖原值。切换模式时必须提供新凭据。
+function credentialFields(form: FormState, channel?: Channel | null) {
+  const required = !channel || form.credential_mode !== (channel.credential_mode ?? "password")
+  if (form.credential_mode === "password") {
+    if (form.password) return { password: form.password }
+    if (required) throw new Error(channel ? "切换到账号密码模式时必须填写密码" : "新建时必须填写密码")
+    return {}
   }
+
+  if (form.type === "newapi") {
+    const kind = form.newapi_token_kind
+    const value = (kind === "access_token" ? form.newapi_access_token : form.newapi_cookie).trim()
+    const userID = form.newapi_user_id.trim()
+    if (!required && !value && userID === (channel?.user_id ?? "").trim()) return {}
+    if (!value) {
+      throw new Error(
+        kind === "access_token"
+          ? "NewAPI token 模式必须填写系统访问令牌"
+          : "NewAPI token 模式必须填写 Cookie",
+      )
+    }
+    if (!userID) throw new Error("NewAPI token 模式必须填写 User ID")
+    return { token_credential: JSON.stringify({ [kind]: value, user_id: userID }) }
+  }
+
+  const accessToken = form.sub2api_access_token.trim()
   const refreshToken = form.sub2api_refresh_token.trim()
-  return JSON.stringify({
-    access_token: form.sub2api_access_token.trim(),
-    ...(refreshToken ? { refresh_token: refreshToken } : {}),
-  })
+  if (!required && !accessToken && !refreshToken) return {}
+  if (!accessToken) throw new Error("Sub2API token 模式必须填写 Access Token")
+  return {
+    token_credential: JSON.stringify({
+      access_token: accessToken,
+      ...(refreshToken ? { refresh_token: refreshToken } : {}),
+    }),
+  }
+}
+
+function buildChannelBody(form: FormState, channel: Channel | null | undefined, t: TFunction) {
+  const isTokenMode = form.credential_mode === "token"
+  const relayURLs = [...new Set(form.relay_urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean))]
+  if (relayURLs.length > 8) {
+    throw new Error(t("At most 8 relay URLs are allowed."))
+  }
+  const threshold = Number(form.balance_threshold)
+  if (!Number.isFinite(threshold) || threshold < 0) {
+    throw new Error("余额阈值必须是非负数")
+  }
+  const sortOrder = Number(form.sort_order)
+  if (!Number.isInteger(sortOrder)) {
+    throw new Error("排序必须是整数")
+  }
+  let rechargeMultiplier = 0
+  const rechargeMultiplierText = form.recharge_multiplier.trim()
+  if (rechargeMultiplierText) {
+    rechargeMultiplier = Number(rechargeMultiplierText)
+    if (!Number.isFinite(rechargeMultiplier) || rechargeMultiplier <= 0) {
+      throw new Error("充值倍率必须大于 0，或留空跟随上游")
+    }
+  }
+  const loginExtraParams = isTokenMode ? "" : form.login_extra_params.trim()
+  if (loginExtraParams) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(loginExtraParams)
+    } catch {
+      throw new Error("附加表单参数 JSON 格式错误")
+    }
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+      throw new Error("附加表单参数必须是 JSON 对象")
+    }
+  }
+
+  const useCaptcha = !isTokenMode && form.turnstile_enabled
+  const captchaConfigID = useCaptcha && form.captcha_config_id ? Number(form.captcha_config_id) : null
+  if (useCaptcha && captchaConfigID == null) throw new Error("启用验证码时必须选择一个打码 provider")
+
+  return {
+    ...(channel ? {} : { type: form.type }),
+    name: form.name,
+    site_url: form.site_url,
+    relay_urls: relayURLs,
+    username: form.username,
+    sort_order: sortOrder,
+    credential_mode: form.credential_mode,
+    ...credentialFields(form, channel),
+    login_extra_params: loginExtraParams,
+    balance_threshold: threshold,
+    recharge_multiplier: rechargeMultiplier,
+    recharge_multiplier_mode: form.recharge_multiplier_mode,
+    monitor_enabled: form.monitor_enabled,
+    captcha_type: form.captcha_type,
+    turnstile_enabled: useCaptcha,
+    ignore_announcements: form.ignore_announcements,
+    subscription_enabled: form.type === "sub2api" && form.subscription_enabled,
+    catfk_url: form.catfk_url.trim(),
+    catfk_contact: form.catfk_contact.trim(),
+    proxy_enabled: form.proxy_enabled,
+    captcha_config_id: captchaConfigID,
+  }
 }
 
 export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDialogProps) {
@@ -188,163 +266,17 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
   const supportsSubscription = form.type === "sub2api"
   // 编辑模式下，若 credential_mode 没变，token / password 都可以留空表示不修改。
   const modeChanged = isEdit && form.credential_mode !== (channel?.credential_mode ?? "password")
-  const existingNewAPIUserID = isEdit && channel?.type === "newapi" ? (channel.user_id ?? "").trim() : ""
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     setError(null)
     setSubmitting(true)
     try {
-      const relayURLs = [...new Set(form.relay_urls.split(/\r?\n/).map((url) => url.trim()).filter(Boolean))]
-      if (relayURLs.length > 8) {
-        throw new Error(t("At most 8 relay URLs are allowed."))
-      }
-      const threshold = Number(form.balance_threshold)
-      if (!Number.isFinite(threshold) || threshold < 0) {
-        throw new Error("余额阈值必须是非负数")
-      }
-      const sortOrder = Number(form.sort_order)
-      if (!Number.isInteger(sortOrder)) {
-        throw new Error("排序必须是整数")
-      }
-      let rechargeMultiplier = 0
-      const rechargeMultiplierText = form.recharge_multiplier.trim()
-      if (rechargeMultiplierText) {
-        rechargeMultiplier = Number(rechargeMultiplierText)
-        if (!Number.isFinite(rechargeMultiplier) || rechargeMultiplier <= 0) {
-          throw new Error("充值倍率必须大于 0，或留空跟随上游")
-        }
-      }
-      const loginExtraParams = isTokenMode ? "" : form.login_extra_params.trim()
-      if (loginExtraParams) {
-        let parsed: unknown
-        try {
-          parsed = JSON.parse(loginExtraParams)
-        } catch {
-          throw new Error("附加表单参数 JSON 格式错误")
-        }
-        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-          throw new Error("附加表单参数必须是 JSON 对象")
-        }
-      }
-
-      // token 模式：用户填的字段对应不同 connector 的 token JSON
-      let tokenCredential = ""
-      if (isTokenMode) {
-        if (form.type === "newapi") {
-          const credField =
-            form.newapi_token_kind === "access_token"
-              ? form.newapi_access_token.trim()
-              : form.newapi_cookie.trim()
-          const userID = form.newapi_user_id.trim()
-          const userIDChanged = isEdit ? userID !== existingNewAPIUserID : userID !== ""
-          if (!isEdit || modeChanged || credField || userIDChanged) {
-            if (!credField) {
-              throw new Error(
-                form.newapi_token_kind === "access_token"
-                  ? "NewAPI token 模式必须填写系统访问令牌"
-                  : "NewAPI token 模式必须填写 Cookie",
-              )
-            }
-            if (!userID) throw new Error("NewAPI token 模式必须填写 User ID")
-          }
-        } else {
-          if (!isEdit || modeChanged || form.sub2api_access_token || form.sub2api_refresh_token) {
-            if (!form.sub2api_access_token.trim()) {
-              throw new Error("Sub2API token 模式必须填写 Access Token")
-            }
-          }
-        }
-        // 只在用户填写了字段、或者首次创建、或者切换模式时下发 token_credential
-        const newapiCredFilled =
-          form.newapi_token_kind === "access_token"
-            ? form.newapi_access_token
-            : form.newapi_cookie
-        const newapiUserIDChanged =
-          form.type === "newapi" && form.newapi_user_id.trim() !== existingNewAPIUserID
-        if (
-          !isEdit ||
-          modeChanged ||
-          newapiCredFilled ||
-          newapiUserIDChanged ||
-          form.sub2api_access_token ||
-          form.sub2api_refresh_token
-        ) {
-          tokenCredential = buildTokenCredential(form)
-        }
-      }
-
-      // 打码 provider 只在 password 模式 + 启用验证码时生效
-      const useCaptcha = !isTokenMode && form.turnstile_enabled
-      const captchaConfigID =
-        useCaptcha && form.captcha_config_id ? Number(form.captcha_config_id) : null
-      if (useCaptcha && captchaConfigID == null) {
-        throw new Error("启用验证码时必须选择一个打码 provider")
-      }
-
-      // password 模式下的密码校验
-      if (!isTokenMode) {
-        if (!isEdit && !form.password) throw new Error("新建时必须填写密码")
-        if (modeChanged && !form.password) throw new Error("切换到账号密码模式时必须填写密码")
-      }
-
-      if (channel) {
-        const body: Record<string, unknown> = {
-          name: form.name,
-          site_url: form.site_url,
-          relay_urls: relayURLs,
-          username: form.username,
-          sort_order: sortOrder,
-          credential_mode: form.credential_mode,
-          login_extra_params: loginExtraParams,
-          balance_threshold: threshold,
-          recharge_multiplier: rechargeMultiplier,
-          recharge_multiplier_mode: form.recharge_multiplier_mode,
-          monitor_enabled: form.monitor_enabled,
-          captcha_type: form.captcha_type,
-          turnstile_enabled: !isTokenMode && form.turnstile_enabled,
-          ignore_announcements: form.ignore_announcements,
-          subscription_enabled: supportsSubscription && form.subscription_enabled,
-          catfk_url: form.catfk_url.trim(),
-          catfk_contact: form.catfk_contact.trim(),
-          proxy_enabled: form.proxy_enabled,
-          captcha_config_id: captchaConfigID,
-        }
-        if (!isTokenMode && form.password) body.password = form.password
-        if (isTokenMode && tokenCredential) body.token_credential = tokenCredential
-        await apiFetch(`/channels/${channel.id}`, {
-          method: "PUT",
-          body: JSON.stringify(body),
-        })
-      } else {
-        await apiFetch(`/channels`, {
-          method: "POST",
-          body: JSON.stringify({
-            name: form.name,
-            type: form.type,
-            site_url: form.site_url,
-            relay_urls: relayURLs,
-            username: form.username,
-            sort_order: sortOrder,
-            credential_mode: form.credential_mode,
-            login_extra_params: loginExtraParams,
-            password: isTokenMode ? "" : form.password,
-            token_credential: isTokenMode ? tokenCredential : "",
-            balance_threshold: threshold,
-            recharge_multiplier: rechargeMultiplier,
-            recharge_multiplier_mode: form.recharge_multiplier_mode,
-            monitor_enabled: form.monitor_enabled,
-            captcha_type: form.captcha_type,
-            turnstile_enabled: !isTokenMode && form.turnstile_enabled,
-            ignore_announcements: form.ignore_announcements,
-            subscription_enabled: supportsSubscription && form.subscription_enabled,
-            catfk_url: form.catfk_url.trim(),
-            catfk_contact: form.catfk_contact.trim(),
-            proxy_enabled: form.proxy_enabled,
-            captcha_config_id: captchaConfigID,
-          }),
-        })
-      }
+      const body = buildChannelBody(form, channel, t)
+      await apiFetch(channel ? `/channels/${channel.id}` : "/channels", {
+        method: channel ? "PUT" : "POST",
+        body: JSON.stringify(body),
+      })
       onOpenChange(false)
       refresh()
     } catch (e) {
