@@ -1,0 +1,66 @@
+"use client"
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useRefreshTick } from "@/lib/refresh-context"
+
+export interface QueryState<T> {
+  data: T | null
+  loading: boolean
+  error: string | null
+  refetch: () => void
+  setData: (data: T) => void
+}
+
+interface QueryResult<T> {
+  owner: { key: string | null }
+  request?: symbol
+  // A successful GET can itself return null, for example /downstream.
+  value?: { data: T }
+  error?: string
+}
+
+type QueryLoader<T> = (key: string, tick: number, force: boolean) => Promise<T>
+
+/** Use a stable loader with a URL or a canonical list of channel IDs. */
+export function useQuery<T>(key: string | null, load: QueryLoader<T>, watchRefresh = true): QueryState<T> {
+  const refreshTick = useRefreshTick()
+  const tick = watchRefresh && key !== null ? refreshTick : 0
+  // Mask old results during render, before the next effect can start. A new
+  // owner also rejects saved callbacks from an earlier visit to the same URL.
+  const owner = useMemo(() => ({ key }), [key])
+  const [result, setResult] = useState<QueryResult<T>>({ owner })
+  const [revision, setRevision] = useState(0)
+  const lastRevision = useRef(0)
+  const refetch = useCallback(() => setRevision((n) => n + 1), [])
+  const setData = useCallback((data: T) => {
+    // Replacing the request also prevents an older GET overwriting this edit.
+    setResult((prev) => prev.owner === owner ? { owner, value: { data } } : prev)
+  }, [owner])
+
+  useEffect(() => {
+    const force = revision !== lastRevision.current
+    lastRevision.current = revision
+    if (owner.key === null) {
+      setResult((prev) => prev.owner === owner ? prev : { owner })
+      return
+    }
+
+    const request = Symbol()
+    setResult((prev) => ({ owner, request, value: prev.owner === owner ? prev.value : undefined }))
+    load(owner.key, tick, force).then(
+      (data) => setResult((prev) => prev.request === request ? { owner, value: { data } } : prev),
+      (error: unknown) => setResult((prev) => prev.request === request
+        ? { owner, value: prev.value, error: error instanceof Error ? error.message : String(error) }
+        : prev),
+    )
+  }, [owner, load, tick, revision])
+
+  const current = result.owner === owner ? result : undefined
+  return {
+    data: current?.value?.data ?? null,
+    loading: key !== null && !current?.value && current?.error === undefined,
+    error: current?.error ?? null,
+    refetch,
+    setData,
+  }
+}

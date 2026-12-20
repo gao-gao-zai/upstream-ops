@@ -1,9 +1,8 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
 import { createSharedQueryFetcher } from "@/lib/shared-query"
-import { useRefreshTick } from "@/lib/refresh-context"
+import { useQuery, type QueryState } from "@/lib/use-query"
 import type {
   AppVersion,
   BalanceTrendPoint,
@@ -42,82 +41,12 @@ import type {
   UpstreamAnnouncementPage,
 } from "@/lib/api-types"
 
-export interface QueryState<T> {
-  data: T | null
-  loading: boolean
-  error: string | null
-  refetch: () => void
-  setData: (data: T) => void
-}
+export type { QueryState } from "@/lib/use-query"
 
-/**
- * In-flight 请求去重：同一个 URL 在同一个 tick 内只发一次，所有 useApi 共享 Promise。
- *
- * 为什么需要：useDashboardSummary() 在 5 个组件里都被调用，没去重的话每次 mount /
- * refresh 都会发 5 个相同请求。开发环境叠加 StrictMode 翻倍后会更夸张。
- */
 const fetchShared = createSharedQueryFetcher(apiFetch)
 
-function cacheKey(path: string, tick: number, bump: number) {
-  return `${path}#${tick}#${bump}`
-}
-
-/**
- * useApi 通用数据获取 hook（stale-while-revalidate）。
- * - 首次加载：loading = true，组件显示加载占位
- * - 后续刷新（refresh tick / refetch）：保留旧 data 继续展示，loading 不切回 true，后台静默拉新
- * - 同 URL + 同 tick 的并发调用共享一次请求
- */
 function useApi<T>(path: string | null, watchRefresh = true): QueryState<T> {
-  const [data, setData] = useState<T | null>(null)
-  const [loading, setLoading] = useState<boolean>(path !== null)
-  const [error, setError] = useState<string | null>(null)
-  const [bump, setBump] = useState(0)
-  const refreshTick = useRefreshTick()
-  const globalTick = watchRefresh ? refreshTick : 0
-
-  // 已经拿到过数据吗？用 ref 防止 setLoading 写回触发额外 effect。
-  const hasDataRef = useRef(false)
-
-  useEffect(() => {
-    if (path === null) {
-      setLoading(false)
-      return
-    }
-    let cancelled = false
-    // 关键：只有第一次（还没拿到过数据）才展示 loading；后续 polling / refetch 静默进行，
-    // 避免组件因 loading=true 短暂消失再回来造成"闪屏"。
-    if (!hasDataRef.current) setLoading(true)
-    setError(null)
-    fetchShared<T>(path, cacheKey(path, globalTick, bump))
-      .then((d) => {
-        if (cancelled) return
-        hasDataRef.current = true
-        setData(d)
-      })
-      .catch((e: Error) => {
-        if (cancelled) return
-        setError(e.message)
-      })
-      .finally(() => {
-        if (cancelled) return
-        setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [path, bump, globalTick])
-
-  return {
-    data,
-    loading,
-    error,
-    refetch: () => setBump((b) => b + 1),
-    setData: (nextData) => {
-      hasDataRef.current = true
-      setData(nextData)
-    },
-  }
+  return useQuery<T>(path, fetchShared, watchRefresh)
 }
 
 export function useDashboardSummary() {
@@ -136,82 +65,70 @@ export function useDownstreamSummary(enabled: boolean, days = 1) {
   return useApi<DownstreamSummary>(enabled ? `/downstream/summary?days=${days}` : null)
 }
 
+function channelKey(ids: number[]) {
+  return [...new Set(ids)].sort((a, b) => a - b).join(",")
+}
+
+async function loadQuotaSummary(key: string, tick: number, force: boolean): Promise<SubscriptionQuotaSummary> {
+  const ids = key ? key.split(",") : []
+  const results = await Promise.all(ids.map((id) =>
+    fetchShared<ChannelSubscriptionUsageInfo>(`/channels/${id}/subscription-usage`, tick, force),
+  ))
+  const windows = ["daily", "weekly", "monthly"] as const
+  const totals = Object.fromEntries(windows.map((key) => [key, null])) as Record<typeof windows[number], SubscriptionQuotaSummary["daily"]>
+  const unlimited = Object.fromEntries(windows.map((key) => [key, false])) as Record<typeof windows[number], boolean>
+  let subscriptionCount = 0
+  for (const result of results) {
+    subscriptionCount += result.items.length
+    for (const key of windows) {
+      for (const item of result.items) {
+        const window = item[key]
+        if (!window || window.limit_usd <= 0) {
+          unlimited[key] = true
+          continue
+        }
+        const current = totals[key]
+        totals[key] = {
+          limit_usd: (current?.limit_usd ?? 0) + window.limit_usd,
+          used_usd: (current?.used_usd ?? 0) + window.used_usd,
+          remaining_usd: (current?.remaining_usd ?? 0) + window.remaining_usd,
+          remaining_percent: 0,
+          unlimited: current?.unlimited ?? false,
+        }
+      }
+    }
+  }
+  for (const key of windows) {
+    const current = totals[key]
+    if (!current && !unlimited[key]) continue
+    const value = current ?? {
+      limit_usd: 0,
+      used_usd: 0,
+      remaining_usd: 0,
+      remaining_percent: 0,
+      unlimited: false,
+    }
+    value.unlimited = unlimited[key]
+    value.remaining_percent = value.limit_usd > 0
+      ? value.remaining_usd / value.limit_usd * 100
+      : 0
+    totals[key] = value
+  }
+  return { subscription_count: subscriptionCount, channels: ids.length, ...totals }
+}
+
 export function useSubscriptionQuotaSummary() {
   const channels = useChannels()
-  const [data, setData] = useState<SubscriptionQuotaSummary | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const refreshTick = useRefreshTick()
-
-  useEffect(() => {
-    const supported = (channels.data ?? []).filter((channel) => channel.type === "sub2api" && channel.subscription_enabled)
-    if (!channels.data) return
-    if (!supported.length) {
-      setData({ subscription_count: 0, channels: 0, daily: null, weekly: null, monthly: null })
-      setLoading(false)
-      return
-    }
-
-    let cancelled = false
-    setLoading(true)
-    setError(null)
-    Promise.all(
-      supported.map((channel) => fetchShared<ChannelSubscriptionUsageInfo>(
-        `/channels/${channel.id}/subscription-usage`,
-        cacheKey(`/channels/${channel.id}/subscription-usage`, refreshTick, 0),
-      )),
-    ).then((results) => {
-      if (cancelled) return
-      const windows = ["daily", "weekly", "monthly"] as const
-      const totals = Object.fromEntries(windows.map((key) => [key, null])) as Record<typeof windows[number], SubscriptionQuotaSummary["daily"]>
-      const unlimited = Object.fromEntries(windows.map((key) => [key, false])) as Record<typeof windows[number], boolean>
-      let subscriptionCount = 0
-      for (const result of results) {
-        subscriptionCount += result.items.length
-        for (const key of windows) {
-          for (const item of result.items) {
-            const window = item[key]
-            if (!window || window.limit_usd <= 0) {
-              unlimited[key] = true
-              continue
-            }
-            const current = totals[key]
-            totals[key] = {
-              limit_usd: (current?.limit_usd ?? 0) + window.limit_usd,
-              used_usd: (current?.used_usd ?? 0) + window.used_usd,
-              remaining_usd: (current?.remaining_usd ?? 0) + window.remaining_usd,
-              remaining_percent: 0,
-              unlimited: current?.unlimited ?? false,
-            }
-          }
-        }
-      }
-      for (const key of windows) {
-        const current = totals[key]
-        if (!current && !unlimited[key]) continue
-        const value = current ?? {
-          limit_usd: 0,
-          used_usd: 0,
-          remaining_usd: 0,
-          remaining_percent: 0,
-          unlimited: false,
-        }
-        value.unlimited = unlimited[key]
-        value.remaining_percent = value.limit_usd > 0
-          ? value.remaining_usd / value.limit_usd * 100
-          : 0
-        totals[key] = value
-      }
-      setData({ subscription_count: subscriptionCount, channels: supported.length, ...totals })
-    }).catch((e: Error) => {
-      if (!cancelled) setError(e.message || "加载订阅额度失败")
-    }).finally(() => {
-      if (!cancelled) setLoading(false)
-    })
-    return () => { cancelled = true }
-  }, [channels.data, refreshTick])
-
-  return { data, loading: channels.loading || loading, error: channels.error || error }
+  const ids = channels.data
+    ?.filter((channel) => channel.type === "sub2api" && channel.subscription_enabled)
+    .map((channel) => channel.id)
+  // null means that the inventory hasn't loaded. An empty list has a real zero total.
+  const summary = useQuery(ids ? channelKey(ids) : null, loadQuotaSummary)
+  return {
+    data: summary.data,
+    loading: channels.loading || summary.loading,
+    error: channels.error || summary.error,
+  }
 }
 
 export function useHealthOverview(window: string) {
@@ -288,50 +205,17 @@ export function useChannelRates(channelID: number | null) {
   return useApi<RateSnapshot[]>(channelID == null ? null : `/channels/${channelID}/rates`)
 }
 
-// useMultiChannelRates 把多个上游渠道的倍率分组拉回来合并去重，
-// 供订阅规则"多选渠道 + 指定分组"场景使用。复用 fetchShared 缓存，
-// 单渠道请求仍与 useChannelRates 共享，不会重复打接口。
+async function loadRates(key: string, tick: number, force: boolean) {
+  const rates = await Promise.all(key.split(",").map((id) =>
+    fetchShared<RateSnapshot[]>(`/channels/${id}/rates`, tick, force),
+  ))
+  return rates.flat()
+}
+
+// 单渠道和多选规则共享同一 URL 的在途请求及短缓存。
 export function useMultiChannelRates(channelIDs: number[]) {
-  const [data, setData] = useState<RateSnapshot[] | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [bump, setBump] = useState(0)
-  const refreshTick = useRefreshTick()
-  const key = channelIDs.slice().sort((a, b) => a - b).join(",")
-
-  useEffect(() => {
-    if (channelIDs.length === 0) {
-      setData(null)
-      setLoading(false)
-      return
-    }
-    let cancelled = false
-    setLoading(true)
-    Promise.all(
-      channelIDs.map((id) =>
-        fetchShared<RateSnapshot[]>(
-          `/channels/${id}/rates`,
-          cacheKey(`/channels/${id}/rates`, refreshTick, bump),
-        ),
-      ),
-    )
-      .then((results) => {
-        if (cancelled) return
-        setData(results.flat())
-      })
-      .catch(() => {
-        if (!cancelled) setData(null)
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-    // channelIDs 是数组引用，用排序后的 key 字符串做依赖避免每次渲染都触发
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, refreshTick, bump])
-
-  return { data, loading, refetch: () => setBump((b) => b + 1) }
+  const { data, loading, refetch } = useQuery(channelKey(channelIDs) || null, loadRates)
+  return { data, loading, refetch }
 }
 
 export function useRateGroups(scope: RateScope = "all") {
