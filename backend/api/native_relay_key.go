@@ -69,6 +69,14 @@ func registerNativeRelayKey(g *gin.RouterGroup, d *Deps) {
 			reveal = d.ChannelSvc.RevealAPIKey
 		}
 		result, err := local.ApplyNativeRelayKey(c.Request.Context(), actor, body, recovery, reveal)
+		if recovery && errors.Is(err, downstream.ErrRelayKeyReceiptNotFound) {
+			c.JSON(http.StatusConflict, gin.H{"code": "RELAY_KEY_RECEIPT_NOT_FOUND", "error": downstream.ErrRelayKeyReceiptNotFound.Error()})
+			return
+		}
+		if !recovery && errors.Is(err, downstream.ErrRelayKeyNotRegistered) {
+			c.JSON(http.StatusConflict, gin.H{"code": "RELAY_KEY_COMMAND_NOT_REGISTERED", "error": "替换命令未登记，请重新读取候选后再确认"})
+			return
+		}
 		if err != nil {
 			fail(c, http.StatusConflict, errors.New("操作未确认；请保留原命令并恢复结果，候选或配置变化时需重新读取"))
 			return

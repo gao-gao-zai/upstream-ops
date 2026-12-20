@@ -962,11 +962,16 @@ func exerciseNativeRelayKey(t *testing.T, db *gorm.DB, cipher *crypto.Cipher, do
 	command.Reason = "replace for maintenance"
 	body, err := json.Marshal(command)
 	require.NoError(t, err)
+	_, err = service.ApplyNativeRelayKey(ctx, "newapi:1", body, true, reveal)
+	require.ErrorIs(t, err, ErrRelayKeyReceiptNotFound)
+	require.Zero(t, reader.applyCalls)
+	require.Zero(t, reveals)
 	changed := command
 	changed.TargetDigest = strings.Repeat("d", 64)
 	badBody, _ := json.Marshal(changed)
 	_, err = service.ApplyNativeRelayKey(ctx, "newapi:1", badBody, false, reveal)
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRelayKeyNotRegistered)
 	require.Zero(t, reveals, "invalid confirmation cannot reveal a supplier key")
 	changed = command
 	changed.ExpiresAt = time.Now().Add(-time.Minute)
@@ -997,6 +1002,7 @@ func exerciseNativeRelayKey(t *testing.T, db *gorm.DB, cipher *crypto.Cipher, do
 		return key, nil
 	})
 	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRelayKeyNotRegistered)
 	require.Equal(t, 1, reveals)
 	require.Equal(t, 1, reader.applyCalls)
 	pending, err := service.NativeRelayKeyChoices(ctx, 10, "newapi:1")
@@ -1009,6 +1015,7 @@ func exerciseNativeRelayKey(t *testing.T, db *gorm.DB, cipher *crypto.Cipher, do
 	require.Empty(t, other.PendingBody)
 	_, err = service.ApplyNativeRelayKey(ctx, "newapi:1", body, false, reveal)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRelayKeyNotRegistered)
 	require.Equal(t, 1, reveals, "pending commands cannot re-fetch credentials")
 	_, err = service.ApplyNativeRelayKey(ctx, "newapi:2", body, true, reveal)
 	require.Error(t, err)
@@ -1055,6 +1062,7 @@ func exerciseNativeRelayKey(t *testing.T, db *gorm.DB, cipher *crypto.Cipher, do
 		return "", errors.New("synthetic supplier unavailable")
 	})
 	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrRelayKeyNotRegistered)
 	result, err = service.ApplyNativeRelayKey(ctx, "newapi:1", body, true, reveal)
 	require.NoError(t, err)
 	require.False(t, result.Committed)

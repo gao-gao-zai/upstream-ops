@@ -213,6 +213,22 @@ func (s *Service) ValidateNativeRelayKey(ctx context.Context, actor string, body
 	return command, errors.New("渠道、候选或原命令已变化，请恢复原命令或重新读取")
 }
 
+// ErrRelayKeyNotRegistered is only safe to report before supplier access and
+// after an independent read confirms that this exact command has no receipt.
+var ErrRelayKeyNotRegistered = errors.New("替换命令未登记")
+
+// ErrRelayKeyReceiptNotFound describes only the current read. An earlier
+// submission may still be in flight, so recovery must not resubmit it.
+var ErrRelayKeyReceiptNotFound = errors.New("暂未查到原命令记录，请稍后重试恢复")
+
+func (s *Service) relayKeyReservationError(ctx context.Context, actor string, body []byte, command nativedata.RelayKeyCommand, cause error) error {
+	saved, err := s.nativeKeys.RelayKeyReceipt(ctx, s.nativeID, actor, string(body), command)
+	if err != nil || saved != nil {
+		return cause
+	}
+	return errors.Join(ErrRelayKeyNotRegistered, cause)
+}
+
 func (s *Service) ApplyNativeRelayKey(ctx context.Context, actor string, body []byte, recover bool, reveal func(context.Context, uint, int64) (string, error)) (*nativedata.RelayKeyResult, error) {
 	if !s.RelayKeyControlsReady() {
 		return nil, ErrNativeWriteNotReady
@@ -230,7 +246,7 @@ func (s *Service) ApplyNativeRelayKey(ctx context.Context, actor string, body []
 	}
 	if recover {
 		if saved == nil {
-			return nil, errors.New("原命令记录不存在，不能恢复")
+			return nil, ErrRelayKeyReceiptNotFound
 		}
 		// Recovery always consults the host, even for a completed journal. This
 		// refreshes verification/cache status without replaying supplier actions.
@@ -247,14 +263,14 @@ func (s *Service) ApplyNativeRelayKey(ctx context.Context, actor string, body []
 		return nil, errors.New("原命令已保留，请恢复结果，不能重复执行")
 	}
 	if reveal == nil {
-		return nil, errors.New("上游密钥服务不可用")
+		return nil, s.relayKeyReservationError(ctx, actor, body, command, errors.New("上游密钥服务不可用"))
 	}
 	command, err = s.ValidateNativeRelayKey(ctx, actor, body)
 	if err != nil {
-		return nil, err
+		return nil, s.relayKeyReservationError(ctx, actor, body, command, err)
 	}
 	if err := s.nativeKeys.ReserveRelayKey(ctx, s.nativeID, actor, string(body), command); err != nil {
-		return nil, err
+		return nil, s.relayKeyReservationError(ctx, actor, body, command, err)
 	}
 	key, err := reveal(ctx, command.UpstreamChannelID, command.UpstreamKeyID)
 	if err != nil {

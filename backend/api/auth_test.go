@@ -326,6 +326,7 @@ type nativeScopedDownstreamFixture struct {
 	items            []downstream.RemoteChannel
 	associationCalls int
 	keyControlCalls  int
+	keyControlErr    error
 }
 
 func (f *nativeScopedDownstreamFixture) RelayKeyControlsReady() bool { return true }
@@ -338,7 +339,7 @@ func (f *nativeScopedDownstreamFixture) ApplyNativeRelayKey(_ context.Context, _
 	if recovery && reveal != nil {
 		return nil, errors.New("recovery must not receive supplier access")
 	}
-	return &nativedata.RelayKeyResult{CommandID: "synthetic-command"}, nil
+	return &nativedata.RelayKeyResult{CommandID: "synthetic-command"}, f.keyControlErr
 }
 
 func (f *nativeScopedDownstreamFixture) NativeAssociationChoices(context.Context, int64) (*downstream.NativeAssociationView, error) {
@@ -414,7 +415,24 @@ func TestNativeAssociationAuthorization(t *testing.T) {
 		require.Equal(t, 200, request("POST", path, true).Code)
 		require.Equal(t, 400, request("POST", path+"?force=true", true).Code)
 	}
-	require.Equal(t, 3, fixture.keyControlCalls)
+	fixture.keyControlErr = errors.Join(downstream.ErrRelayKeyNotRegistered, errors.New("private cause"))
+	notRegistered := request("POST", "/api/downstream/native-key-control", true)
+	require.Equal(t, http.StatusConflict, notRegistered.Code)
+	require.Contains(t, notRegistered.Body.String(), "RELAY_KEY_COMMAND_NOT_REGISTERED")
+	require.NotContains(t, notRegistered.Body.String(), "private cause")
+	recovery := request("POST", "/api/downstream/native-key-recover", true)
+	require.Equal(t, http.StatusConflict, recovery.Code)
+	require.NotContains(t, recovery.Body.String(), "RELAY_KEY_COMMAND_NOT_REGISTERED")
+	fixture.keyControlErr = downstream.ErrRelayKeyReceiptNotFound
+	missing := request("POST", "/api/downstream/native-key-recover", true)
+	require.Equal(t, http.StatusConflict, missing.Code)
+	require.Contains(t, missing.Body.String(), "RELAY_KEY_RECEIPT_NOT_FOUND")
+	require.NotContains(t, missing.Body.String(), "RELAY_KEY_COMMAND_NOT_REGISTERED")
+	fixture.keyControlErr = errors.New("unknown outcome")
+	unknown := request("POST", "/api/downstream/native-key-control", true)
+	require.Equal(t, http.StatusConflict, unknown.Code)
+	require.NotContains(t, unknown.Body.String(), "RELAY_KEY_COMMAND_NOT_REGISTERED")
+	require.Equal(t, 7, fixture.keyControlCalls)
 	for _, permission := range []string{authz.PermBindingsManage, authz.PermChannelsCredentialsRead, authz.PermChannelsCredentialsWrite} {
 		authorization.Permissions = []string{permission}
 		require.Equal(t, 403, request("GET", keyPath, false).Code)
@@ -427,7 +445,7 @@ func TestNativeAssociationAuthorization(t *testing.T) {
 	authorization.Scope = nativeauth.ChannelScope{AllChannels: true}
 	authorization.NewAPIChannelRead = false
 	require.Equal(t, 403, request("GET", keyPath, false).Code)
-	require.Equal(t, 3, fixture.keyControlCalls, "denied calls never reveal or replace credentials")
+	require.Equal(t, 7, fixture.keyControlCalls, "denied calls never reveal or replace credentials")
 }
 
 type nativeKeyImpactFixture struct {

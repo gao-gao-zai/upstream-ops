@@ -207,6 +207,7 @@ it.each([{refresh:false,kind:'single'},{refresh:true,kind:'single'},{refresh:fal
     fireEvent.click(within(confirmation).getByRole('button',{name:'安全验证并替换'}))
     expect(await screen.findByText('响应丢失')).toBeVisible()
   }
+  expect(await screen.findByText(/服务端已登记原命令/)).toBeVisible()
   const recover=await screen.findByRole('button',{name:'验证并恢复结果'})
   await waitFor(()=>expect(recover).not.toBeDisabled())
   expect(screen.getByLabelText('替换原因')).toBeDisabled()
@@ -218,6 +219,160 @@ it.each([{refresh:false,kind:'single'},{refresh:true,kind:'single'},{refresh:fal
   expect(writes.at(-1)?.proof).toBe(`relay-proof-${refresh?1:2}`)
   expect(body).not.toContain('material')
   expect(body).not.toContain('"key":')
+})
+
+const relayCandidate = {
+  account_name: '候选供应商', key_name: '替换记录', group_name: 'default', ratio: 1.5,
+  command: { command_id: 'candidate-command', channel_id: 7, candidate_id: 9, reason: '' },
+}
+
+async function confirmRelayReplacement() {
+  const choice = await screen.findByRole('combobox', { name: '选择替换 Key' })
+  await waitFor(() => expect(choice).toBeEnabled())
+  fireEvent.click(choice)
+  fireEvent.click(await screen.findByRole('option', { name: /候选供应商/ }))
+  fireEvent.change(screen.getByLabelText('替换原因'), { target: { value: '轮换维护' } })
+  fireEvent.click(screen.getByRole('button', { name: '验证并替换 Key' }))
+  fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '安全验证并替换' }))
+}
+
+it.each(['not-registered', 'verification-cancelled'] as const)('offers no relay recovery when submission never registered: %s', async mode => {
+  setNativeAuth(true)
+  let reads = 0
+  const writes = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, options: RequestInit = {}) => {
+    if (!options.method || options.method === 'GET') {
+      const pending = ++reads > 1
+      return response(200, { data: { choices: pending ? [] : [relayCandidate], pending, reason: pending ? '须由原操作人恢复' : undefined } })
+    }
+    if (!new Headers(options.headers).has('X-Security-Proof')) {
+      return response(403, { code: 'SECURITY_PROOF_REQUIRED', operation: { ...operation, method: 'POST', path: '/api/downstream/native-key-control' } })
+    }
+    writes()
+    return response(409, { code: 'RELAY_KEY_COMMAND_NOT_REGISTERED', error: '候选或配置已变化' })
+  }))
+  vi.spyOn(window.parent, 'postMessage').mockImplementation(message => {
+    if (message.kind === 'upstreamops.verify') window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin, source: window.parent,
+      data: { kind: 'upstreamops.verify.result', requestId: message.requestId, proof: mode === 'verification-cancelled' ? null : 'relay-proof' },
+    }))
+  })
+
+  render(<NativeRelayKeyControl channel={{ id: 7, name: '当前渠道' } as never} onClose={vi.fn()} onUpdated={vi.fn()} />)
+  await confirmRelayReplacement()
+  expect(await screen.findByText(mode === 'verification-cancelled' ? '安全验证未完成，替换命令未提交。' : '替换命令未登记。请重新读取候选后再提交。')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '验证并恢复结果' })).not.toBeInTheDocument()
+  expect(screen.queryByText(/服务端已登记原命令/)).not.toBeInTheDocument()
+  expect(writes).toHaveBeenCalledTimes(mode === 'verification-cancelled' ? 0 : 1)
+  const replace = screen.getByRole('button', { name: '验证并替换 Key' })
+  if (mode === 'verification-cancelled') {
+    await waitFor(() => expect(replace).toBeEnabled())
+  } else {
+    expect(replace).toBeDisabled()
+    const reload = screen.getByRole('button', { name: '重新读取候选' })
+    await waitFor(() => expect(reload).toBeEnabled())
+    fireEvent.click(reload)
+    expect(await screen.findByText('须由原操作人恢复')).toBeVisible()
+    expect(replace).toBeDisabled()
+    expect(screen.getByRole('button', { name: '在 NewAPI 编辑凭据' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '验证并恢复结果' })).not.toBeInTheDocument()
+  }
+})
+
+it.each(['completed', 'different-command', 'read-denied'] as const)('retains exact relay recovery bytes after a lost response: %s', async mode => {
+  setNativeAuth(true)
+  let reads = 0
+  let proofs = 0
+  const writes: { path: string; body: unknown; proof: string }[] = []
+  const originalBody = JSON.stringify({ ...relayCandidate.command, reason: '轮换维护' })
+  const otherBody = JSON.stringify({ ...relayCandidate.command, command_id: 'different-command', reason: '另一个命令' })
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, options: RequestInit = {}) => {
+    const path = String(input)
+    if (!options.method || options.method === 'GET') {
+      if (++reads === 1 || mode === 'completed') return response(200, { data: { choices: [relayCandidate], pending: false } })
+      if (mode === 'read-denied') return response(403, { error: '当前无法读取候选' })
+      return response(200, { data: { choices: [], pending: true, pending_body: otherBody } })
+    }
+    const recovery = path.endsWith('/native-key-recover')
+    const proof = new Headers(options.headers).get('X-Security-Proof')
+    if (!proof) {
+      return response(403, { code: 'SECURITY_PROOF_REQUIRED', operation: { ...operation, method: 'POST', path: `/api/downstream/native-key-${recovery ? 'recover' : 'control'}` } })
+    }
+    writes.push({ path, body: options.body, proof })
+    if (!recovery) throw new TypeError('连接在收到回执前中断')
+    return response(200, { data: { command_id: relayCandidate.command.command_id, committed: true, verified: true, cache_synced: true } })
+  }))
+  vi.spyOn(window.parent, 'postMessage').mockImplementation(message => {
+    if (message.kind === 'upstreamops.verify') window.dispatchEvent(new MessageEvent('message', {
+      origin: window.location.origin, source: window.parent,
+      data: { kind: 'upstreamops.verify.result', requestId: message.requestId, proof: `relay-proof-${++proofs}` },
+    }))
+  })
+
+  const closed = vi.fn()
+  render(<NativeRelayKeyControl channel={{ id: 7, name: '当前渠道' } as never} onClose={closed} onUpdated={vi.fn()} />)
+  await confirmRelayReplacement()
+  expect(await screen.findByText(/登记状态尚未确认/)).toBeVisible()
+  const reload = screen.getByRole('button', { name: '重新读取候选' })
+  await waitFor(() => expect(reload).toBeEnabled())
+  expect(reads).toBe(2)
+  fireEvent.click(reload)
+  const recover = screen.getByRole('button', { name: '验证并恢复结果' })
+  await waitFor(() => expect(recover).toBeEnabled())
+  expect(reads).toBe(3)
+  expect(screen.getByLabelText('替换原因')).toHaveValue('轮换维护')
+  expect(screen.queryByRole('button', { name: '验证并替换 Key' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '在 NewAPI 编辑凭据' })).toBeDisabled()
+  fireEvent.click(recover)
+  await waitFor(() => expect(closed).toHaveBeenCalledTimes(1))
+  expect(writes).toEqual([
+    { path: expect.stringMatching(/native-key-control$/), body: originalBody, proof: 'relay-proof-1' },
+    { path: expect.stringMatching(/native-key-recover$/), body: originalBody, proof: 'relay-proof-2' },
+  ])
+})
+
+it('keeps relay recovery retryable when the receipt is missing and confirms before abandoning local recovery', async () => {
+  setNativeAuth(true)
+  let reads = 0
+  const writes: { path: string; body: unknown }[] = []
+  const originalBody = JSON.stringify({ ...relayCandidate.command, reason: '原替换命令' })
+  const otherBody = JSON.stringify({ ...relayCandidate.command, command_id: 'another-command', reason: '当前待处理命令' })
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, options: RequestInit = {}) => {
+    if (!options.method || options.method === 'GET') {
+      return response(200, { data: { choices: [], pending: true, pending_body: ++reads === 1 ? originalBody : otherBody } })
+    }
+    writes.push({ path: String(input), body: options.body })
+    return response(409, { code: 'RELAY_KEY_RECEIPT_NOT_FOUND', error: '找不到原命令' })
+  }))
+
+  render(<NativeRelayKeyControl channel={{ id: 7, name: '当前渠道' } as never} onClose={vi.fn()} onUpdated={vi.fn()} />)
+  const recover = await screen.findByRole('button', { name: '验证并恢复结果' })
+  await waitFor(() => expect(recover).toBeEnabled())
+  fireEvent.click(recover)
+  expect(await screen.findByText(/命令仍可能在处理中/)).toBeVisible()
+  await waitFor(() => expect(recover).toBeEnabled())
+  fireEvent.click(recover)
+  const discard = await screen.findByRole('button', { name: '放弃本地恢复并重新读取' })
+  await waitFor(() => expect(discard).toBeEnabled())
+  expect(writes).toEqual([
+    { path: expect.stringMatching(/native-key-recover$/), body: originalBody },
+    { path: expect.stringMatching(/native-key-recover$/), body: originalBody },
+  ])
+
+  fireEvent.click(discard)
+  const confirmation = await screen.findByRole('alertdialog')
+  expect(within(confirmation).getByText(/无法撤销仍在处理的替换命令/)).toBeVisible()
+  fireEvent.click(within(confirmation).getByRole('button', { name: '取消' }))
+  await waitFor(() => expect(discard).toBeEnabled())
+  expect(reads).toBe(1)
+  expect(screen.getByLabelText('替换原因')).toHaveValue('原替换命令')
+
+  fireEvent.click(discard)
+  fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '放弃并重新读取' }))
+  await waitFor(() => expect(screen.getByLabelText('替换原因')).toHaveValue('当前待处理命令'))
+  expect(reads).toBe(2)
+  expect(writes).toHaveLength(2)
+  expect(screen.queryByRole('button', { name: '放弃本地恢复并重新读取' })).not.toBeInTheDocument()
 })
 
 it.each(['empty','denied','other-actor'])('disables relay key replacement without an actionable preview: %s',async(mode)=>{
@@ -240,6 +395,10 @@ it.each(['cancelled','changed','cache-pending'])('keeps relay key receipts visib
   await waitFor(()=>expect(recover).not.toBeDisabled())
   fireEvent.click(recover)
   expect(await screen.findByText(mode==='cancelled'?/原命令未执行，已安全取消/:/替换已提交，当前配置或缓存尚未核对/)).toBeVisible()
+  if (mode === 'cancelled') {
+    expect(screen.queryByRole('button', { name: '验证并恢复结果' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '验证并替换 Key' })).toBeDisabled()
+  }
   expect(closed).not.toHaveBeenCalled()
 })
 

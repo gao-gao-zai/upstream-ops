@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/nativedata"
+	gosqlite "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type NativeRelayKeyJournal struct {
@@ -155,7 +157,7 @@ func (r *NativeKeys) PendingRelayKey(ctx context.Context, downstreamID uint, cha
 // The parent row serializes reservations across workers and actors. Reserve
 // before revealing a supplier key: a crash must lead to recovery, not a retry.
 func (r *NativeKeys) ReserveRelayKey(ctx context.Context, downstreamID uint, actor, body string, command nativedata.RelayKeyCommand) error {
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return relayKeyTransaction(ctx, r.db, func(tx *gorm.DB) error {
 		query := tx
 		if tx.Dialector.Name() != "sqlite" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -234,7 +236,7 @@ func (r *NativeKeys) ReserveRelayKey(ctx context.Context, downstreamID uint, act
 			return err
 		}
 		now := time.Now().UTC()
-		return SaveExternalAPIIdempotency(tx, &ExternalAPIIdempotencyRecord{ClientID: 0, Key: "native-relay-key:" + actor + ":" + command.CommandID, Method: "POST", Path: fmt.Sprintf("native-relay-key/%d/%d", downstreamID, command.ChannelID), BodyHash: externalAPIIdempotencyKeyHash(body), Status: 202, ResponseBody: string(raw), CreatedAt: now, ExpiresAt: now.Add(7 * 24 * time.Hour)})
+		return relayKeyWrite(SaveExternalAPIIdempotency(tx, &ExternalAPIIdempotencyRecord{ClientID: 0, Key: "native-relay-key:" + actor + ":" + command.CommandID, Method: "POST", Path: fmt.Sprintf("native-relay-key/%d/%d", downstreamID, command.ChannelID), BodyHash: externalAPIIdempotencyKeyHash(body), Status: 202, ResponseBody: string(raw), CreatedAt: now, ExpiresAt: now.Add(7 * 24 * time.Hour)}))
 	})
 }
 
@@ -242,7 +244,7 @@ func (r *NativeKeys) FinishRelayKey(ctx context.Context, downstreamID uint, acto
 	if result == nil || result.CommandID != command.CommandID {
 		return errors.New("回执不匹配原命令")
 	}
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return relayKeyTransaction(ctx, r.db, func(tx *gorm.DB) error {
 		query := tx
 		if tx.Dialector.Name() != "sqlite" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -285,7 +287,7 @@ func (r *NativeKeys) FinishRelayKey(ctx context.Context, downstreamID uint, acto
 			}
 			saved.Binding.DownstreamGroups = saved.BindingGroups
 			if err := tx.Save(saved.Binding).Error; err != nil {
-				return err
+				return relayKeyWrite(err)
 			}
 		}
 		saved.Result = result
@@ -295,7 +297,7 @@ func (r *NativeKeys) FinishRelayKey(ctx context.Context, downstreamID uint, acto
 		}
 		updated := tx.Model(&ExternalAPIIdempotencyRecord{}).Where("client_id = ? AND key_hash = ? AND status = ?", 0, externalAPIIdempotencyKeyHash("native-relay-key:"+actor+":"+command.CommandID), 202).Updates(map[string]any{"status": 200, "response_body": string(raw)})
 		if updated.Error != nil {
-			return updated.Error
+			return relayKeyWrite(updated.Error)
 		}
 		if updated.RowsAffected != 1 {
 			return errors.New("原命令记录已变化")
@@ -308,6 +310,78 @@ func (r *NativeKeys) FinishRelayKey(ctx context.Context, downstreamID uint, acto
 		if result.Committed {
 			outcome = "committed"
 		}
-		return tx.Create(&AuthAuditLog{ActorUsername: actor, Action: "native.relay_key.replace", TargetType: "downstream_channel", TargetID: fmt.Sprint(command.ChannelID), Result: outcome, DetailJSON: string(detail), CreatedAt: time.Now().UTC()}).Error
+		return relayKeyWrite(tx.Create(&AuthAuditLog{ActorUsername: actor, Action: "native.relay_key.replace", TargetType: "downstream_channel", TargetID: fmt.Sprint(command.ChannelID), Result: outcome, DetailJSON: string(detail), CreatedAt: time.Now().UTC()}).Error)
 	})
+}
+
+type relayKeyWriteBusy struct{ error }
+
+func relayKeyWrite(err error) error {
+	var busy *gosqlite.Error
+	if errors.As(err, &busy) && (busy.Code() == sqlite3.SQLITE_BUSY || busy.Code() == sqlite3.SQLITE_BUSY_SNAPSHOT) {
+		return relayKeyWriteBusy{err}
+	}
+	return err
+}
+
+func relayKeyTransaction(ctx context.Context, db *gorm.DB, operation func(*gorm.DB) error) error {
+	db = db.WithContext(ctx)
+	_, nested := db.Statement.ConnPool.(gorm.TxCommitter)
+	if nested || db.Dialector.Name() != "sqlite" {
+		err := db.Transaction(operation)
+		if busy, ok := err.(relayKeyWriteBusy); ok {
+			return busy.error
+		}
+		return err
+	}
+
+	// A WAL commit can invalidate our read snapshot before the first write.
+	// Retry only after a write reports busy and rollback succeeds. Every
+	// attempt rechecks the receipt, eligibility and current state.
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err, rollbackErr := relayKeySQLiteTransaction(db, operation)
+		busy, retryable := err.(relayKeyWriteBusy)
+		if retryable {
+			err = busy.error
+			// database/sql may already have rolled back on cancellation.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		if rollbackErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback relay key transaction: %w", rollbackErr))
+		}
+		if !retryable || attempt >= 3 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond << attempt):
+		}
+	}
+}
+
+func relayKeySQLiteTransaction(db *gorm.DB, operation func(*gorm.DB) error) (error, error) {
+	tx := db.Begin()
+	if tx.Error != nil {
+		return tx.Error, nil
+	}
+	settled := false
+	defer func() {
+		if !settled {
+			tx.Rollback()
+		}
+	}()
+	if err := operation(tx); err != nil {
+		rollbackErr := tx.Rollback().Error
+		settled = true
+		return err, rollbackErr
+	}
+	err := tx.Commit().Error
+	settled = err == nil
+	return err, nil
 }
