@@ -35,6 +35,7 @@ export function rechargeLocales(): Plugin {
         'components/monitor/channel-recharge-dialog.tsx',
         'app/health-page.tsx',
         'components/health/health-settings-sheet.tsx',
+        'components/health/health-threshold-editor.tsx',
         'app/downstream-page.tsx',
         'components/auth/native-automation-warning.tsx',
         'app/strategy-page.tsx',
