@@ -44,3 +44,35 @@ it('retries failures without retaining a rejected promise or caching an error', 
   await expect(fetch('/summary', 'tick:1')).resolves.toBe('ok')
   expect(load).toHaveBeenCalledTimes(2)
 })
+
+it('forces a fresh read for one URL and publishes it to ordinary consumers of that tick', async () => {
+  const load = vi.fn().mockResolvedValueOnce('first').mockResolvedValueOnce('other').mockResolvedValueOnce('fresh')
+  const fetch = createSharedQueryFetcher(<T>() => load() as Promise<T>)
+  expect(await fetch('/summary', 0)).toBe('first')
+  expect(await fetch('/other', 0)).toBe('other')
+  expect(await fetch('/summary', 0, true)).toBe('fresh')
+  expect(await fetch('/summary', 0)).toBe('fresh')
+  expect(await fetch('/other', 0)).toBe('other')
+  expect(load).toHaveBeenCalledTimes(3)
+  expect(vi.getTimerCount()).toBe(2)
+})
+
+it('redirects waiters to the newest request and ignores late responses and errors', async () => {
+  const pending: Array<{ resolve: (data: string) => void; reject: (error: Error) => void }> = []
+  const fetch = createSharedQueryFetcher(<T>() =>
+    new Promise<string>((resolve, reject) => pending.push({ resolve, reject })) as Promise<T>
+  )
+  const first = fetch('/summary', 1)
+  const second = fetch('/summary', 1, true)
+  const third = fetch('/summary', 1, true)
+  pending[1].reject(new Error('old failure'))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch('/summary', 1)).toBe(third)
+  pending[2].resolve('latest')
+  expect(await Promise.all([first, second, third])).toEqual(['latest', 'latest', 'latest'])
+  pending[0].resolve('old')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(await fetch('/summary', 1)).toBe('latest')
+  expect(vi.getTimerCount()).toBe(1)
+  expect(pending).toHaveLength(3)
+})
