@@ -12,7 +12,6 @@ import {
   RotateCcw,
   ShieldAlert,
   Trash2,
-  X,
 } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -43,7 +42,7 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from '@/components/ui/empty'
-import { Field, FieldError, FieldLabel } from '@/components/ui/field'
+import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -78,14 +77,19 @@ import type {
   HealthSettings,
   HealthState,
   HealthTarget,
-  HealthTargetOverrides,
-  HealthThresholdPolicy,
   HealthThresholdPreview,
 } from '@/lib/api-types'
 import { decimal } from '@/lib/format'
 import { stateClass, stateText } from '@/lib/health-state'
 import { rechargeI18n } from '@/lib/i18n'
 
+import {
+  cloneThresholds,
+  createHealthSettingsDraft,
+  healthSettingsSnapshot,
+  type HealthSettingsSnapshot,
+} from './health-settings-draft'
+import { NumberField, ThresholdEditor } from './health-threshold-editor'
 import { StateBadge } from './state-badge'
 
 const strategyHealthyStateOptions: Array<{
@@ -111,443 +115,6 @@ function channelSelection(
   }
   if (targets.some((target) => selected.has(target.id))) return 'indeterminate'
   return false
-}
-
-function NumberField({
-  label,
-  value,
-  onChange,
-  step = '1',
-  min = '0',
-  max,
-  percentage = false,
-}: {
-  label: string
-  value: number
-  onChange: (value: number) => void
-  step?: string
-  min?: string
-  max?: string
-  percentage?: boolean
-}) {
-  const { t } = useTranslation(undefined, { i18n: rechargeI18n })
-  const id = useId()
-  const [invalid, setInvalid] = useState(false)
-  let display = ''
-  if (Number.isFinite(value)) {
-    display = String(percentage ? Number((value * 100).toFixed(6)) : value)
-  }
-  return (
-    <Field className='gap-1' data-invalid={invalid}>
-      <FieldLabel htmlFor={id} className='text-muted-foreground text-xs'>
-        {label}
-        {percentage ? ' (%)' : ''}
-      </FieldLabel>
-      <Input
-        id={id}
-        required
-        type='number'
-        min={percentage ? '0.01' : min}
-        max={percentage ? '100' : max}
-        step={percentage ? 'any' : step}
-        value={display}
-        onChange={(event) => {
-          setInvalid(!event.target.validity.valid)
-          onChange(
-            event.target.value === ''
-              ? Number.NaN
-              : Number(event.target.value) / (percentage ? 100 : 1)
-          )
-        }}
-        onBlur={(event) => setInvalid(!event.target.validity.valid)}
-        onInvalid={() => setInvalid(true)}
-        aria-invalid={invalid}
-        aria-describedby={invalid ? `${id}-error` : undefined}
-        className='h-8 text-xs tabular-nums'
-      />
-      {invalid ? (
-        <FieldError id={`${id}-error`}>
-          {t('Enter a number within the allowed range.')}
-        </FieldError>
-      ) : null}
-    </Field>
-  )
-}
-
-function cloneThresholds(value: HealthThresholdPolicy): HealthThresholdPolicy {
-  const observationFilter = value.observation_filter ?? {
-    ignored_status_codes: [400, 401, 403, 404, 422, 429],
-    ignore_client_cancelled: true,
-  }
-  return {
-    ...value,
-    observation_filter: {
-      ...observationFilter,
-      ignored_status_codes: [...observationFilter.ignored_status_codes],
-    },
-    unknown: { ...value.unknown },
-    open: { ...value.open },
-    degraded: { ...value.degraded },
-    half_open: { ...value.half_open },
-    healthy: { ...value.healthy },
-  }
-}
-
-type ThresholdSection =
-  | 'unknown'
-  | 'open'
-  | 'degraded'
-  | 'half_open'
-  | 'healthy'
-
-function StatusCodeFilterEditor({
-  value,
-  onChange,
-}: {
-  value: HealthThresholdPolicy
-  onChange: (value: HealthThresholdPolicy) => void
-}) {
-  const [draft, setDraft] = useState('')
-  const filter = value.observation_filter
-
-  function updateFilter(
-    patch: Partial<HealthThresholdPolicy['observation_filter']>
-  ) {
-    onChange({
-      ...value,
-      observation_filter: { ...filter, ...patch },
-    })
-  }
-
-  function addStatusCodes() {
-    const tokens = draft.split(/[\s,，]+/).filter(Boolean)
-    if (tokens.length === 0) return
-    const parsed = tokens.map((token) => Number(token))
-    const invalid = parsed.find(
-      (code) => !Number.isInteger(code) || code < 100 || code > 599
-    )
-    if (invalid != null) {
-      toast.error('状态码必须是 100 到 599 之间的整数')
-      return
-    }
-    const next = [...new Set([...filter.ignored_status_codes, ...parsed])].sort(
-      (left, right) => left - right
-    )
-    if (next.length > 64) {
-      toast.error('最多配置 64 个忽略状态码')
-      return
-    }
-    updateFilter({ ignored_status_codes: next })
-    setDraft('')
-  }
-
-  function removeStatusCode(code: number) {
-    updateFilter({
-      ignored_status_codes: filter.ignored_status_codes.filter(
-        (item) => item !== code
-      ),
-    })
-  }
-
-  return (
-    <div className='border-border border-t px-3 py-3'>
-      <p className='mb-2 text-xs font-medium'>错误过滤</p>
-      <div className='grid gap-4 lg:grid-cols-[minmax(0,1fr)_240px]'>
-        <div className='space-y-2'>
-          <Label className='text-muted-foreground text-[11px]'>
-            忽略的下游状态码
-          </Label>
-          <div className='flex gap-2'>
-            <Input
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onBlur={() => {
-                if (draft.trim()) addStatusCodes()
-              }}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  addStatusCodes()
-                }
-              }}
-              placeholder='400, 404, 429'
-              inputMode='numeric'
-              className='h-8 text-xs'
-            />
-            <Button
-              type='button'
-              variant='outline'
-              size='icon'
-              className='size-8 shrink-0'
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={addStatusCodes}
-              aria-label='添加状态码'
-              title='添加状态码'
-            >
-              <Plus className='size-4' />
-            </Button>
-          </div>
-          <div className='flex min-h-7 flex-wrap gap-1.5'>
-            {filter.ignored_status_codes.length > 0 ? (
-              filter.ignored_status_codes.map((code) => (
-                <Badge
-                  key={code}
-                  variant='outline'
-                  className='gap-1 font-mono text-[10px]'
-                >
-                  {code}
-                  <button
-                    type='button'
-                    onClick={() => removeStatusCode(code)}
-                    className='text-muted-foreground hover:text-foreground'
-                    aria-label={`移除状态码 ${code}`}
-                  >
-                    <X className='size-3' />
-                  </button>
-                </Badge>
-              ))
-            ) : (
-              <span className='text-muted-foreground text-[11px]'>
-                不忽略状态码
-              </span>
-            )}
-          </div>
-        </div>
-        <div className='border-border flex items-center justify-between gap-3 border-l-0 lg:border-l lg:pl-4'>
-          <Label className='text-xs font-medium'>忽略客户端取消</Label>
-          <Switch
-            checked={filter.ignore_client_cancelled}
-            onCheckedChange={(checked) =>
-              updateFilter({ ignore_client_cancelled: checked })
-            }
-            aria-label='忽略客户端取消'
-          />
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function ThresholdEditor({
-  value,
-  onChange,
-}: {
-  value: HealthThresholdPolicy
-  onChange: (value: HealthThresholdPolicy) => void
-}) {
-  function updateSection(
-    section: ThresholdSection,
-    patch: Record<string, number>
-  ) {
-    onChange({
-      ...value,
-      [section]: { ...value[section], ...patch },
-    })
-  }
-
-  return (
-    <div className='border-border border-y'>
-      <div className='grid gap-3 px-3 py-3 sm:grid-cols-2 lg:grid-cols-4'>
-        <NumberField
-          label='评估窗口（秒）'
-          value={value.evaluation_window_seconds}
-          min='30'
-          step='30'
-          onChange={(next) =>
-            onChange({ ...value, evaluation_window_seconds: next })
-          }
-        />
-      </div>
-      <StatusCodeFilterEditor value={value} onChange={onChange} />
-      <div className='border-border border-t px-3 py-3'>
-        <p className='mb-2 text-xs font-medium'>未知状态</p>
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <NumberField
-            label='样本过期（秒）'
-            value={value.unknown.stale_after_seconds}
-            onChange={(next) =>
-              updateSection('unknown', { stale_after_seconds: next })
-            }
-          />
-          <NumberField
-            label='最小有效样本'
-            value={value.unknown.minimum_samples}
-            min='1'
-            onChange={(next) =>
-              updateSection('unknown', { minimum_samples: next })
-            }
-          />
-        </div>
-      </div>
-      <div className='border-border border-t px-3 py-3'>
-        <p className='mb-2 text-xs font-medium'>故障状态</p>
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <NumberField
-            label='保守可用率 ≤'
-            value={value.open.availability_enter}
-            percentage
-            onChange={(next) =>
-              updateSection('open', { availability_enter: next })
-            }
-          />
-          <NumberField
-            label='统计最小样本'
-            value={value.open.minimum_samples}
-            min='1'
-            onChange={(next) =>
-              updateSection('open', { minimum_samples: next })
-            }
-          />
-          <NumberField
-            label='连续普通失败'
-            value={value.open.consecutive_failures}
-            min='1'
-            onChange={(next) =>
-              updateSection('open', { consecutive_failures: next })
-            }
-          />
-          <NumberField
-            label='连续鉴权失败'
-            value={value.open.consecutive_auth_failures}
-            min='1'
-            onChange={(next) =>
-              updateSection('open', { consecutive_auth_failures: next })
-            }
-          />
-          <NumberField
-            label='连续额度失败'
-            value={value.open.consecutive_quota_failures}
-            min='1'
-            onChange={(next) =>
-              updateSection('open', { consecutive_quota_failures: next })
-            }
-          />
-          <NumberField
-            label='持续命中（秒）'
-            value={value.open.enter_for_seconds}
-            onChange={(next) =>
-              updateSection('open', { enter_for_seconds: next })
-            }
-          />
-        </div>
-      </div>
-      <div className='border-border border-t px-3 py-3'>
-        <p className='mb-2 text-xs font-medium'>降级状态</p>
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <NumberField
-            label='可用率 ≤'
-            value={value.degraded.availability_enter}
-            percentage
-            onChange={(next) =>
-              updateSection('degraded', { availability_enter: next })
-            }
-          />
-          <NumberField
-            label='统计最小样本'
-            value={value.degraded.minimum_samples}
-            min='1'
-            onChange={(next) =>
-              updateSection('degraded', { minimum_samples: next })
-            }
-          />
-          <NumberField
-            label='最小失败数'
-            value={value.degraded.minimum_failures}
-            min='1'
-            onChange={(next) =>
-              updateSection('degraded', { minimum_failures: next })
-            }
-          />
-          <NumberField
-            label='TTFT P95 ≥（ms）'
-            value={value.degraded.ttft_enter_ms}
-            min='1'
-            onChange={(next) =>
-              updateSection('degraded', { ttft_enter_ms: next })
-            }
-          />
-          <NumberField
-            label='持续命中（秒）'
-            value={value.degraded.enter_for_seconds}
-            onChange={(next) =>
-              updateSection('degraded', { enter_for_seconds: next })
-            }
-          />
-        </div>
-      </div>
-      <div className='border-border border-t px-3 py-3'>
-        <p className='mb-2 text-xs font-medium'>恢复观察</p>
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <NumberField
-            label='故障冷却（秒）'
-            value={value.half_open.open_cooldown_seconds}
-            onChange={(next) =>
-              updateSection('half_open', { open_cooldown_seconds: next })
-            }
-          />
-          <NumberField
-            label='连续探测成功'
-            value={value.half_open.consecutive_probe_successes}
-            min='1'
-            onChange={(next) =>
-              updateSection('half_open', { consecutive_probe_successes: next })
-            }
-          />
-          <NumberField
-            label='观察时间（秒）'
-            value={value.half_open.observation_seconds}
-            min='1'
-            onChange={(next) =>
-              updateSection('half_open', { observation_seconds: next })
-            }
-          />
-          <NumberField
-            label='允许失败数'
-            value={value.half_open.maximum_failures}
-            onChange={(next) =>
-              updateSection('half_open', { maximum_failures: next })
-            }
-          />
-        </div>
-      </div>
-      <div className='border-border border-t px-3 py-3'>
-        <p className='mb-2 text-xs font-medium'>健康恢复</p>
-        <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-4'>
-          <NumberField
-            label='恢复可用率 ≥'
-            value={value.healthy.availability_recover}
-            percentage
-            onChange={(next) =>
-              updateSection('healthy', { availability_recover: next })
-            }
-          />
-          <NumberField
-            label='恢复 TTFT ≤（ms）'
-            value={value.healthy.ttft_recover_ms}
-            min='1'
-            onChange={(next) =>
-              updateSection('healthy', { ttft_recover_ms: next })
-            }
-          />
-          <NumberField
-            label='连续成功次数'
-            value={value.healthy.consecutive_successes}
-            min='1'
-            onChange={(next) =>
-              updateSection('healthy', { consecutive_successes: next })
-            }
-          />
-          <NumberField
-            label='稳定持续（秒）'
-            value={value.healthy.recover_for_seconds}
-            onChange={(next) =>
-              updateSection('healthy', { recover_for_seconds: next })
-            }
-          />
-        </div>
-      </div>
-    </div>
-  )
 }
 
 function targetHasOverride(target: HealthTarget) {
@@ -788,21 +355,6 @@ function targetUpstreamGroup(
   return null
 }
 
-function thresholdSettingsSignature(
-  defaults: HealthSettings['defaults'],
-  targets: HealthTarget[]
-) {
-  return JSON.stringify({
-    defaults: defaults.thresholds,
-    targets: targets
-      .filter((target) => !target.retired_at)
-      .map((target) => ({
-        id: target.id,
-        thresholds: target.threshold_overrides ?? null,
-      })),
-  })
-}
-
 function ProbeSourcesControl(props: {
   sources: HealthProbeSource[]
   error: string
@@ -904,9 +456,13 @@ export default function TargetSettingsSheet({
   const [defaults, setDefaults] = useState<HealthSettings['defaults'] | null>(
     null
   )
-  const [saving, setSaving] = useState(false)
-  const [previewing, setPreviewing] = useState(false)
-  const [preview, setPreview] = useState<HealthThresholdPreview | null>(null)
+  const [submitting, setSubmitting] = useState<'preview' | 'save' | null>(null)
+  const saving = submitting === 'save'
+  const previewing = submitting === 'preview'
+  const [lastPreview, setLastPreview] = useState<{
+    body: string
+    result: HealthThresholdPreview
+  } | null>(null)
   const [activeTab, setActiveTab] = useState('channels')
   const [expandedTargetID, setExpandedTargetID] = useState<number | null>(null)
   const [selectedTargetIDs, setSelectedTargetIDs] = useState<Set<number>>(
@@ -924,11 +480,11 @@ export default function TargetSettingsSheet({
   const [creatingDedicatedPlan, setCreatingDedicatedPlan] = useState(false)
   const [search, setSearch] = useState('')
   const [monitorFilter, setMonitorFilter] = useState('all')
-  const [initialSettings, setInitialSettings] = useState('')
+  const [initialSettings, setInitialSettings] =
+    useState<HealthSettingsSnapshot | null>(null)
   const [initialPlan, setInitialPlan] = useState('')
   const [initialDedicatedPlan, setInitialDedicatedPlan] = useState('')
   const [createdKeyNames, setCreatedKeyNames] = useState<string[]>([])
-  const [initialThresholds, setInitialThresholds] = useState('')
   const formRef = useRef<HTMLFormElement>(null)
   const policyTrigger = useRef<HTMLButtonElement | null>(null)
   const planTrigger = useRef<HTMLButtonElement | null>(null)
@@ -942,19 +498,8 @@ export default function TargetSettingsSheet({
 
   useEffect(() => {
     if (!settings || !open) return
-    const targets = settings.targets.map((target) => ({
-      ...target,
-      strategy_healthy_states: target.strategy_healthy_states ?? [],
-      probe_plan_id: target.probe_plan_id ?? null,
-      threshold_overrides: target.threshold_overrides
-        ? cloneThresholds(target.threshold_overrides)
-        : null,
-      effective_thresholds: cloneThresholds(target.effective_thresholds),
-    }))
-    const nextDefaults = {
-      ...settings.defaults,
-      thresholds: cloneThresholds(settings.defaults.thresholds),
-    }
+    const { defaults: nextDefaults, targets } =
+      createHealthSettingsDraft(settings)
     setDraft(targets)
     setPlans(settings.probe_plans ?? [])
     setProbeKeys(settings.probe_keys ?? [])
@@ -965,7 +510,7 @@ export default function TargetSettingsSheet({
     setProbeSources([])
     setProbeSourcesError('')
     setDefaults(nextDefaults)
-    setPreview(null)
+    setLastPreview(null)
     setActiveTab('channels')
     setExpandedTargetID(null)
     setSelectedTargetIDs(new Set())
@@ -977,18 +522,12 @@ export default function TargetSettingsSheet({
     setSearch('')
     setMonitorFilter('all')
     setCreatedKeyNames([])
-    setInitialSettings(JSON.stringify({ defaults: nextDefaults, targets }))
-    setInitialThresholds(thresholdSettingsSignature(nextDefaults, targets))
+    setInitialSettings(healthSettingsSnapshot(nextDefaults, targets))
   }, [settings, open])
-
-  const currentTargets = useMemo(
-    () => draft.filter((target) => !target.retired_at),
-    [draft]
-  )
 
   const filteredTargets = useMemo(() => {
     const query = search.trim().toLowerCase()
-    return currentTargets.filter((target) => {
+    return draft.filter((target) => {
       if (monitorFilter === 'enabled' && !target.enabled) return false
       if (monitorFilter === 'disabled' && target.enabled) return false
       if (monitorFilter === 'unassigned' && target.probe_plan_id) return false
@@ -1007,7 +546,7 @@ export default function TargetSettingsSheet({
         plan?.name.toLowerCase().includes(query)
       )
     })
-  }, [currentTargets, plans, search, monitorFilter])
+  }, [draft, plans, search, monitorFilter])
 
   useEffect(() => {
     const visible = new Set(filteredTargets.map((target) => target.id))
@@ -1041,7 +580,7 @@ export default function TargetSettingsSheet({
       if (key.upstream_key_id <= 0 || !['unused', 'in_use'].includes(key.state)) continue
       const value = `${key.upstream_channel_id}:${key.upstream_key_id}`
       if (options.has(value)) continue
-      const channel = currentTargets.find((target) => target.upstream_channel_id === key.upstream_channel_id)
+      const channel = draft.find((target) => target.upstream_channel_id === key.upstream_channel_id)
       options.set(value, {
         value,
         upstreamChannelID: key.upstream_channel_id,
@@ -1053,7 +592,7 @@ export default function TargetSettingsSheet({
         status: 'active',
       })
     }
-    for (const target of currentTargets) {
+    for (const target of draft) {
       if (!target.upstream_channel_id || !target.upstream_key_id) continue
       const value = `${target.upstream_channel_id}:${target.upstream_key_id}`
       if (options.has(value)) continue
@@ -1087,7 +626,7 @@ export default function TargetSettingsSheet({
       })
     }
     return [...options.values()]
-  }, [currentTargets, probeSources, plans, probeKeys])
+  }, [draft, probeSources, plans, probeKeys])
 
   const sourceChannels = useMemo(() => {
     const channels = new Map<number, string>()
@@ -1263,7 +802,7 @@ export default function TargetSettingsSheet({
 
   useEffect(() => {
     if (!dedicatedPlanDraft) return
-    const target = currentTargets.find(
+    const target = draft.find(
       (item) => item.id === dedicatedPlanDraft.targetID
     )
     if (
@@ -1295,7 +834,7 @@ export default function TargetSettingsSheet({
           : current
       )
     }
-  }, [dedicatedPlanDraft, currentTargets, probeSources])
+  }, [dedicatedPlanDraft, draft, probeSources])
 
   const dedicatedGroupReady =
     dedicatedPlanDraft != null &&
@@ -1312,16 +851,31 @@ export default function TargetSettingsSheet({
   const expandedTarget =
     draft.find((target) => target.id === expandedTargetID) ?? null
   const filteredSelection = channelSelection(filteredTargets, selectedTargetIDs)
-  const thresholdsChanged = defaults
-    ? thresholdSettingsSignature(defaults, draft) !== initialThresholds
-    : false
-  const dirty =
-    defaults != null &&
-    JSON.stringify({ defaults, targets: draft }) !== initialSettings
+  const snapshot = useMemo(
+    () => (settings && defaults ? healthSettingsSnapshot(defaults, draft) : null),
+    [settings, defaults, draft]
+  )
+  const thresholdsChanged =
+    snapshot != null && snapshot.thresholds !== initialSettings?.thresholds
+  const dirty = snapshot != null && snapshot.body !== initialSettings?.body
+  const preview =
+    lastPreview && lastPreview.body === snapshot?.body ? lastPreview.result : null
   const planDirty =
     planDraft != null && JSON.stringify(planDraft) !== initialPlan
   const busy =
-    saving || previewing || savingPlan || deletingPlan || creatingDedicatedPlan || reviewingKeyID != null
+    submitting != null ||
+    savingPlan ||
+    deletingPlan ||
+    creatingDedicatedPlan ||
+    reviewingKeyID != null
+  const canSubmitSettings =
+    settings != null &&
+    !loading &&
+    !busy &&
+    dirty &&
+    expandedTarget == null &&
+    planDraft == null &&
+    dedicatedPlanDraft == null
   const dedicatedReviewOnly = dedicatedCreation != null && probeKeys.some(
     (key) => key.operation_id === dedicatedCreation.operation_id && ['creating', 'review'].includes(key.state)
   )
@@ -1463,110 +1017,19 @@ export default function TargetSettingsSheet({
     )
   }
 
-  function updateDefault(key: keyof HealthSettings['defaults'], value: number) {
+  function updateDefault<K extends keyof HealthSettings['defaults']>(
+    key: K,
+    value: HealthSettings['defaults'][K]
+  ) {
     setDefaults((current) => (current ? { ...current, [key]: value } : current))
   }
 
-  function updateDefaultThresholds(value: HealthThresholdPolicy) {
-    setPreview(null)
-    setDefaults((current) =>
-      current ? { ...current, thresholds: value } : current
-    )
-  }
-
-  function setOverride(id: number, enabled: boolean) {
-    setDraft((items) =>
-      items.map((target) => {
-        if (target.id !== id) return target
-        if (!enabled) {
-          return {
-            ...target,
-            stale_after_seconds_override: null,
-            availability_degraded_override: null,
-            availability_open_override: null,
-            ttft_degraded_ms_override: null,
-            threshold_overrides: null,
-            effective_thresholds: defaults
-              ? cloneThresholds(defaults.thresholds)
-              : target.effective_thresholds,
-          }
-        }
-        return {
-          ...target,
-          threshold_overrides: defaults
-            ? cloneThresholds(defaults.thresholds)
-            : cloneThresholds(target.effective_thresholds),
-          effective_thresholds: defaults
-            ? cloneThresholds(defaults.thresholds)
-            : cloneThresholds(target.effective_thresholds),
-        }
-      })
-    )
-  }
-
-  function updateOverride(
-    id: number,
-    field: keyof HealthTargetOverrides,
-    value: number
-  ) {
-    setDraft((items) =>
-      items.map((target) => {
-        if (target.id !== id) return target
-        switch (field) {
-          case 'backfill_delay_seconds':
-            return {
-              ...target,
-              backfill_delay_seconds: value,
-              backfill_delay_seconds_override: value,
-            }
-          case 'stale_after_seconds':
-            return {
-              ...target,
-              stale_after_seconds: value,
-              stale_after_seconds_override: value,
-            }
-          case 'availability_degraded':
-            return {
-              ...target,
-              availability_degraded: value,
-              availability_degraded_override: value,
-            }
-          case 'availability_open':
-            return {
-              ...target,
-              availability_open: value,
-              availability_open_override: value,
-            }
-          case 'ttft_degraded_ms':
-            return {
-              ...target,
-              ttft_degraded_ms: value,
-              ttft_degraded_ms_override: value,
-            }
-          case 'poll_interval_seconds':
-            return {
-              ...target,
-              poll_interval_seconds: value,
-              poll_interval_seconds_override: value,
-            }
-        }
-      })
-    )
-  }
-
-  function updateThresholdOverride(id: number, value: HealthThresholdPolicy) {
-    setPreview(null)
-    setDraft((items) =>
-      items.map((target) =>
-        target.id === id
-          ? {
-              ...target,
-              threshold_overrides: value,
-              effective_thresholds: value,
-            }
-          : target
-      )
-    )
+  function setOverride(target: HealthTarget, enabled: boolean) {
+    update(target.id, {
+      threshold_overrides: enabled
+        ? cloneThresholds(defaults?.thresholds ?? target.effective_thresholds)
+        : null,
+    })
   }
 
   function toggleFilteredSelection(checked: boolean) {
@@ -1774,49 +1237,17 @@ export default function TargetSettingsSheet({
     }
   }
 
-  function settingsPayload() {
-    if (!defaults) return null
-    return {
-      defaults,
-      channels: draft
-        .filter((target) => !target.retired_at)
-        .map((target) => ({
-          id: target.id,
-          enabled: target.enabled,
-          probe_plan_id: target.probe_plan_id ?? null,
-          auto_backfill_enabled: false,
-          backfill_model: '',
-          backfill_api_format: '',
-          backfill_probe_group: '',
-          strategy_healthy_states: target.strategy_healthy_states,
-          threshold_overrides: target.threshold_overrides ?? null,
-          overrides: {
-            backfill_delay_seconds:
-              target.backfill_delay_seconds_override ?? null,
-            stale_after_seconds: null,
-            availability_degraded: null,
-            availability_open: null,
-            ttft_degraded_ms: null,
-            poll_interval_seconds:
-              target.poll_interval_seconds_override ?? null,
-          },
-        })),
-    }
-  }
-
-  async function runPreview(showToast = true) {
-    const payload = settingsPayload()
-    if (!payload) return null
-    setPreviewing(true)
+  async function runPreview(body: string, showToast: boolean) {
+    setLastPreview(null)
     try {
       const result = await apiFetch<HealthThresholdPreview>(
         '/health/settings/preview',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body,
         }
       )
-      setPreview(result)
+      setLastPreview({ body, result })
       if (showToast) {
         const affected = result.changed + result.pending
         toast.success(
@@ -1833,40 +1264,22 @@ export default function TargetSettingsSheet({
           : t('Unable to preview health thresholds.')
       )
       return null
-    } finally {
-      setPreviewing(false)
     }
   }
 
-  async function save() {
-    if (
-      !defaults ||
-      busy ||
-      expandedTarget ||
-      planDraft ||
-      dedicatedPlanDraft ||
-      !dirty
-    ) {
-      return
-    }
+  async function submitSettings(action: 'preview' | 'save') {
+    if (!canSubmitSettings || !snapshot) return
     if (!formRef.current?.reportValidity()) return
-    // Inactive tabs are unmounted by Radix. Reject incomplete numbers there too.
-    let incomplete = false
-    JSON.stringify({ defaults, targets: draft }, (_key, value) => {
-      if (typeof value === 'number' && !Number.isFinite(value)) {
-        incomplete = true
-      }
-      return value
-    })
-    if (incomplete) {
+    const { body } = snapshot
+    if (body == null) {
       toast.error(t('Complete all numeric fields before saving.'))
       return
     }
-    setSaving(true)
+    setSubmitting(action)
     try {
-      if (thresholdsChanged) {
-        const result = await runPreview(false)
-        if (!result) return
+      if (action === 'preview' || thresholdsChanged) {
+        const result = await runPreview(body, action === 'preview')
+        if (!result || action === 'preview') return
         if (result.changed > 0 || result.pending > 0) {
           const accepted = await confirm({
             title: '确认应用健康阈值',
@@ -1876,19 +1289,14 @@ export default function TargetSettingsSheet({
           if (!accepted) return
         }
       }
-      const payload = settingsPayload()
-      if (!payload) return
-      await apiFetch('/health/settings', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      })
+      await apiFetch('/health/settings', { method: 'PUT', body })
       toast.success('健康监控配置已保存')
       onOpenChange(false)
       onSaved()
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '保存失败')
     } finally {
-      setSaving(false)
+      setSubmitting(null)
     }
   }
 
@@ -2129,7 +1537,7 @@ export default function TargetSettingsSheet({
           ref={formRef}
           onSubmit={(event) => {
             event.preventDefault()
-            void save()
+            void submitSettings('save')
           }}
           className='min-h-0 flex-1 overflow-y-auto px-4 py-4'
           id='health-settings-form'
@@ -2158,7 +1566,7 @@ export default function TargetSettingsSheet({
           ) : null}
           {settings ? (
             <fieldset
-              disabled={saving || previewing || deletingPlan}
+              disabled={submitting != null || deletingPlan}
               className='min-w-0'
             >
               <Tabs value={activeTab} onValueChange={setActiveTab}>
@@ -2174,12 +1582,12 @@ export default function TargetSettingsSheet({
                       <h3 className='text-sm font-medium'>渠道监控</h3>
                       <p className='text-muted-foreground mt-1 text-xs'>
                         {
-                          currentTargets.filter((target) => target.enabled)
+                          draft.filter((target) => target.enabled)
                             .length
                         }{' '}
                         个监控中，
                         {
-                          currentTargets.filter(
+                          draft.filter(
                             (target) => target.probe_plan_id
                           ).length
                         }{' '}
@@ -2921,7 +2329,9 @@ export default function TargetSettingsSheet({
                             </p>
                             <ThresholdEditor
                               value={defaults.thresholds}
-                              onChange={updateDefaultThresholds}
+                              onChange={(value) =>
+                                updateDefault('thresholds', value)
+                              }
                             />
                           </AccordionContent>
                         </AccordionItem>
@@ -3003,14 +2413,8 @@ export default function TargetSettingsSheet({
             <Button
               type='button'
               variant='outline'
-              onClick={() => void runPreview()}
-              disabled={
-                loading ||
-                saving ||
-                previewing ||
-                !defaults ||
-                draft.length === 0
-              }
+              onClick={() => void submitSettings('preview')}
+              disabled={!canSubmitSettings || draft.length === 0}
             >
               {previewing ? (
                 <Loader2 className='animate-spin' />
@@ -3023,15 +2427,7 @@ export default function TargetSettingsSheet({
           <Button
             type='submit'
             form='health-settings-form'
-            disabled={
-              loading ||
-              busy ||
-              !defaults ||
-              !dirty ||
-              expandedTarget != null ||
-              planDraft != null ||
-              dedicatedPlanDraft != null
-            }
+            disabled={!canSubmitSettings}
           >
             {saving ? <Loader2 className='animate-spin' /> : <CheckCircle2 />}
             {t('Save settings')}
@@ -3119,11 +2515,9 @@ export default function TargetSettingsSheet({
                         min='1'
                         value={expandedTarget.backfill_delay_seconds_override}
                         onChange={(value) =>
-                          updateOverride(
-                            expandedTarget.id,
-                            'backfill_delay_seconds',
-                            value
-                          )
+                          update(expandedTarget.id, {
+                            backfill_delay_seconds_override: value,
+                          })
                         }
                       />
                     ) : (
@@ -3159,11 +2553,9 @@ export default function TargetSettingsSheet({
                         step='5'
                         value={expandedTarget.poll_interval_seconds_override}
                         onChange={(value) =>
-                          updateOverride(
-                            expandedTarget.id,
-                            'poll_interval_seconds',
-                            value
-                          )
+                          update(expandedTarget.id, {
+                            poll_interval_seconds_override: value,
+                          })
                         }
                       />
                     ) : (
@@ -3186,7 +2578,7 @@ export default function TargetSettingsSheet({
                       aria-label={t('Override health thresholds')}
                       checked={expandedTarget.threshold_overrides != null}
                       onCheckedChange={(enabled) =>
-                        setOverride(expandedTarget.id, enabled)
+                        setOverride(expandedTarget, enabled)
                       }
                     />
                     <span>{t('Override health thresholds')}</span>
@@ -3195,19 +2587,16 @@ export default function TargetSettingsSheet({
                 {expandedTarget.threshold_overrides != null ? (
                   <div className='mt-4 space-y-4'>
                     <ThresholdEditor
-                      value={
-                        expandedTarget.threshold_overrides ??
-                        expandedTarget.effective_thresholds
-                      }
+                      value={expandedTarget.threshold_overrides}
                       onChange={(value) =>
-                        updateThresholdOverride(expandedTarget.id, value)
+                        update(expandedTarget.id, { threshold_overrides: value })
                       }
                     />
                     <Button
                       type='button'
                       variant='ghost'
                       size='sm'
-                      onClick={() => setOverride(expandedTarget.id, false)}
+                      onClick={() => setOverride(expandedTarget, false)}
                     >
                       <RotateCcw className='size-4' />
                       {t('Reset health thresholds only')}

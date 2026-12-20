@@ -168,6 +168,30 @@ async function openSettings() {
   return screen.getByRole('dialog', { name: '健康监控配置' })
 }
 
+function editOpenThreshold(sheet: HTMLElement, value: string) {
+  fireEvent.mouseDown(
+    within(sheet).getByRole('tab', { name: '高级策略', exact: true }),
+    {
+      button: 0,
+      ctrlKey: false,
+    }
+  )
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: 'Health state thresholds' })
+  )
+  fireEvent.change(within(sheet).getByLabelText('保守可用率 ≤ (%)'), {
+    target: { value },
+  })
+}
+
+function settingsWrites() {
+  return vi.mocked(apiFetch).mock.calls.filter(
+    ([path, options]) =>
+      path === '/health/settings/preview' ||
+      (path === '/health/settings' && options?.method === 'PUT')
+  )
+}
+
 it('opens settings without contacting providers and protects unsaved changes on Escape', async () => {
   const sheet = await openSettings()
   expect(
@@ -292,6 +316,7 @@ it('clears hidden selections when filtering and offers bulk monitoring controls'
       ([path, options]) =>
         path === '/health/settings' && options?.method === 'PUT'
     )
+  expect(settingsWrites()).toEqual([call])
   expect(JSON.parse(String(call?.[1]?.body)).channels).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ id: 1, enabled: true }),
@@ -338,6 +363,7 @@ it('resets threshold overrides without clearing an independently configured coll
       ([path, options]) =>
         path === '/health/settings' && options?.method === 'PUT'
     )
+  expect(settingsWrites()).toEqual([call])
   expect(JSON.parse(String(call?.[1]?.body)).channels[0]).toMatchObject({
     threshold_overrides: null,
     overrides: { poll_interval_seconds: 60, backfill_delay_seconds: null },
@@ -727,6 +753,136 @@ it('shows a newly created probe plan on its channel before opening the selector 
   ).toBeNull()
 })
 
+it('applies exactly the previewed settings after confirmation, excluding retired targets', async () => {
+  const fixture = structuredClone(settings)
+  fixture.targets[0].probe_plan_id = 1
+  fixture.targets[0].poll_interval_seconds_override = 60
+  fixture.targets[1].retired_at = '2026-01-01T00:00:00Z'
+  vi.mocked(apiFetch).mockResolvedValueOnce(fixture)
+  const sheet = await openSettings()
+  expect(within(sheet).queryByText('Channel 2')).not.toBeInTheDocument()
+  editOpenThreshold(sheet, '65.5')
+  vi.mocked(apiFetch).mockResolvedValueOnce({
+    changed: 1, pending: 0, open: 1, degraded: 0, unknown: 0, items: [],
+  })
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  const confirmation = await screen.findByRole('alertdialog', {
+    name: '确认应用健康阈值',
+  })
+  expect(settingsWrites()).toHaveLength(1)
+  const body = settingsWrites()[0][1]?.body
+  expect(settingsWrites()[0]).toEqual([
+    '/health/settings/preview',
+    { method: 'POST', body },
+  ])
+  const payload = JSON.parse(String(body))
+  expect(payload.defaults.thresholds.open.availability_enter).toBe(0.655)
+  expect(payload.channels).toEqual([
+    {
+      id: 1,
+      enabled: true,
+      probe_plan_id: 1,
+      auto_backfill_enabled: false,
+      backfill_model: '',
+      backfill_api_format: '',
+      backfill_probe_group: '',
+      strategy_healthy_states: [],
+      threshold_overrides: null,
+      overrides: {
+        backfill_delay_seconds: null,
+        stale_after_seconds: null,
+        availability_degraded: null,
+        availability_open: null,
+        ttft_degraded_ms: null,
+        poll_interval_seconds: 60,
+      },
+    },
+  ])
+  fireEvent.click(within(confirmation).getByRole('button', { name: '应用配置' }))
+  await waitFor(() => expect(settingsWrites()).toHaveLength(2))
+  expect(settingsWrites()[1]).toEqual([
+    '/health/settings',
+    { method: 'PUT', body },
+  ])
+})
+
+it('keeps the draft and never writes when pending threshold changes are declined', async () => {
+  const sheet = await openSettings()
+  editOpenThreshold(sheet, '66')
+  vi.mocked(apiFetch).mockResolvedValueOnce({
+    changed: 0, pending: 1, open: 0, degraded: 0, unknown: 0, items: [],
+  })
+  const save = within(sheet).getByRole('button', { name: 'Save settings' })
+  fireEvent.click(save)
+  const confirmation = await screen.findByRole('alertdialog')
+  fireEvent.click(within(confirmation).getByRole('button', { name: '取消' }))
+  await waitFor(() => expect(save).toBeEnabled())
+  expect(settingsWrites()).toEqual([
+    ['/health/settings/preview', expect.objectContaining({ method: 'POST' })],
+  ])
+  expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(66)
+})
+
+it('stops before PUT if the automatic preview fails', async () => {
+  const sheet = await openSettings()
+  editOpenThreshold(sheet, '66')
+  vi.mocked(apiFetch).mockRejectedValueOnce(new Error('fixture preview failed'))
+  const save = within(sheet).getByRole('button', { name: 'Save settings' })
+  fireEvent.click(save)
+  await waitFor(() => expect(save).toBeEnabled())
+  expect(settingsWrites()).toEqual([
+    ['/health/settings/preview', expect.objectContaining({ method: 'POST' })],
+  ])
+  expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(66)
+})
+
+it('invalidates the manual preview when the request changes and previews again on save', async () => {
+  const sheet = await openSettings()
+  editOpenThreshold(sheet, '66')
+  fireEvent.click(within(sheet).getByRole('button', { name: '预演阈值影响' }))
+  expect(await within(sheet).findByText('阈值预演')).toBeVisible()
+  expect(settingsWrites()).toHaveLength(1)
+  fireEvent.change(within(sheet).getByLabelText('健康数据采集间隔（秒）'), {
+    target: { value: '60' },
+  })
+  expect(within(sheet).queryByText('阈值预演')).toBeNull()
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() => expect(settingsWrites()).toHaveLength(3))
+  const [manual, automatic, saved] = settingsWrites()
+  expect(manual[0]).toBe('/health/settings/preview')
+  expect(automatic[0]).toBe('/health/settings/preview')
+  expect(automatic[1]?.body).not.toBe(manual[1]?.body)
+  expect(saved).toEqual([
+    '/health/settings',
+    { method: 'PUT', body: automatic[1]?.body },
+  ])
+})
+
+it('blocks preview and save after a cleared threshold is unmounted', async () => {
+  const sheet = await openSettings()
+  editOpenThreshold(sheet, '')
+  expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(null)
+  fireEvent.click(
+    within(sheet).getByRole('button', { name: /Health state thresholds/ })
+  )
+  await waitFor(() =>
+    expect(within(sheet).queryByLabelText('保守可用率 ≤ (%)')).toBeNull()
+  )
+  fireEvent.click(within(sheet).getByRole('button', { name: '预演阈值影响' }))
+  fireEvent.mouseDown(within(sheet).getByRole('tab', { name: '渠道' }), {
+    button: 0,
+    ctrlKey: false,
+  })
+  expect(within(sheet).getByRole('tab', { name: '渠道' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  const save = within(sheet).getByRole('button', { name: 'Save settings' })
+  expect(save).toBeEnabled()
+  fireEvent.click(save)
+  expect(settingsWrites()).toEqual([])
+})
+
 it('keeps drafts open after a failed save and saves percentage thresholds as ratios', async () => {
   const fetch = vi.mocked(apiFetch).getMockImplementation()
   if (!fetch) throw new Error('Missing fixture implementation')
@@ -737,19 +893,7 @@ it('keeps drafts open after a failed save and saves percentage thresholds as rat
     return fetch(path, options)
   })
   const sheet = await openSettings()
-  fireEvent.mouseDown(
-    within(sheet).getByRole('tab', { name: '高级策略', exact: true }),
-    {
-      button: 0,
-      ctrlKey: false,
-    }
-  )
-  fireEvent.click(
-    within(sheet).getByRole('button', { name: 'Health state thresholds' })
-  )
-  fireEvent.change(within(sheet).getByLabelText('保守可用率 ≤ (%)'), {
-    target: { value: '65.5' },
-  })
+  editOpenThreshold(sheet, '65.5')
   fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
   await waitFor(() =>
     expect(apiFetch).toHaveBeenCalledWith(
