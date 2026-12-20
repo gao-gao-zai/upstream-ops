@@ -11,16 +11,24 @@
 import { appPath } from "@/lib/base-path"
 import { isNativeAuth, nativeFetch, notifyNativeParent } from "@/lib/native-auth"
 
-let unauthorizedHandler: (() => void) | null = null
+let requestSession: { onUnauthorized: () => void; isActive: () => boolean } | null = null
 
-export function setUnauthorizedHandler(fn: (() => void) | null) {
-  unauthorizedHandler = fn
+export function setUnauthorizedHandler(fn: (() => void) | null, isActive: () => boolean = () => true) {
+  requestSession = fn ? { onUnauthorized: fn, isActive } : null
+}
+
+// Capture before transport starts. A logout invalidates the current view
+// synchronously, even before React commits the next session's handler.
+export function captureRequestSession(signal?: AbortSignal | null) {
+  const owner = requestSession
+  return () => !signal?.aborted && owner === requestSession && (!owner || owner.isActive())
 }
 
 /** 通知全局已注册的 unauthorizedHandler 并触发回到登录页。 */
 export function notifyUnauthorized() {
+  if (requestSession && !requestSession.isActive()) return
   if (isNativeAuth()) notifyNativeParent('upstreamops.session.expired')
-  unauthorizedHandler?.()
+  requestSession?.onUnauthorized()
 }
 
 export interface ApiError extends Error {
@@ -30,6 +38,7 @@ export interface ApiError extends Error {
 
 /** 后端判定需要 step-up 再认证（高危操作前重新输口令）。 */
 export class StepUpRequiredError extends Error {
+  readonly status = 403
   readonly required?: string
 
   constructor(message: string, required?: string) {
@@ -41,6 +50,7 @@ export class StepUpRequiredError extends Error {
 
 /** 后端判定权限不足（已登录但无权访问该接口）。 */
 export class PermissionDeniedError extends Error {
+  readonly status = 403
   readonly required?: string
 
   constructor(message: string, required?: string) {
@@ -86,8 +96,7 @@ export async function apiFetch<T = unknown>(
   path: string,
   options: FetchOptions = {},
 ): Promise<T> {
-  // AuthProvider replaces the handler on each accepted permission view.
-  const requestHandler = unauthorizedHandler
+  const isCurrent = captureRequestSession(options.signal)
   const url = path.startsWith("/api") || path.startsWith("http")
     ? path
     : `/api${path.startsWith("/") ? path : `/${path}`}`
@@ -99,7 +108,7 @@ export async function apiFetch<T = unknown>(
   }
   const res = await nativeFetch(url.startsWith("http") ? url : appPath(url), { ...options, headers, credentials: "same-origin" }, options.skipStepUp)
 
-  if (res.status === 401 && !options.skipAuthErrorHandler && !options.signal?.aborted && requestHandler === unauthorizedHandler) {
+  if (res.status === 401 && !options.skipAuthErrorHandler && isCurrent()) {
     notifyUnauthorized()
   }
   // Business conflicts stay on the current page. Native security challenges
@@ -118,9 +127,9 @@ export async function apiFetch<T = unknown>(
     const record = body as { error?: string; code?: string; required?: string } | undefined
     if (!isNativeAuth() && res.status === 403 && record?.code === "step_up_required") {
       // 全局口令弹窗 → 验证成功则重放一次原请求。
-      if (stepUpPrompter && !options.skipStepUp) {
+      if (stepUpPrompter && !options.skipStepUp && isCurrent()) {
         const verified = await stepUpPrompter({ required: record.required })
-        if (verified) {
+        if (verified && isCurrent()) {
           return apiFetch<T>(path, { ...options, skipStepUp: true })
         }
       }
