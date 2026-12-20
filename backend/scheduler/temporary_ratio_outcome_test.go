@@ -53,3 +53,32 @@ func TestTemporaryGroupRatiosPublishesRecoveryOnly(t *testing.T) {
 		}
 	}
 }
+
+type rejectFirstRecovery struct {
+	recordingPublisher
+	rejected bool
+}
+
+func (p *rejectFirstRecovery) Publish(ctx context.Context, event eventbus.Event) error {
+	if event.Type == "scheduler.job.completed" && !p.rejected {
+		p.rejected = true
+		return errors.New("append failed")
+	}
+	return p.recordingPublisher.Publish(ctx, event)
+}
+
+func TestTemporaryRatioRecoveryRetriesAfterPublishFailure(t *testing.T) {
+	p := &rejectFirstRecovery{}
+	s := &Scheduler{
+		ctx: context.Background(), log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		temporaryRatios:         &scriptedTemporaryRatios{results: []error{errors.New("failed"), nil, nil, nil}},
+		temporaryRatioSucceeded: true,
+	}
+	s.SetEventPublisher(p)
+	for range 4 {
+		s.runTemporaryGroupRatios(s.ctx)
+	}
+	if !p.rejected || len(p.events) != 2 || p.events[0].Type != "scheduler.job.failed" || p.events[1].Type != "scheduler.job.completed" {
+		t.Fatalf("expected failure and one delivered recovery, got %+v", p.events)
+	}
+}

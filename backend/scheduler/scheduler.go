@@ -76,22 +76,26 @@ func (s *Scheduler) SetEventStore(store *storage.Events) {
 	s.eventRecords = store
 }
 
-func (s *Scheduler) publish(ctx context.Context, event eventbus.Event) {
+func (s *Scheduler) publish(ctx context.Context, event eventbus.Event) bool {
 	if s.ctx.Err() != nil {
-		return
+		return false
 	}
 	s.mu.RLock()
 	publisher := s.events
 	s.mu.RUnlock()
 	if publisher == nil {
-		return
+		return false
 	}
 	// Report deadline failures using the scheduler context so a
 	// context-aware publisher can still deliver them.
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		ctx = s.ctx
 	}
-	_ = publisher.Publish(ctx, event)
+	if err := publisher.Publish(ctx, event); err != nil {
+		s.log.Warn("scheduler event could not be published", "type", event.Type, "err", err)
+		return false
+	}
+	return true
 }
 
 type marginService interface {
@@ -471,7 +475,9 @@ func (s *Scheduler) observeJob(ctx context.Context, job, title, warning string, 
 		if err == nil && s.temporaryRatioSucceeded {
 			return
 		}
-		s.temporaryRatioSucceeded = err == nil
+		if err != nil {
+			s.temporaryRatioSucceeded = false
+		}
 	}
 
 	data := map[string]any{"job": job, "duration_ms": elapsed}
@@ -484,10 +490,14 @@ func (s *Scheduler) observeJob(ctx context.Context, job, title, warning string, 
 		})
 		return
 	}
-	s.publish(ctx, eventbus.Event{
+	published := s.publish(ctx, eventbus.Event{
 		Type: "scheduler.job.completed", Source: "scheduler",
 		Summary: title + "完成", Data: data,
 	})
+	if job == "temporary_group_ratios" {
+		// A failed append must not suppress the next recovery attempt.
+		s.temporaryRatioSucceeded = published
+	}
 }
 
 // Monitor reports individual channel errors. Only a scan deadline or stop
