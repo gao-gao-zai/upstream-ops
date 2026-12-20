@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   ArrowUpDown,
@@ -488,8 +488,118 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
   )
 }
 
+function ChannelManagementActions({ channel, canConfigure }: { channel: Channel; canConfigure: boolean }) {
+  const { confirm, dialog } = useConfirm()
+  const refresh = useTriggerRefresh()
+  const [busy, setBusy] = useState(false)
+  const session = useRef<AbortController | null>(null)
+
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    session.current = controller
+    return () => controller.abort()
+  }, [])
+
+  async function requestAction(action: "toggle" | "clear-login" | "delete") {
+    const signal = session.current?.signal
+    if (!signal || signal.aborted || busy || (action === "delete" && !canConfigure)) return
+
+    let path = `/channels/${channel.id}`
+    if (action === "clear-login") {
+      const ok = await confirm({
+        title: `清空 ${channel.name} 的登录信息？`,
+        description: "将清空缓存会话；Token 模式还会清空已保存的 Access Token、Refresh Token 和 NewAPI Cookie。账号密码本身不会删除。",
+        confirmLabel: "清空",
+        destructive: true,
+      })
+      if (!ok) return
+      path += "/clear-login-info"
+    } else if (action === "delete") {
+      const ok = await confirm({
+        title: `删除渠道 ${channel.name}？`,
+        description: "删除后该渠道的余额历史、倍率快照与登录凭据都将一并清除，且无法恢复。",
+        confirmLabel: "删除",
+        destructive: true,
+      })
+      if (!ok) return
+    } else {
+      path += channel.monitor_enabled ? "/disable" : "/enable"
+    }
+
+    // A click may have resolved the promise just before this session was replaced.
+    if (signal.aborted) return
+    setBusy(true)
+    try {
+      await apiFetch(path, { method: action === "delete" ? "DELETE" : "POST", signal })
+      if (signal.aborted) return
+      if (action === "clear-login") toast.success("已清空登录信息")
+      refresh()
+    } catch (e) {
+      if (!signal.aborted) toast.error((e as Error).message || "操作失败")
+    } finally {
+      if (!signal.aborted) setBusy(false)
+    }
+  }
+
+  return (
+    <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5">
+      <Button
+        variant="ghost"
+        size="sm"
+        className="gap-1 text-xs text-muted-foreground"
+        disabled={busy}
+        onClick={() => void requestAction("toggle")}
+      >
+        {channel.monitor_enabled ? <Pause className="size-3" /> : <Play className="size-3" />}
+        {channel.monitor_enabled ? "暂停监控" : "恢复监控"}
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="gap-1 text-xs text-muted-foreground"
+            disabled={busy}
+          >
+            <MoreHorizontal className="size-3" />
+            {"更多"}
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuItem
+            disabled={busy}
+            onSelect={() => void requestAction("clear-login")}
+          >
+            <XCircle className="size-3.5" />
+            {"清空登录信息"}
+          </DropdownMenuItem>
+          {canConfigure && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={busy}
+                onSelect={() => void requestAction("delete")}
+              >
+                <Trash2 className="size-3.5" />
+                {"删除"}
+              </DropdownMenuItem>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {dialog}
+    </div>
+  )
+}
+
 export function ChannelCards() {
-  const { can, nativePartialScope } = useAuth()
+  const { can, authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope } = useAuth()
+  const { canManage, canConfigure, openAdd, openEdit } = useAddChannel()
+  // Remount only the management controls when the actor or authorization changes.
+  const managementSession = JSON.stringify([
+    authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope, canConfigure,
+  ])
   const canOperate = can("channels:operate")
   const canSyncAll = canOperate && !nativePartialScope
   const canReadKeys = can("channels:credentials:read")
@@ -511,8 +621,6 @@ export function ChannelCards() {
   const [pageSize, setPageSize] = useState<ChannelPageSize>(9)
   const pageQuery = useChannelsPage(page, pageSize === "all" ? -1 : pageSize)
   const refresh = useTriggerRefresh()
-  const { confirm, dialog: confirmDialog } = useConfirm()
-  const { canManage, canConfigure, openAdd, openEdit } = useAddChannel()
   const [groupsOpen, setGroupsOpen] = useState(false)
   const [redeeming, setRedeeming] = useState<Channel | null>(null)
   const [recharging, setRecharging] = useState<Channel | null>(null)
@@ -525,7 +633,6 @@ export function ChannelCards() {
       setRecharging(null)
     }
   }, [canReadRates, canReadKeys, canOperate])
-  const [busyAction, setBusyAction] = useState<string | null>(null)
   // 每个渠道当前 sync 进度（最新一条事件） + 历史事件
   const [syncState, setSyncState] = useState<Record<number, ChannelSyncState>>({})
   const [bulkSync, setBulkSync] = useState<BulkSyncState>({ running: false, completed: 0, total: 0 })
@@ -708,19 +815,6 @@ export function ChannelCards() {
       })
       setBulkSync((prev) => ({ ...prev, running: false }))
       refresh()
-    }
-  }
-
-  async function withBusy(key: string, fn: () => Promise<unknown>) {
-    setBusyAction(key)
-    try {
-      await fn()
-      refresh()
-    } catch (e) {
-      const err = e as Error
-      toast.error(err.message || "操作失败")
-    } finally {
-      setBusyAction(null)
     }
   }
 
@@ -971,88 +1065,7 @@ export function ChannelCards() {
                   <SyncProgressStrip state={syncState[c.id] ?? emptySyncState()} />
 
                   {canManage && (
-                    <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="gap-1 text-xs text-muted-foreground"
-                        disabled={busyAction === `toggle-${c.id}`}
-                        onClick={() =>
-                          withBusy(`toggle-${c.id}`, () =>
-                            apiFetch(`/channels/${c.id}/${c.monitor_enabled ? "disable" : "enable"}`, {
-                              method: "POST",
-                            }),
-                          )
-                        }
-                      >
-                        {c.monitor_enabled ? (
-                          <Pause className="size-3" />
-                        ) : (
-                          <Play className="size-3" />
-                        )}
-                        {c.monitor_enabled ? "暂停监控" : "恢复监控"}
-                      </Button>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="gap-1 text-xs text-muted-foreground"
-                            disabled={busyAction === `clear-login-${c.id}` || busyAction === `delete-${c.id}`}
-                          >
-                            <MoreHorizontal className="size-3" />
-                            {"更多"}
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-44">
-                          <DropdownMenuItem
-                            disabled={busyAction === `clear-login-${c.id}`}
-                            onSelect={async (e) => {
-                              e.preventDefault()
-                              const ok = await confirm({
-                                title: `清空 ${c.name} 的登录信息？`,
-                                description: "将清空缓存会话；Token 模式还会清空已保存的 Access Token、Refresh Token 和 NewAPI Cookie。账号密码本身不会删除。",
-                                confirmLabel: "清空",
-                                destructive: true,
-                              })
-                              if (!ok) return
-                              void withBusy(`clear-login-${c.id}`, async () => {
-                                await apiFetch(`/channels/${c.id}/clear-login-info`, { method: "POST" })
-                                toast.success("已清空登录信息")
-                              })
-                            }}
-                          >
-                            <XCircle className="size-3.5" />
-                            {"清空登录信息"}
-                          </DropdownMenuItem>
-                          {canConfigure && (
-                            <>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                variant="destructive"
-                                disabled={busyAction === `delete-${c.id}`}
-                                onSelect={async (e) => {
-                                  e.preventDefault()
-                                  const ok = await confirm({
-                                    title: `删除渠道 ${c.name}？`,
-                                    description: "删除后该渠道的余额历史、倍率快照与登录凭据都将一并清除，且无法恢复。",
-                                    confirmLabel: "删除",
-                                    destructive: true,
-                                  })
-                                  if (!ok) return
-                                  void withBusy(`delete-${c.id}`, () =>
-                                    apiFetch(`/channels/${c.id}`, { method: "DELETE" }),
-                                  )
-                                }}
-                              >
-                                <Trash2 className="size-3.5" />
-                                {"删除"}
-                              </DropdownMenuItem>
-                            </>
-                          )}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
+                    <ChannelManagementActions key={managementSession} channel={c} canConfigure={canConfigure} />
                   )}
                 </Card>
               )
@@ -1189,8 +1202,6 @@ export function ChannelCards() {
           channel={managingKeys}
         />
       )}
-
-      {confirmDialog}
     </section>
   )
 }

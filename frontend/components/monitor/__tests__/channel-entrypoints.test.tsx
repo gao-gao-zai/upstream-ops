@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AddChannelProvider } from '@/lib/add-channel-context'
@@ -11,6 +11,9 @@ import { MultiplierChanges } from '../multiplier-changes'
 const state = vi.hoisted(() => ({
   manage: true,
   partial: false,
+  username: 'operator',
+  nativeUserID: 1,
+  permissionsVersion: 1,
   permissions: [] as string[],
   config: vi.fn(),
   rates: vi.fn(),
@@ -24,6 +27,9 @@ vi.mock('@/lib/auth-context', () => ({
   useAuth: () => ({
     can: (perm: string) => (state.manage && perm === 'channels:manage') || state.permissions.includes(perm),
     nativePartialScope: state.partial,
+    username: state.username,
+    nativeUserID: state.nativeUserID,
+    permissionsVersion: state.permissionsVersion,
   }),
 }))
 vi.mock('@/lib/queries', () => ({
@@ -62,6 +68,10 @@ const request = vi.fn<typeof fetch>()
 beforeEach(() => {
   state.manage = true
   state.partial = false
+  state.username = 'operator'
+  state.nativeUserID = 1
+  state.permissionsVersion = 1
+  state.refresh.mockClear()
   state.permissions = []
   state.channels = []
   state.pages = 1
@@ -141,6 +151,82 @@ it.each([
     expect(screen.queryByRole('button', { name: /暂停监控|更多/ })).toBeNull()
   }
   expect(request).not.toHaveBeenCalled()
+})
+
+async function openConfirmation(item: string) {
+  fireEvent.keyDown(screen.getByRole('button', { name: '更多' }), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('menuitem', { name: item }))
+  const dialog = await screen.findByRole('alertdialog')
+  expect(request).not.toHaveBeenCalled()
+  return within(dialog).getByRole('button', { name: item === '删除' ? '删除' : '清空' })
+}
+
+it.each([
+  { item: '清空登录信息', change: { manage: false } },
+  { item: '清空登录信息', change: { partial: true } },
+  { item: '删除', change: { partial: true } },
+  { item: '删除', change: { nativeUserID: 2 } },
+  { item: '清空登录信息', change: { username: 'other' } },
+  { item: '删除', change: { permissionsVersion: 2 } },
+])('drops the $item confirmation on an access change $change', async ({ item, change }) => {
+  state.channels = [channel]
+  const view = render(<Entries />)
+  const oldConfirm = await openConfirmation(item)
+  Object.assign(state, change)
+  view.rerender(<Entries />)
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(oldConfirm).not.toBeInTheDocument()
+  Object.assign(state, { manage: true, partial: false, username: 'operator', nativeUserID: 1, permissionsVersion: 1 })
+  view.rerender(<Entries />)
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('invalidates an already resolved confirmation before its callback resumes', async () => {
+  state.channels = [channel]
+  const view = render(<Entries />)
+  const confirm = await openConfirmation('删除')
+  fireEvent.click(confirm)
+  state.partial = true
+  view.rerender(<Entries />)
+  await act(async () => { await Promise.resolve() })
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('aborts the old request and ignores a late response after switching users', async () => {
+  state.channels = [channel]
+  let finish!: (response: Response) => void
+  request.mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+  const view = render(<Entries />)
+  fireEvent.click(await openConfirmation('清空登录信息'))
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+  const signal = request.mock.calls[0][1]?.signal
+  expect(signal?.aborted).toBe(false)
+  state.nativeUserID = 2
+  view.rerender(<Entries />)
+  expect(signal?.aborted).toBe(true)
+  await act(async () => { finish(Response.json({ data: {} })) })
+  expect(state.refresh).not.toHaveBeenCalled()
+})
+
+it.each([
+  { item: '清空登录信息', partial: true, method: 'POST', suffix: '/api/channels/8/clear-login-info' },
+  { item: '删除', partial: false, method: 'DELETE', suffix: '/api/channels/8' },
+])('keeps $item across a normal refresh and sends only after confirmation', async ({ item, partial, method, suffix }) => {
+  state.channels = [channel]
+  state.partial = partial
+  request.mockResolvedValueOnce(Response.json({ data: {} }))
+  const view = render(<Entries />)
+  const confirm = await openConfirmation(item)
+  state.channels = [{ ...channel }]
+  view.rerender(<Entries />)
+  expect(confirm).toBeVisible()
+  fireEvent.click(confirm)
+  await waitFor(() => expect(state.refresh).toHaveBeenCalledTimes(1))
+  expect(request).toHaveBeenCalledTimes(1)
+  const [url, options] = request.mock.calls[0]
+  expect(String(url).endsWith(suffix)).toBe(true)
+  expect(options?.method).toBe(method)
 })
 
 it('gates operations, keys and rate queries independently and blocks partial bulk sync', () => {
