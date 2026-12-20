@@ -636,7 +636,6 @@ export default function HealthPage() {
   const [healthSettings, setHealthSettings] = useState<HealthSettings | null>(null)
   const [selected, setSelected] = useState<HealthChannelOverview | null>(null)
   const overview = useHealthOverview(window)
-  const refetchOverview = overview.refetch
   const visibleGroups = useMemo(() => [
     ...(overview.data?.groups ?? []),
     ...(showInvalidGroups ? overview.data?.invalid_groups ?? [] : []),
@@ -645,12 +644,6 @@ export default function HealthPage() {
     () => new Set((overview.data?.invalid_groups ?? []).map((group) => group.name)),
     [overview.data],
   )
-
-  useEffect(() => {
-    if (selected) return
-    const timer = windowThis.setInterval(() => refetchOverview(), 30000)
-    return () => windowThis.clearInterval(timer)
-  }, [refetchOverview, selected])
 
   const channels = useMemo(() => {
     const rows = overview.data?.channels ?? []
@@ -1028,5 +1021,3 @@ export default function HealthPage() {
     </section>
   )
 }
-
-const windowThis = globalThis

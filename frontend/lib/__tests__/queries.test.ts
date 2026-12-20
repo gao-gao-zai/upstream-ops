@@ -7,6 +7,7 @@ import { RefreshProvider, useTriggerRefresh } from '@/lib/refresh-context'
 import {
   useAppVersion,
   useChannelRates,
+  useHealthOverview,
   useDownstream,
   useDownstreamSummary,
   useMultiChannelRates,
@@ -180,4 +181,23 @@ it('clears an old quota error and returns zero when the eligible inventory becom
     loading: false,
     error: null,
   })
+})
+
+it('polls the shared health overview once per visible refresh interval', async () => {
+  const { result } = renderHook(() => useHealthOverview('15m'), { wrapper: RefreshProvider })
+  await act(async () => requests[0].resolve({ groups: [] }))
+  const hidden = vi.spyOn(document, 'hidden', 'get')
+  try {
+    hidden.mockReturnValue(true)
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(requests).toHaveLength(1)
+    hidden.mockReturnValue(false)
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(requests.map((request) => request.path)).toEqual(Array(2).fill('/health/overview?window=15m'))
+    expect(result.current.data).toEqual({ groups: [] })
+    await act(async () => requests[1].resolve({ groups: [{ name: 'new' }] }))
+    expect(result.current.data).toEqual({ groups: [{ name: 'new' }] })
+  } finally {
+    hidden.mockRestore()
+  }
 })
