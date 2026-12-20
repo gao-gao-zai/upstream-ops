@@ -11,7 +11,8 @@ import (
 
 func TestReplayHealthRecoversWithoutInventingAcknowledgement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		bus := &retentionBus{fakeBus: newFakeBus(), failEarliest: true}
+		bus := &retentionBus{fakeBus: newFakeBus()}
+		bus.failEarliest.Store(true)
 		bus.offsets[Consumer] = 0
 		bus.publishFiltered(1)
 		client := &fakePusher{}
@@ -25,17 +26,17 @@ func TestReplayHealthRecoversWithoutInventingAcknowledgement(t *testing.T) {
 		require.False(t, first.Healthy)
 		require.False(t, first.LastErrorAt.IsZero())
 		require.Zero(t, first.LastErrorStatus)
-		require.Zero(t, bus.reads)
+		require.Zero(t, bus.reads.Load())
 
 		time.Sleep(time.Second)
 		synctest.Wait()
 		second := f.Status()
 		require.Equal(t, time.Second, second.LastErrorAt.Sub(first.LastErrorAt))
-		bus.failEarliest = false
+		bus.failEarliest.Store(false)
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.False(t, f.Status().Healthy, "second retry waits two seconds")
-		require.Zero(t, bus.reads)
+		require.Zero(t, bus.reads.Load())
 
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -43,7 +44,7 @@ func TestReplayHealthRecoversWithoutInventingAcknowledgement(t *testing.T) {
 		require.True(t, recovered.Healthy)
 		require.Equal(t, second.LastErrorAt, recovered.LastErrorAt)
 		require.True(t, recovered.LastAckAt.IsZero())
-		require.Equal(t, 1, bus.reads)
+		require.EqualValues(t, 1, bus.reads.Load())
 		require.Zero(t, client.calls())
 	})
 }
@@ -69,7 +70,7 @@ func TestReplayRecoveryDoesNotClearPendingDeliveryFailure(t *testing.T) {
 		defer f.Close()
 		synctest.Wait()
 		require.Equal(t, 503, f.Status().LastErrorStatus)
-		bus.failEarliest = true
+		bus.failEarliest.Store(true)
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.False(t, f.Status().Healthy)
@@ -77,7 +78,7 @@ func TestReplayRecoveryDoesNotClearPendingDeliveryFailure(t *testing.T) {
 		require.Equal(t, 1, client.calls())
 		require.Zero(t, bus.offset())
 
-		bus.failEarliest = false
+		bus.failEarliest.Store(false)
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.Equal(t, 2, client.calls())

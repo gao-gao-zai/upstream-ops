@@ -2,6 +2,7 @@ package nativenotify
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,14 +200,14 @@ func TestAcceptedRecoveryIncludesReadAheadInCheckpoint(t *testing.T) {
 
 type retentionBus struct {
 	*fakeBus
-	failEarliest  bool
+	failEarliest  atomic.Bool
 	failWatermark bool
 	pruneTo       uint64
-	reads         int
+	reads         atomic.Int32
 }
 
 func (b *retentionBus) EarliestSequence() (uint64, error) {
-	if b.failEarliest {
+	if b.failEarliest.Load() {
 		return 0, fmt.Errorf("earliest unavailable")
 	}
 	return b.fakeBus.EarliestSequence()
@@ -220,7 +221,7 @@ func (b *retentionBus) HighWatermark() (uint64, error) {
 }
 
 func (b *retentionBus) Replay(after, through uint64, limit int) ([]eventbus.Event, error) {
-	b.reads++
+	b.reads.Add(1)
 	if b.pruneTo != 0 {
 		b.earliest, b.pruneTo = b.pruneTo, 0
 	}
@@ -228,7 +229,8 @@ func (b *retentionBus) Replay(after, through uint64, limit int) ([]eventbus.Even
 }
 
 func TestRetentionLookupFailuresCannotSkipTheGap(t *testing.T) {
-	bus := &retentionBus{fakeBus: newFakeBus(), failEarliest: true, failWatermark: true}
+	bus := &retentionBus{fakeBus: newFakeBus(), failWatermark: true}
+	bus.failEarliest.Store(true)
 	bus.publishForwardable(12)
 	bus.earliest = 10
 	bus.offsets[Consumer] = 5
@@ -239,10 +241,10 @@ func TestRetentionLookupFailuresCannotSkipTheGap(t *testing.T) {
 	require.NoError(t, err)
 	_, err = f.fill(s)
 	require.ErrorContains(t, err, "earliest unavailable")
-	bus.failEarliest = false
+	bus.failEarliest.Store(false)
 	_, err = f.fill(s)
 	require.ErrorContains(t, err, "watermark unavailable")
-	require.Zero(t, bus.reads)
+	require.Zero(t, bus.reads.Load())
 	require.Empty(t, s.pending)
 	require.EqualValues(t, 5, s.cursor)
 	f.saveOffset(s, true)

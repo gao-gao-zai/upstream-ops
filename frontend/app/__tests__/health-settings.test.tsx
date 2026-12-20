@@ -211,6 +211,7 @@ it('lets readers inspect settings without editing, contacting providers or writi
     upstream_key_id: 0, name: 'Pending', group_key: 'id:1',
     group_name: 'Standard', source: 'system', state: 'prepared',
     budget: 1, quota_per_unit: 500000,
+    created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z',
   }
   fixture.probe_keys = [
     key,
