@@ -473,6 +473,13 @@ func TestNativeKeyImpactAuthorization(t *testing.T) {
 		return out
 	}
 	path := "/api/channels/7/api-keys/9"
+	checkMutationAllowed := func(want bool) {
+		t.Helper()
+		me := request("GET", "/api/auth/me", "", false)
+		require.Equal(t, 200, me.Code, me.Body.String())
+		require.Contains(t, me.Body.String(), `"native_key_mutation_allowed":`+strconv.FormatBool(want))
+	}
+	checkMutationAllowed(true)
 	get := request("GET", path+"/native-impact", "", false)
 	require.Equal(t, 200, get.Code, get.Body.String())
 	require.Equal(t, "no-store", get.Header().Get("Cache-Control"))
@@ -491,13 +498,16 @@ func TestNativeKeyImpactAuthorization(t *testing.T) {
 	require.Equal(t, 409, request("DELETE", path, deleteBody, true).Code)
 	fixture.failure = nil
 	authorization.NewAPIChannelRead = false
+	checkMutationAllowed(false)
 	require.Equal(t, 403, request("GET", path+"/native-impact", "", false).Code)
 	require.Equal(t, 403, request("DELETE", path, deleteBody, true).Code)
 	authorization.NewAPIChannelRead = true
 	authorization.Permissions = []string{authz.PermChannelsCredentialsRead, authz.PermChannelsCredentialsWrite}
+	checkMutationAllowed(false)
 	require.Equal(t, 403, request("PUT", path, body, true).Code)
 	authorization.Permissions = []string{authz.PermChannelsCredentialsRead, authz.PermChannelsCredentialsWrite, authz.PermDownstreamRead}
 	authorization.Scope = nativeauth.ChannelScope{UpstreamChannelIDs: []uint{7}}
+	checkMutationAllowed(false)
 	require.Equal(t, 403, request("GET", path+"/native-impact", "", false).Code)
 	require.Equal(t, 403, request("DELETE", path, deleteBody, true).Code)
 	authorization.Scope = nativeauth.ChannelScope{AllChannels: true}
@@ -508,6 +518,7 @@ func TestNativeKeyImpactAuthorization(t *testing.T) {
 	authorization.NewAPIChannelRead = false
 	authorization.Permissions = []string{authz.PermChannelsCredentialsRead, authz.PermChannelsCredentialsWrite}
 	authorization.Scope = nativeauth.ChannelScope{UpstreamChannelIDs: []uint{7}}
+	checkMutationAllowed(true)
 	require.Contains(t, request("GET", path+"/native-impact", "", false).Body.String(), `"native":false`)
 	require.Equal(t, 200, request("PUT", path, `{"name":"remote unchanged"}`, true).Code)
 	require.Equal(t, 200, request("DELETE", path, "", true).Code, "foreign downstreams retain their original key workflow")
@@ -693,7 +704,8 @@ func TestNativeWhoamiPreservesSourceBeforeLegacyAuthEnabled(t *testing.T) {
 				"username": "newapi:1", "display_name": "fixture-root", "is_super_admin": true,
 				"permissions": authz.AllPermissions(), "permissions_version": 0,
 				"auth_disabled": false, "elevated_until": 0,
-				"native_partial_scope": false,
+				"native_partial_scope":        false,
+				"native_key_mutation_allowed": true,
 			}})
 			require.NoError(t, err)
 			require.JSONEq(t, string(expected), resp.Body.String())

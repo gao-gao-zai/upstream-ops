@@ -5,13 +5,17 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
 
 import { GlobalStepUpDialog } from '@/components/auth/global-step-up-dialog'
-import { apiFetch, setUnauthorizedHandler, isApiError } from '@/lib/api'
+import { apiFetch, setUnauthorizedHandler, isApiError, notifyUnauthorized } from '@/lib/api'
+import { QuerySessionContext } from '@/lib/refresh-context'
+import { createSharedQueryFetcher } from '@/lib/shared-query'
 import {
   isNativeAuth,
   nativeAuthHint,
@@ -27,6 +31,7 @@ interface AuthContextValue {
   nativeUserID: number | null
   nativeSessionExpired: boolean
   nativePartialScope: boolean
+  nativeKeyMutationAllowed?: boolean
   username: string | null
   displayName: string | null
   /** 后端关闭了鉴权（AUTH_ENABLED=false），整套 UI 当作"匿名超管"渲染。 */
@@ -63,6 +68,7 @@ interface LoginResponse {
 
 export interface MeResponse {
   native_partial_scope?: boolean
+  native_key_mutation_allowed?: boolean
   auth_provider?: 'newapi'
   native_user_id?: number
   username: string
@@ -89,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [nativeUserID, setNativeUserID] = useState<number | null>(null)
   const [nativeSessionExpired, setNativeSessionExpired] = useState(false)
   const [nativePartialScope, setNativePartialScope] = useState(false)
+  const [nativeKeyMutationAllowed, setNativeKeyMutationAllowed] = useState<boolean>()
   const [username, setUsername] = useState<string | null>(null)
   const [displayName, setDisplayName] = useState<string | null>(null)
   const [authDisabled, setAuthDisabled] = useState(false)
@@ -97,6 +104,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [permissionsVersion, setPermissionsVersion] = useState(0)
   const [elevatedUntil, setElevatedUntil] = useState(0)
   const [mustChangePassword, setMustChangePassword] = useState(false)
+  const authRequest = useRef(0)
+
+  // Every accepted /me creates a fresh permission set. Scope membership may
+  // change even when the username and permissions_version stay the same.
+  const querySession = useMemo(() => {
+    if (status === 'loading') return null
+    const controller = new AbortController()
+    const { signal } = controller
+    const fetchShared = createSharedQueryFetcher(async <T,>(path: string) => {
+      const request = authRequest.current
+      try {
+        return await apiFetch<T>(path, { signal, skipAuthErrorHandler: true })
+      } catch (error) {
+        // A late 401 from a previous session must not log out the new user.
+        if (!signal.aborted && request === authRequest.current && isApiError(error, 401)) notifyUnauthorized()
+        throw error
+      }
+    })
+    return { controller, fetchShared }
+  }, [status, permissions])
+  useLayoutEffect(() => () => querySession?.controller.abort(), [querySession])
 
   const applyMe = useCallback((me: MeResponse) => {
     const native = me.auth_provider === 'newapi'
@@ -105,6 +133,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setNativeUserID(native ? (me.native_user_id ?? null) : null)
     setNativeSessionExpired(false)
     setNativePartialScope(native && me.native_partial_scope === true)
+    setNativeKeyMutationAllowed(native ? me.native_key_mutation_allowed : undefined)
     if (me.auth_disabled) {
       setAuthDisabled(true)
       setIsSuperAdmin(true)
@@ -124,22 +153,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshMe = useCallback(async () => {
-    const me = await apiFetch<MeResponse>('/auth/me', {
-      skipAuthErrorHandler: true,
-    })
-    applyMe(me)
+    const request = ++authRequest.current
+    try {
+      const me = await apiFetch<MeResponse>('/auth/me', { skipAuthErrorHandler: true })
+      if (request === authRequest.current) applyMe(me)
+    } catch (error) {
+      if (request === authRequest.current && isApiError(error, 401)) notifyUnauthorized()
+      throw error
+    }
   }, [applyMe])
 
   useEffect(() => {
-    let cancelled = false
+    const request = ++authRequest.current
     setNativeAuth(nativeAuthHint())
     apiFetch<MeResponse>('/auth/me', { skipAuthErrorHandler: true })
       .then((me) => {
-        if (cancelled) return
+        if (request !== authRequest.current) return
         applyMe(me)
       })
       .catch((error) => {
-        if (cancelled) return
+        if (request !== authRequest.current) return
         // me 失败：会话不存在或已失效；显示登录页
         setUsername(null)
         setPermissions(null)
@@ -149,47 +182,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           notifyNativeParent('upstreamops.session.expired')
       })
     return () => {
-      cancelled = true
+      authRequest.current++
     }
   }, [applyMe])
 
-  // 注册全局 401 回调：让 apiFetch 在任何业务请求 401 时把我们打回登录页。
-  // 鉴权关闭时不可能拿到 401，这里也无害。
-  useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setNativeSessionExpired(true)
-      setAuthDisabled(false)
-      setUsername(null)
-      setPermissions(null)
-      setStatus('anonymous')
-    })
-    return () => setUnauthorizedHandler(null)
+  const clearSession = useCallback((expired: boolean) => {
+    authRequest.current++
+    setNativeSessionExpired(expired)
+    setNativeUserID(null)
+    setNativePartialScope(false)
+    setNativeKeyMutationAllowed(undefined)
+    setAuthDisabled(false)
+    setIsSuperAdmin(false)
+    setUsername(null)
+    setDisplayName(null)
+    setPermissions(null)
+    setPermissionsVersion(0)
+    setElevatedUntil(0)
+    setMustChangePassword(false)
+    setStatus('anonymous')
   }, [])
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => clearSession(true))
+    return () => setUnauthorizedHandler(null)
+  }, [clearSession])
 
   const login = useCallback(
     async (u: string, p: string) => {
+      const request = ++authRequest.current
       const res = await apiFetch<LoginResponse>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username: u, password: p }),
         skipAuthErrorHandler: true,
       })
+      if (request !== authRequest.current) return
       if (res.auth_disabled) {
-        setAuthDisabled(true)
-        setIsSuperAdmin(true)
-        setPermissions(new Set())
+        applyMe(res)
       } else {
-        setAuthDisabled(false)
-        setMustChangePassword(Boolean(res.must_change_password))
         // 登录后立即拉全量权限视图。
         const me = await apiFetch<MeResponse>('/auth/me', {
           skipAuthErrorHandler: true,
         })
-        applyMe({
-          ...me,
-          must_change_password: res.must_change_password,
-        } as MeResponse)
+        if (request !== authRequest.current) return
+        setMustChangePassword(Boolean(res.must_change_password))
+        applyMe(me)
       }
-      setStatus('authenticated')
     },
     [applyMe]
   )
@@ -197,20 +235,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     if (authProvider === 'newapi') {
       notifyNativeParent('upstreamops.logout')
-      setNativeSessionExpired(true)
-      setStatus('anonymous')
+      clearSession(true)
       return
     }
+    const request = ++authRequest.current
     // 鉴权关闭时 logout 按钮在 UI 上不会展示，这里仍保留兜底逻辑
     await apiFetch('/auth/logout', {
       method: 'POST',
       skipAuthErrorHandler: true,
     }).catch(() => {})
-    setUsername(null)
-    setPermissions(null)
-    setElevatedUntil(0)
-    setStatus('anonymous')
-  }, [authProvider])
+    if (request === authRequest.current) clearSession(false)
+  }, [authProvider, clearSession])
 
   const stepUp = useCallback(
     async (password: string) => {
@@ -251,6 +286,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       nativeUserID,
       nativeSessionExpired,
       nativePartialScope,
+      nativeKeyMutationAllowed,
       username,
       displayName,
       authDisabled,
@@ -272,6 +308,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       nativeUserID,
       nativeSessionExpired,
       nativePartialScope,
+      nativeKeyMutationAllowed,
       username,
       displayName,
       authDisabled,
@@ -290,7 +327,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
   return (
     <AuthContext.Provider value={value}>
-      {children}
+      <QuerySessionContext.Provider value={querySession?.fetchShared ?? null}>
+        {children}
+      </QuerySessionContext.Provider>
       {/* 全站唯一的 step-up 口令对话框：任何 apiFetch 命中 403 step_up_required
           都会经全局提示器弹到这里，验证通过后原请求自动重放。 */}
       {authProvider !== 'newapi' && <GlobalStepUpDialog />}

@@ -1,7 +1,6 @@
 "use client"
 
-import { apiFetch } from "@/lib/api"
-import { createSharedQueryFetcher } from "@/lib/shared-query"
+import type { SharedQueryFetcher } from "@/lib/shared-query"
 import { useQuery, type QueryState } from "@/lib/use-query"
 import type {
   AppVersion,
@@ -43,10 +42,12 @@ import type {
 
 export type { QueryState } from "@/lib/use-query"
 
-const fetchShared = createSharedQueryFetcher(apiFetch)
+function loadPath<T>(path: string, tick: number, force: boolean, fetchShared: SharedQueryFetcher) {
+  return fetchShared<T>(path, tick, force)
+}
 
 function useApi<T>(path: string | null, watchRefresh = true): QueryState<T> {
-  return useQuery<T>(path, fetchShared, watchRefresh)
+  return useQuery<T>(path, loadPath, watchRefresh)
 }
 
 export function useDashboardSummary() {
@@ -69,7 +70,7 @@ function channelKey(ids: number[]) {
   return [...new Set(ids)].sort((a, b) => a - b).join(",")
 }
 
-async function loadQuotaSummary(key: string, tick: number, force: boolean): Promise<SubscriptionQuotaSummary> {
+async function loadQuotaSummary(key: string, tick: number, force: boolean, fetchShared: SharedQueryFetcher): Promise<SubscriptionQuotaSummary> {
   const ids = key ? key.split(",") : []
   const results = await Promise.all(ids.map((id) =>
     fetchShared<ChannelSubscriptionUsageInfo>(`/channels/${id}/subscription-usage`, tick, force),
@@ -205,7 +206,7 @@ export function useChannelRates(channelID: number | null) {
   return useApi<RateSnapshot[]>(channelID == null ? null : `/channels/${channelID}/rates`)
 }
 
-async function loadRates(key: string, tick: number, force: boolean) {
+async function loadRates(key: string, tick: number, force: boolean, fetchShared: SharedQueryFetcher) {
   const rates = await Promise.all(key.split(",").map((id) =>
     fetchShared<RateSnapshot[]>(`/channels/${id}/rates`, tick, force),
   ))
