@@ -109,7 +109,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const authRequest = useRef(0)
   const activeGeneration = useRef(0)
   const [sessionGeneration, setSessionGeneration] = useState(0)
-  const pendingLogout = useRef<Promise<void> | null>(null)
+  // The browser applies Set-Cookie before a response reaches our session
+  // checks. Serialize standalone cookie writers, including failed attempts,
+  // without delaying local logout or swallowing the caller's own error.
+  const cookieWrite = useRef<Promise<void> | null>(null)
+  const writeCookie = useCallback(<T,>(send: () => Promise<T>) => {
+    const result = cookieWrite.current ? cookieWrite.current.then(send) : send()
+    const settled = result.then(() => {}, () => {})
+    cookieWrite.current = settled
+    void settled.then(() => {
+      if (cookieWrite.current === settled) cookieWrite.current = null
+    })
+    return result
+  }, [])
 
   // Every accepted /me starts a fresh generation. Scope membership may
   // change even when the username and permissions_version stay the same.
@@ -220,15 +232,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(
     async (u: string, p: string) => {
       const request = ++authRequest.current
-      // Let the previous logout finish expiring its cookie before a new login.
-      if (pendingLogout.current) await pendingLogout.current
-      if (request !== authRequest.current) return
-      const res = await apiFetch<LoginResponse>('/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username: u, password: p }),
-        skipAuthErrorHandler: true,
+      const res = await writeCookie(async () => {
+        if (request !== authRequest.current) return
+        return apiFetch<LoginResponse>('/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ username: u, password: p }),
+          skipAuthErrorHandler: true,
+          skipStepUp: true,
+        })
       })
-      if (request !== authRequest.current) return
+      if (!res || request !== authRequest.current) return
       if (res.auth_disabled) {
         applyMe(res)
       } else {
@@ -241,7 +254,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         applyMe(me)
       }
     },
-    [applyMe]
+    [applyMe, writeCookie]
   )
 
   const logout = useCallback(async () => {
@@ -252,14 +265,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return
     }
     // 鉴权关闭时 logout 按钮在 UI 上不会展示，这里仍保留兜底逻辑
-    const pending = apiFetch<void>('/auth/logout', {
+    await writeCookie(() => apiFetch<void>('/auth/logout', {
       method: 'POST',
       skipAuthErrorHandler: true,
-    }).catch(() => {})
-    pendingLogout.current = pending
-    await pending
-    if (pendingLogout.current === pending) pendingLogout.current = null
-  }, [authProvider, clearSession, sessionGeneration])
+      skipStepUp: true,
+    })).catch(() => {})
+  }, [authProvider, clearSession, sessionGeneration, writeCookie])
 
   const stepUp = useCallback(
     async (password: string) => {
@@ -268,18 +279,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         notifyNativeParent('upstreamops.security')
         return
       }
-      const res = await apiFetch<{ elevated_until?: number }>('/auth/step-up', {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-        skipAuthErrorHandler: true,
-        skipStepUp: true,
+      const res = await writeCookie(async () => {
+        if (status !== 'authenticated' || sessionGeneration !== activeGeneration.current) return
+        return apiFetch<{ elevated_until?: number }>('/auth/step-up', {
+          method: 'POST',
+          body: JSON.stringify({ password }),
+          skipAuthErrorHandler: true,
+          skipStepUp: true,
+        })
       })
-      if (sessionGeneration !== activeGeneration.current) return
+      if (!res || sessionGeneration !== activeGeneration.current) return
       setElevatedUntil(
         res.elevated_until ?? Math.floor(Date.now() / 1000) + 300
       )
     },
-    [authProvider, sessionGeneration]
+    [authProvider, sessionGeneration, status, writeCookie]
   )
 
   const can = useCallback(

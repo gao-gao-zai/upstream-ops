@@ -115,8 +115,8 @@ it.each(['response', 'verification'])('prevents old step-up actions crossing ses
   expect(await pending).toBeInstanceOf(StepUpRequiredError)
 })
 
-it('settles the open step-up and all waiting requests on logout, ignoring a late verification', async () => {
-  const { reads } = sessionFixture()
+it('clears the prompt queue immediately and sends cookie writes in step-up, logout, login order', async () => {
+  const { reads, logout, login, me } = sessionFixture()
   const { result } = renderHook(useAuth, { wrapper })
   await waitFor(() => expect(result.current.status).toBe('authenticated'))
   const edits = [edit(), edit()]
@@ -127,14 +127,62 @@ it('settles the open step-up and all waiting requests on logout, ignoring a late
   fireEvent.change(screen.getByLabelText('登录口令'), { target: { value: 'fixture' } })
   fireEvent.click(screen.getByRole('button', { name: '确认' }))
   expect(reads[2].path).toMatch(/\/auth\/step-up$/)
-  await act(async () => result.current.logout())
+  let finishLogout!: (value: Response) => void
+  logout.mockImplementationOnce(() => new Promise<Response>((resolve) => { finishLogout = resolve }))
+  let signingOut!: Promise<void>
+  act(() => { signingOut = result.current.logout() })
+  expect(result.current.status).toBe('anonymous')
   expect(screen.queryByRole('dialog')).toBeNull()
   for (const pending of edits) expect(await pending).toBeInstanceOf(StepUpRequiredError)
-  await act(async () => result.current.login('first', 'fixture'))
+  me.username = 'second'
+  const signingIn = result.current.login(me.username, 'fixture')
+  expect(logout).not.toHaveBeenCalled()
+  expect(login).not.toHaveBeenCalled()
   await act(async () => reads[2].resolve(response({ elevated_until: 123 })))
+  expect(logout).toHaveBeenCalledTimes(1)
+  expect(login).not.toHaveBeenCalled()
+  expect(result.current.status).toBe('anonymous')
+  expect(result.current.elevatedUntil).toBe(0)
+  await act(async () => {
+    finishLogout(response({ ok: true }))
+    await signingOut
+    await signingIn
+  })
+  expect(login).toHaveBeenCalledTimes(1)
+  expect(result.current.username).toBe('second')
   expect(result.current.elevatedUntil).toBe(0)
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(reads).toHaveLength(3)
+})
+
+it.each([200, 403])('waits for a pending step-up (%i) before login after a 401 without explicit logout', async (status) => {
+  const { reads, logout, login, me } = sessionFixture()
+  const { result } = renderHook(useAuth, { wrapper })
+  await waitFor(() => expect(result.current.status).toBe('authenticated'))
+  const verifying = result.current.stepUp('fixture').catch((error: unknown) => error)
+  const queued = result.current.stepUp('queued fixture')
+  const expired = apiFetch('/channels')
+  expect(reads.map(({ path }) => path)).toEqual(['/api/auth/step-up', '/api/channels'])
+  await act(async () => {
+    reads[1].resolve(response(null, 401))
+    await expect(expired).rejects.toMatchObject({ status: 401 })
+  })
+  expect(result.current.status).toBe('anonymous')
+  me.username = 'second'
+  const signingIn = result.current.login(me.username, 'fixture')
+  expect(login).not.toHaveBeenCalled()
+  await act(async () => {
+    reads[0].resolve(response({ elevated_until: 123 }, status))
+    if (status === 403) expect(await verifying).toMatchObject({ status })
+    else expect(await verifying).toBeUndefined()
+    await queued
+    await signingIn
+  })
+  expect(reads).toHaveLength(2)
+  expect(logout).not.toHaveBeenCalled()
+  expect(login).toHaveBeenCalledTimes(1)
+  expect(result.current.username).toBe('second')
+  expect(result.current.elevatedUntil).toBe(0)
 })
 
 it('keeps same-session verification functional and retries exactly once', async () => {
