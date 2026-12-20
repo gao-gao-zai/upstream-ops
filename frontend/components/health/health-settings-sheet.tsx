@@ -1275,6 +1275,10 @@ export default function TargetSettingsSheet({
       toast.error(t('Complete all numeric fields before saving.'))
       return
     }
+    if (snapshot.invalidRange) {
+      toast.error(t('Enter a number within the allowed range.'))
+      return
+    }
     setSubmitting(action)
     try {
       if (action === 'preview' || thresholdsChanged) {

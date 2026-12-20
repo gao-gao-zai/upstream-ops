@@ -10,6 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { apiFetch } from '@/lib/api'
 import type { HealthSettings } from '@/lib/api-types'
+import { healthSettingsSnapshot } from '@/components/health/health-settings-draft'
 
 import HealthPage from '../health-page'
 
@@ -843,7 +844,8 @@ it('invalidates the manual preview when the request changes and previews again o
   expect(await within(sheet).findByText('阈值预演')).toBeVisible()
   expect(settingsWrites()).toHaveLength(1)
   fireEvent.change(within(sheet).getByLabelText('健康数据采集间隔（秒）'), {
-    target: { value: '60' },
+    // The fixture has a 60s half-open observation period (at least two polls).
+    target: { value: '20' },
   })
   expect(within(sheet).queryByText('阈值预演')).toBeNull()
   fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
@@ -858,10 +860,14 @@ it('invalidates the manual preview when the request changes and previews again o
   ])
 })
 
-it('blocks preview and save after a cleared threshold is unmounted', async () => {
+it.each([
+  ['保守可用率 ≤ (%)', ''],
+  ['评估窗口（秒）', '0'],
+])('blocks preview and save after an invalid %s is unmounted', async (label, value) => {
   const sheet = await openSettings()
-  editOpenThreshold(sheet, '')
-  expect(within(sheet).getByLabelText('保守可用率 ≤ (%)')).toHaveValue(null)
+  editOpenThreshold(sheet, '65.5')
+  fireEvent.change(within(sheet).getByLabelText(label), { target: { value } })
+  expect(within(sheet).getByLabelText(label)).toHaveValue(value === '' ? null : 0)
   fireEvent.click(
     within(sheet).getByRole('button', { name: /Health state thresholds/ })
   )
@@ -881,6 +887,76 @@ it('blocks preview and save after a cleared threshold is unmounted', async () =>
   expect(save).toBeEnabled()
   fireEvent.click(save)
   expect(settingsWrites()).toEqual([])
+})
+
+it('rejects a hidden channel policy with a zero window, then saves valid zeros and inherited timing', async () => {
+  const sheet = await openSettings()
+  async function editPolicy() {
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Edit policy for Channel 1' }))
+    return screen.findByRole('dialog', { name: 'Channel 1 的渠道策略' })
+  }
+  async function closePolicy(dialog: HTMLElement) {
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Back to channels' }))
+    await waitFor(() => expect(dialog).not.toBeInTheDocument())
+  }
+  const policy = await editPolicy()
+  fireEvent.click(within(policy).getByRole('switch', { name: 'Override health thresholds' }))
+  fireEvent.change(within(policy).getByLabelText('评估窗口（秒）'), { target: { value: '0' } })
+  await closePolicy(policy)
+  const save = within(sheet).getByRole('button', { name: 'Save settings' })
+  expect(save).toBeEnabled()
+  fireEvent.click(save)
+  expect(settingsWrites()).toEqual([])
+
+  const reopened = await editPolicy()
+  const evaluationWindow = within(reopened).getByLabelText('评估窗口（秒）')
+  expect(evaluationWindow).toHaveValue(0)
+  fireEvent.change(evaluationWindow, { target: { value: '31' } })
+  fireEvent.change(within(reopened).getByLabelText('允许失败数'), { target: { value: '0' } })
+  await closePolicy(reopened)
+  fireEvent.click(save)
+  await waitFor(() => expect(settingsWrites()).toHaveLength(2))
+  const [preview, saved] = settingsWrites()
+  expect(preview[0]).toBe('/health/settings/preview')
+  expect(saved[0]).toBe('/health/settings')
+  expect(saved[1]?.body).toBe(preview[1]?.body)
+  expect(JSON.parse(String(saved[1]?.body)).channels[0]).toMatchObject({
+    threshold_overrides: { evaluation_window_seconds: 31, half_open: { maximum_failures: 0 } },
+    overrides: { poll_interval_seconds: null, backfill_delay_seconds: null },
+  })
+})
+
+it('checks the channel poll interval only for supplied policies and preserves valid zero counters', () => {
+  const { defaults, targets } = structuredClone(settings)
+  const snapshot = () => healthSettingsSnapshot(defaults, targets)
+  const target = targets[0]
+  target.poll_interval_seconds_override = 60
+  target.threshold_overrides = null
+  expect(snapshot().invalidRange).toBe(false)
+  const policy = structuredClone(defaults.thresholds)
+  target.threshold_overrides = policy
+  expect(snapshot().invalidRange).toBe(true)
+  policy.half_open.observation_seconds = 120
+  policy.half_open.maximum_failures = 0
+  policy.half_open.open_cooldown_seconds = 0
+  policy.open.enter_for_seconds = 0
+  policy.degraded.enter_for_seconds = 0
+  policy.healthy.recover_for_seconds = 0
+  expect(snapshot().invalidRange).toBe(false)
+  target.backfill_delay_seconds_override = 0
+  expect(snapshot().invalidRange).toBe(true)
+  target.backfill_delay_seconds_override = null
+  target.poll_interval_seconds_override = 0
+  expect(snapshot().invalidRange).toBe(true)
+  target.poll_interval_seconds_override = null
+  expect(snapshot().invalidRange).toBe(false)
+  policy.evaluation_window_seconds = 86400
+  expect(snapshot().invalidRange).toBe(false)
+  policy.evaluation_window_seconds = 86401
+  expect(snapshot().invalidRange).toBe(true)
+  target.threshold_overrides = null
+  defaults.probe_timeout_seconds = 0
+  expect(snapshot().invalidRange).toBe(true)
 })
 
 it('keeps drafts open after a failed save and saves percentage thresholds as ratios', async () => {

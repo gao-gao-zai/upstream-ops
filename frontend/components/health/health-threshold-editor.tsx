@@ -234,7 +234,7 @@ export function ThresholdEditor({
           label='评估窗口（秒）'
           value={value.evaluation_window_seconds}
           min='30'
-          step='30'
+          max='86400'
           onChange={(next) =>
             onChange({ ...value, evaluation_window_seconds: next })
           }
@@ -247,6 +247,7 @@ export function ThresholdEditor({
           <NumberField
             label='样本过期（秒）'
             value={value.unknown.stale_after_seconds}
+            min='1'
             onChange={(next) =>
               updateSection('unknown', { stale_after_seconds: next })
             }
