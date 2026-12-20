@@ -90,8 +90,9 @@ type Forwarder struct {
 	backlogLimit time.Duration
 	maxBody      int
 
-	statusMu sync.RWMutex
-	status   BridgeStatus
+	statusMu     sync.RWMutex
+	status       BridgeStatus
+	replayFailed bool
 
 	wake      chan struct{}
 	cancel    context.CancelFunc
@@ -171,7 +172,21 @@ func (f *Forwarder) Status() BridgeStatus {
 	}
 	f.statusMu.RLock()
 	defer f.statusMu.RUnlock()
-	return f.status
+	status := f.status
+	// A successful log read clears a storage outage, but only an ACK
+	// can clear a failed delivery (including one without an HTTP status).
+	status.Healthy = status.Healthy && !f.replayFailed
+	return status
+}
+
+func (f *Forwarder) recordReplay(pending int, err error) {
+	f.statusMu.Lock()
+	defer f.statusMu.Unlock()
+	f.status.PendingCount = pending
+	f.replayFailed = err != nil
+	if err != nil {
+		f.status.LastErrorAt = time.Now()
+	}
 }
 
 func (f *Forwarder) recordPending(count int) {
@@ -223,6 +238,7 @@ func (f *Forwarder) run(ctx context.Context) {
 	backoff := f.backoffMin
 	for ctx.Err() == nil {
 		more, err := f.fill(s)
+		f.recordReplay(len(s.pending), err)
 		if err != nil {
 			f.log.Warn("native notify replay failed", "sequence", s.cursor, "err", err)
 			if !wait(ctx, backoff, nil) {
@@ -269,6 +285,7 @@ func (f *Forwarder) open(ctx context.Context) (*stream, bool) {
 		if err == nil {
 			return s, true
 		}
+		f.recordReplay(0, err)
 		f.log.Warn("native notify forwarder unavailable; retrying", "err", err)
 		if !wait(ctx, backoff, nil) {
 			return nil, false

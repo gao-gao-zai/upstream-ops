@@ -1,0 +1,94 @@
+package nativenotify
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestReplayHealthRecoversWithoutInventingAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := &retentionBus{fakeBus: newFakeBus(), failEarliest: true}
+		bus.offsets[Consumer] = 0
+		bus.publishFiltered(1)
+		client := &fakePusher{}
+		f, err := newForwarder(Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: client})
+		require.NoError(t, err)
+		f.start(context.Background())
+		defer f.Close()
+		synctest.Wait()
+		first := f.Status()
+		require.True(t, first.Enabled)
+		require.False(t, first.Healthy)
+		require.False(t, first.LastErrorAt.IsZero())
+		require.Zero(t, first.LastErrorStatus)
+		require.Zero(t, bus.reads)
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		second := f.Status()
+		require.Equal(t, time.Second, second.LastErrorAt.Sub(first.LastErrorAt))
+		bus.failEarliest = false
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.False(t, f.Status().Healthy, "second retry waits two seconds")
+		require.Zero(t, bus.reads)
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		recovered := f.Status()
+		require.True(t, recovered.Healthy)
+		require.Equal(t, second.LastErrorAt, recovered.LastErrorAt)
+		require.True(t, recovered.LastAckAt.IsZero())
+		require.Equal(t, 1, bus.reads)
+		require.Zero(t, client.calls())
+	})
+}
+
+func TestReplayRecoveryDoesNotClearPendingDeliveryFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bus := &retentionBus{fakeBus: newFakeBus()}
+		bus.offsets[Consumer] = 0
+		bus.publishForwardable(1)
+		client := &fakePusher{}
+		f, err := newForwarder(Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: client})
+		require.NoError(t, err)
+		f.flushDelay = 0
+		var beforeAck BridgeStatus
+		client.respond = func(decodedBatch) int {
+			if client.calls() == 1 {
+				return 503
+			}
+			beforeAck = f.Status()
+			return 204
+		}
+		f.start(context.Background())
+		defer f.Close()
+		synctest.Wait()
+		require.Equal(t, 503, f.Status().LastErrorStatus)
+		bus.failEarliest = true
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.False(t, f.Status().Healthy)
+		require.Equal(t, 1, f.Status().PendingCount)
+		require.Equal(t, 1, client.calls())
+		require.Zero(t, bus.offset())
+
+		bus.failEarliest = false
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, client.calls())
+		require.False(t, beforeAck.Healthy)
+		require.Equal(t, 503, beforeAck.LastErrorStatus)
+		require.True(t, beforeAck.LastAckAt.IsZero())
+		acked := f.Status()
+		require.True(t, acked.Healthy)
+		require.False(t, acked.LastAckAt.IsZero())
+		require.Zero(t, acked.LastErrorStatus)
+		require.Zero(t, acked.PendingCount)
+		require.EqualValues(t, 1, bus.offset())
+	})
+}

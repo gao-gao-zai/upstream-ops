@@ -123,7 +123,6 @@ func (f *Forwarder) read(s *stream) (bool, error) {
 	if len(s.pending) == 0 {
 		s.last = s.cursor
 	}
-	f.recordPending(len(s.pending))
 	return len(events) == replayLimit, nil
 }
 
@@ -136,6 +135,28 @@ func (f *Forwarder) checkExpired(s *stream) error {
 	earliest, err := f.events.EarliestSequence()
 	if err != nil {
 		return fmt.Errorf("read earliest event sequence: %w", err)
+	}
+	if earliest == 0 {
+		// The allocator commits with the event rows and survives retention.
+		// Confirm the log is still empty AFTER sampling it: an append between
+		// the first read and the watermark must be replayed normally.
+		through, err := f.offsets.HighWatermark()
+		if err != nil {
+			return fmt.Errorf("read empty log high watermark: %w", err)
+		}
+		if through <= s.cursor {
+			return nil
+		}
+		earliest, err = f.events.EarliestSequence()
+		if err != nil {
+			return fmt.Errorf("confirm empty event log: %w", err)
+		}
+		if earliest == 0 || earliest > through {
+			// No records through this watermark survive. Any later appends
+			// belong to the next replay, even if already visible here.
+			f.replaceWithGap(s, "expired", through)
+			return nil
+		}
 	}
 	if earliest > s.cursor+1 {
 		return f.foldGap(s, "expired", earliest-1)
@@ -155,7 +176,11 @@ func (f *Forwarder) foldGap(s *stream, reason string, knownThrough uint64) error
 	}
 	// Explicitly sequenced records can be ahead of the allocator. Cover
 	// at least the known expired prefix or the backlog we have read.
-	through = max(through, knownThrough)
+	f.replaceWithGap(s, reason, max(through, knownThrough))
+	return nil
+}
+
+func (f *Forwarder) replaceWithGap(s *stream, reason string, through uint64) {
 	oldest := int64(0)
 	if len(s.pending) > 0 && !s.pending[0].occurred.IsZero() {
 		oldest = s.pending[0].occurred.Unix()
@@ -173,7 +198,6 @@ func (f *Forwarder) foldGap(s *stream, reason string, knownThrough uint64) error
 	s.cursor = through
 	f.project.forget()
 	s.batch, s.splitThrough, s.gap = 0, 0, true
-	return nil
 }
 
 // skipRecovery settles only the rejected success. It may have suppressed
