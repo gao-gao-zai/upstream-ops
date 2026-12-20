@@ -209,6 +209,7 @@ try {
     ['desktop', { width: 1440, height: 1000 }],
     ['mobile', { width: 390, height: 844 }],
     ['tablet', { width: 768, height: 1024 }],
+    ['reader', { width: 768, height: 1024 }],
     ['english', { width: 390, height: 844 }, 'en-US'],
     ...(managed ? [['partial', { width: 390, height: 844 }]] : []),
   ]) {
@@ -223,6 +224,10 @@ try {
       if (u.origin !== origin) return route.abort()
       const p = u.pathname.replace(/^\/upstreamops-app/, '')
       if (!p.startsWith('/api/')) return route.continue()
+      if (!u.pathname.startsWith(`${prefix}api/`)) {
+        errors.push(`Wrong API mount: ${u.pathname}`)
+        return route.abort()
+      }
       requests.push({
         method: req.method(),
         path: p,
@@ -233,7 +238,9 @@ try {
       if (p === '/api/auth/me') {
         data = {
           username: 'fixture',
-          permissions: ['health:read', 'health:manage', 'health:operate'],
+          permissions: name === 'reader'
+            ? ['health:read']
+            : ['health:read', 'health:manage', 'health:operate'],
           ...(managed && {
             auth_provider: 'newapi',
             native_user_id: 17,
@@ -320,6 +327,18 @@ try {
     const page = await ctx.newPage()
     page.on('pageerror', (e) => errors.push(e.message))
     await page.goto(`${origin}${prefix}health`)
+    if (name === 'reader') {
+      const collect = page.getByRole('button', { name: '立即采集', exact: true })
+      await collect.waitFor()
+      assert(await collect.isDisabled())
+      await page.getByRole('button', { name: '健康配置', exact: true }).click()
+      await page.getByRole('dialog').getByText('渠道 01', { exact: true }).waitFor()
+      assert(!requests.some((r) => r.method !== 'GET'))
+      assert.deepEqual(errors, [])
+      findings.push({ viewport: name, prefix, read_without_collection: true })
+      await ctx.close()
+      continue
+    }
     if (partial) {
       for (const label of ['健康配置', '打开设置', '立即采集']) {
         const button = page.getByRole('button', { name: label, exact: true })

@@ -24,7 +24,7 @@ vi.mock('@/lib/i18n', async () => {
   return { rechargeI18n: instance }
 })
 vi.mock('@/lib/auth-context', () => ({
-  useAuth: () => ({ nativePartialScope: false }),
+  useAuth: () => ({ nativePartialScope: false, can: () => true }),
 }))
 vi.mock('@/lib/api', () => ({
   apiFetch: vi.fn(),

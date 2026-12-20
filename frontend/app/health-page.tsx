@@ -623,7 +623,8 @@ function ChannelDetailSheet({
 
 export default function HealthPage() {
   const { t } = useTranslation(undefined, { i18n: rechargeI18n })
-  const { nativePartialScope } = useAuth()
+  const { nativePartialScope, can } = useAuth()
+  const canCollect = !nativePartialScope && can("health:operate")
   const [window, setWindow] = useState<HealthWindow>("1h")
   const [scope, setScope] = useState<ChannelScope>("current")
   const [stateFilter, setStateFilter] = useState<HealthState | "all">("all")
@@ -659,6 +660,7 @@ export default function HealthPage() {
   }, [overview.data, scope, stateFilter, groupFilter, showInvalidGroups, invalidGroupNames])
 
   async function collect() {
+    if (!canCollect) return
     setCollecting(true)
     try {
       await apiFetch("/health/collect", { method: "POST" })
@@ -672,10 +674,11 @@ export default function HealthPage() {
   }
 
   async function collectProbeUsage() {
+    if (!canCollect) return
     setCollectingProbeUsage(true)
     try {
       await apiFetch("/health/probe-usage/collect", { method: "POST" })
-      await overview.refetch()
+      overview.refetch()
       toast.success("探测实际消费已刷新")
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "刷新探测消费失败")
@@ -713,7 +716,7 @@ export default function HealthPage() {
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
             {overview.data ? `${dateTime(overview.data.start)} 至 ${dateTime(overview.data.end)}` : "加载中"}
-            {" · "}页面 15 秒刷新，采集间隔可在配置中调整
+            {" · "}页面可见时每 30 秒刷新，采集间隔可在配置中调整
           </p>
         </div>
         <div className="grid w-full gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
@@ -742,7 +745,7 @@ export default function HealthPage() {
               {settingsLoading ? <Loader2 className="size-3.5 animate-spin" /> : <Settings2 className="size-3.5" />}
               {settingsLoading ? "加载中" : "健康配置"}
             </Button>
-            <Button size="sm" onClick={() => void collect()} disabled={collecting || nativePartialScope}>
+            <Button size="sm" onClick={() => void collect()} disabled={collecting || !canCollect}>
               {collecting ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
               立即采集
             </Button>
@@ -826,7 +829,7 @@ export default function HealthPage() {
               variant="outline"
               size="sm"
               onClick={() => void collectProbeUsage()}
-              disabled={collectingProbeUsage || nativePartialScope}
+              disabled={collectingProbeUsage || !canCollect}
               title="从上游刷新探测专用 Key 的实际用量"
             >
               <RefreshCw className={cn("size-4", collectingProbeUsage && "animate-spin")} />
