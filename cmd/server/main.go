@@ -53,6 +53,24 @@ func main() {
 // Return startup and listener errors through the cleanup stack. In network
 // mode the host lease can already be held before configuration is loaded.
 func runServer() int {
+	return runWorker(func() {
+		// Keep this armed through the last deferred cleanup, including lease release.
+		// A blocked stderr must not hold up the hard exit either.
+		time.AfterFunc(shutdownDeadline, func() { os.Exit(1) })
+		time.AfterFunc(shutdownDeadline-time.Second, func() {
+			fmt.Fprintf(os.Stderr, "shutdown approaching deadline; forcing exit at %s\n", shutdownDeadline)
+		})
+	})
+}
+
+func runWorker(armDeadline func()) int {
+	beginShutdown := sync.OnceFunc(armDeadline)
+	// Startup errors bypass the serving loop. The first deferred stop must
+	// start the same deadline before it waits for any background work.
+	cleanup := func(stop func()) {
+		beginShutdown()
+		stop()
+	}
 	configPath := flag.String("config", "", "path to config.yaml (optional; env vars also supported)")
 	migrateOnly := flag.Bool("migrate-only", false, "apply database migrations and exit without starting services or upstream requests")
 	resetAdmin := flag.String("reset-admin", "", "reset (or create) a super admin account with a generated password, then exit; e.g. --reset-admin --username admin")
@@ -70,11 +88,11 @@ func runServer() int {
 		return 1
 	}
 	native, err := mode.initializeNative(integration.nativeStdin, os.Stdin)
+	defer cleanup(native.close)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	defer native.close()
 	nativeVerifier, nativeDataClient := native.verifier, native.client
 	if mode.managed() {
 		_ = os.Setenv("MANAGED_MODE", "true")
@@ -228,7 +246,7 @@ func runServer() int {
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	closeNativeKeys := downstreamSvc.StartNativeKeyInventory(context.Background(), channelSvc, log)
-	defer closeNativeKeys()
+	defer cleanup(closeNativeKeys)
 	dispatcher := notify.NewDispatcher(notifies, cipher, log, notify.Policy{
 		NotificationPrefix:                       cfg.App.NotificationPrefix,
 		BatchRateChanges:                         cfg.Notifications.BatchRateChanges,
@@ -272,7 +290,7 @@ func runServer() int {
 				LastErrorStatus: st.LastErrorStatus,
 			}
 		})
-		defer notifyForwarder.Close()
+		defer cleanup(notifyForwarder.Close)
 	}
 	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, healthRepo, downstreamSvc, log)
 	if err != nil {
@@ -287,9 +305,7 @@ func runServer() int {
 		log.Error("start strategy event trigger consumer failed", "err", err)
 		return 1
 	}
-	defer func() {
-		strategyEventTriggers.Close()
-	}()
+	defer cleanup(strategyEventTriggers.Close)
 
 	// Establish consumer offsets before the first passive snapshot can commit.
 	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
@@ -297,7 +313,7 @@ func runServer() int {
 		log.Error("native log events initialization failed")
 		return 1
 	}
-	defer closeNativeEvents()
+	defer cleanup(closeNativeEvents)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
 		value := scheduler.New(scfg, monitorSvc, monLogs, rates, notifies, announcements, captchas, cipher, pcfg, marginSvc, healthSvc, strategySvc, log)
@@ -311,7 +327,7 @@ func runServer() int {
 		log.Error("start scheduler failed", "err", err)
 		return 1
 	}
-	defer sch.Stop()
+	defer cleanup(sch.Stop)
 	runtimeMgr := runtimeconfig.New(
 		resolvedConfigPath,
 		cfg.Security.AppSecret,
@@ -383,14 +399,7 @@ func runServer() int {
 
 	networkHandlers := map[string]http.Handler{"admin": router}
 
-	// Keep failure latched even if a signal or lease loss wins the select.
-	// Concurrent listener failures must never wait for a second receiver.
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	listenerFailed := make(chan struct{})
-	reportFailure := sync.OnceFunc(func() { close(listenerFailed) })
-	var listeners sync.WaitGroup
-
+	var endpoints []serverEndpoint
 	var healthHTTPServer *http.Server
 	if integration.healthUnix != "" || mode == startupNetwork {
 		healthHTTPServer = &http.Server{
@@ -399,12 +408,7 @@ func runServer() int {
 		}
 		networkHandlers["health"] = healthHTTPServer.Handler
 		if mode != startupNetwork {
-			listeners.Go(func() {
-				if err := serve(healthHTTPServer, integration.healthUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					reportFailure()
-					log.Error("managed health server error")
-				}
-			})
+			endpoints = append(endpoints, serverEndpoint{server: healthHTTPServer, socket: integration.healthUnix, failure: "managed health server error"})
 		}
 	}
 	var externalHTTPServer *http.Server
@@ -456,27 +460,7 @@ func runServer() int {
 		}
 		networkHandlers["external"] = externalMux
 		if mode != startupNetwork {
-			listeners.Go(func() {
-				if err := integration.validateExternalListener(mode); err != nil {
-					reportFailure()
-					log.Error(err.Error())
-					return
-				}
-				if err := serve(externalHTTPServer, integration.externalUnix); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					reportFailure()
-					log.Error("external API server error", "err", err)
-				}
-			})
-		}
-		if mode == startupNetwork {
-			log.Info("external API available through mutual-TLS bridge", "path", "/v1/")
-		} else {
-			log.Info(
-				"external API server listening",
-				"addr", externalHTTPServer.Addr,
-				"websocket", "/v1/events/ws",
-				"health_overview", "/v1/health/overview",
-			)
+			endpoints = append(endpoints, serverEndpoint{server: externalHTTPServer, socket: integration.externalUnix, failure: "external API server error"})
 		}
 	} else {
 		log.Info("external API server disabled")
@@ -487,51 +471,95 @@ func runServer() int {
 			return 1
 		}
 	}
-	listeners.Go(func() {
-		var err error
-		if mode == startupNetwork {
-			err = srv.ListenAndServeTLS("", "")
-		} else {
-			err = serve(srv, integration.managedUnix)
-		}
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			reportFailure()
-			log.Error("http server error", "err", err)
-		}
-	})
-	log.Info("http server listening", "addr", srv.Addr)
-	// Publishing can wait for the database. Keep the shutdown deadline
-	// reachable even when a listener fails during that write.
-	startupPublished := make(chan struct{})
-	go func() {
-		defer close(startupPublished)
-		_ = events.Publish(context.Background(), eventbus.Event{
-			Type:    "system.started",
-			Source:  "system",
-			Summary: "UpstreamOps 服务已启动",
-			Data:    map[string]any{"port": cfg.Server.Port, "mode": cfg.Server.Mode},
-		})
-	}()
+	endpoints = append(endpoints, serverEndpoint{server: srv, socket: integration.managedUnix, tls: mode == startupNetwork, failure: "http server error"})
 
+	stop, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	var leaseDone <-chan struct{}
 	if mode == startupNetwork {
 		leaseDone = nativeDataClient.NetworkLeaseDone()
 	}
+	// Keep failure latched even if a signal or lease loss wins the select.
+	listenerFailed := make(chan struct{})
+	reportFailure := sync.OnceFunc(func() {
+		beginShutdown()
+		close(listenerFailed)
+	})
+	var listeners sync.WaitGroup
+	// Bind every required endpoint before serving even one request. A managed
+	// worker with a missing external socket must never fall back to TCP.
+	var validationErr error
+	if externalHTTPServer != nil {
+		validationErr = integration.validateExternalListener(mode)
+	}
+	if validationErr != nil {
+		reportFailure()
+		log.Error(validationErr.Error())
+	} else {
+		for i := range endpoints {
+			if err := endpoints[i].bind(stop); err != nil {
+				reportFailure()
+				log.Error(endpoints[i].failure, "err", err)
+			}
+		}
+	}
+
+	var startupPublished chan error
+	ready := false
 	select {
-	case <-stop:
+	case <-listenerFailed:
+	case <-stop.Done():
+	case <-leaseDone:
+	default:
+		ready = true
+	}
+	if !ready {
+		beginShutdown()
+		for _, endpoint := range endpoints {
+			if endpoint.listener != nil {
+				_ = endpoint.listener.Close()
+			}
+		}
+	} else {
+		for _, endpoint := range endpoints {
+			listeners.Go(func() {
+				if err := endpoint.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					reportFailure()
+					log.Error(endpoint.failure, "err", err)
+				}
+			})
+		}
+		log.Info("http server listening", "addr", srv.Addr)
+		if externalHTTPServer != nil {
+			if mode == startupNetwork {
+				log.Info("external API available through mutual-TLS bridge", "path", "/v1/")
+			} else {
+				log.Info("external API server listening", "addr", externalHTTPServer.Addr,
+					"websocket", "/v1/events/ws", "health_overview", "/v1/health/overview")
+			}
+		}
+		// Do not block signal or listener-failure handling on a database write.
+		startupPublished = make(chan error, 1)
+		go func() {
+			startupPublished <- events.Publish(context.Background(), eventbus.Event{
+				Type:    "system.started",
+				Source:  "system",
+				Summary: "UpstreamOps 服务已启动",
+				Data:    map[string]any{"port": cfg.Server.Port, "mode": cfg.Server.Mode},
+			})
+		}()
+	}
+
+	select {
+	case <-stop.Done():
+		beginShutdown()
 		log.Info("shutdown signal received")
 	case <-listenerFailed:
 		log.Error("shutting down after listener failure")
 	case <-leaseDone:
+		beginShutdown()
 		log.Error("network bridge lease lost; stopping independent worker")
 	}
-	// Hard deadline below docker stop's 60s used by deployments: if any step
-	// still hangs, exit with a log line instead of being SIGKILLed silently.
-	// Never stopped: it must also cover the deferred cleanup after "bye".
-	time.AfterFunc(shutdownDeadline, func() {
-		log.Error("shutdown deadline exceeded; forcing exit", "deadline", shutdownDeadline)
-		os.Exit(1)
-	})
 	closeNativeKeys()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -562,12 +590,17 @@ func runServer() int {
 	stepStarted = time.Now()
 	strategyEventTriggers.Close()
 	log.Info("strategy event triggers stopped", "duration_ms", time.Since(stepStarted).Milliseconds())
-	<-startupPublished
-	_ = events.Publish(context.Background(), eventbus.Event{
-		Type:    "system.shutdown",
-		Source:  "system",
-		Summary: "UpstreamOps 服务已停止",
-	})
+	if startupPublished != nil {
+		if err := <-startupPublished; err != nil {
+			log.Error("publish system.started failed", "err", err)
+		} else if err := events.Publish(context.Background(), eventbus.Event{
+			Type:    "system.shutdown",
+			Source:  "system",
+			Summary: "UpstreamOps 服务已停止",
+		}); err != nil {
+			log.Error("publish system.shutdown failed", "err", err)
+		}
+	}
 	log.Info("bye")
 	select {
 	case <-listenerFailed:
@@ -577,24 +610,43 @@ func runServer() int {
 	}
 }
 
-// Managed mode has no TCP listener. Socket access is limited to the parent
-// gateway, which supplies the verified client IP for login/audit handling.
-func serve(server *http.Server, socket string) error {
-	if socket == "" {
-		return server.ListenAndServe()
+type serverEndpoint struct {
+	server   *http.Server
+	socket   string
+	tls      bool
+	failure  string
+	listener net.Listener
+}
+
+func (e *serverEndpoint) bind(ctx context.Context) error {
+	var lc net.ListenConfig
+	if e.socket == "" {
+		var err error
+		e.listener, err = lc.Listen(ctx, "tcp", e.server.Addr)
+		return err
 	}
-	listener, err := net.Listen("unix", socket)
+	listener, err := lc.Listen(ctx, "unix", e.socket)
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
-	if err := os.Chmod(socket, 0o600); err != nil {
+	if err := os.Chmod(e.socket, 0o600); err != nil {
+		_ = listener.Close()
 		return err
 	}
-	handler := server.Handler
-	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Only the parent gateway has access to the private socket. It supplies
+	// the verified client IP for login and audit handling.
+	handler := e.server.Handler
+	e.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr = "127.0.0.1:0"
 		handler.ServeHTTP(w, r)
 	})
-	return server.Serve(listener)
+	e.listener = listener
+	return nil
+}
+
+func (e serverEndpoint) serve() error {
+	if e.tls {
+		return e.server.ServeTLS(e.listener, "", "")
+	}
+	return e.server.Serve(e.listener)
 }

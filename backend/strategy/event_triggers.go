@@ -116,7 +116,6 @@ type EventTriggerManager struct {
 	closed        bool
 	running       sync.WaitGroup
 	consumeCancel context.CancelFunc
-	consumeWG     sync.WaitGroup
 	workerWake    chan struct{}
 
 	// runCtx parents event-triggered evaluations. Close lets them finish for
@@ -226,14 +225,14 @@ func (m *EventTriggerManager) Start(ctx context.Context, source reliableEventSou
 		return fmt.Errorf("event consumer %q is already running", consumer)
 	}
 	m.consumeCancel = cancel
-	m.consumeWG.Add(2)
+	m.running.Add(2)
 	m.mu.Unlock()
 	go func() {
-		defer m.consumeWG.Done()
+		defer m.running.Done()
 		m.consumeLoop(consumeCtx, source, store, consumer, last)
 	}()
 	go func() {
-		defer m.consumeWG.Done()
+		defer m.running.Done()
 		m.workerLoop(consumeCtx, store, consumer)
 	}()
 	m.wakeWorker()
@@ -305,6 +304,9 @@ func (m *EventTriggerManager) consumeSession(ctx context.Context, source reliabl
 	go buffer.drain(drainCtx, live, overflow)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		events, replayErr := source.Replay(*last, highWatermark, 256)
 		if replayErr != nil {
 			return fmt.Errorf("replay strategy events: %w", replayErr)
@@ -345,7 +347,10 @@ func (m *EventTriggerManager) consumeSession(ctx context.Context, source reliabl
 	}
 }
 
-func (m *EventTriggerManager) handleConsumedEvent(_ context.Context, store eventTriggerStore, consumer string, event eventbus.Event, last *uint64) error {
+func (m *EventTriggerManager) handleConsumedEvent(ctx context.Context, store eventTriggerStore, consumer string, event eventbus.Event, last *uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	trigger, delay, accepted, err := m.classifyEvent(event)
 	if err != nil {
 		if errors.Is(err, errInvalidStrategyEvent) {
@@ -373,6 +378,11 @@ func (m *EventTriggerManager) handleConsumedEvent(_ context.Context, store event
 			DataJSON: string(dataJSON), ReadyAt: now.Add(delay), NextAttemptAt: now.Add(delay),
 		}
 	}
+	// Cancellation during policy lookup leaves this event for the next
+	// replay. Once acknowledged, always advance last with the durable offset.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := store.AcknowledgeStrategyEvent(consumer, event.Sequence, inbox, maxTriggerWait(delay)); err != nil {
 		return fmt.Errorf("save event consumer offset %d: %w", event.Sequence, err)
 	}
@@ -399,7 +409,7 @@ func (m *EventTriggerManager) wakeWorker() {
 }
 
 func (m *EventTriggerManager) workerLoop(ctx context.Context, store eventTriggerStore, consumer string) {
-	for {
+	for ctx.Err() == nil {
 		now := time.Now()
 		items, err := store.OpenStrategyTriggers(consumer, now, 256)
 		if err != nil {
@@ -419,6 +429,9 @@ func (m *EventTriggerManager) workerLoop(ctx context.Context, store eventTrigger
 			continue
 		}
 
+		if ctx.Err() != nil {
+			return
+		}
 		leaseToken := eventbus.NewID()
 		claimed, err := store.ClaimStrategyTriggers(
 			consumer, ids, leaseToken, now, now.Add(6*time.Minute),
@@ -437,7 +450,11 @@ func (m *EventTriggerManager) workerLoop(ctx context.Context, store eventTrigger
 		}
 
 		claimedIDs := strategyTriggerIDs(claimed)
-		err = m.evaluateInboxBatch(ctx, claimed)
+		// Release a claim that raced cancellation without starting a new evaluation.
+		err = ctx.Err()
+		if err == nil {
+			err = m.evaluateInboxBatch(ctx, claimed)
+		}
 		finishedAt := time.Now()
 		if err == nil {
 			completeErr := retryInboxTransition(ctx, func() error {
@@ -714,6 +731,9 @@ func (m *EventTriggerManager) evaluatePending(parent context.Context, pending ma
 	if err != nil {
 		return fmt.Errorf("load strategy policy before event-triggered evaluation: %w", err)
 	}
+	if parent != nil && parent.Err() != nil {
+		return parent.Err()
+	}
 	if policy == nil || !policy.Enabled {
 		return nil
 	}
@@ -762,6 +782,9 @@ func (m *EventTriggerManager) evaluatePending(parent context.Context, pending ma
 			"trigger": planTrigger, "event_triggers": triggers, "cause_types": causeTypes,
 		},
 	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	plan, err := m.target.Evaluate(ctx, planTrigger)
 	if err != nil {
 		_ = m.publisher.Publish(ctx, eventbus.Event{
@@ -811,17 +834,18 @@ func (m *EventTriggerManager) Close() {
 	if consumeCancel != nil {
 		consumeCancel()
 	}
-	m.consumeWG.Wait()
+	// Replay and inbox operations can block inside a store call without a
+	// context. Share the same bounded drain with in-flight evaluations.
 	defer m.runCancel()
 	if waitGroupWithin(&m.running, m.closeGrace) {
 		return
 	}
 	if m.log != nil {
-		m.log.Warn("event-triggered strategy evaluation still running at close; cancelling", "grace", m.closeGrace)
+		m.log.Warn("strategy event workers still running at close; cancelling", "grace", m.closeGrace)
 	}
 	m.runCancel()
 	if !waitGroupWithin(&m.running, m.closeCancelWait) && m.log != nil {
-		m.log.Error("event-triggered strategy evaluation ignored cancellation; abandoning it", "wait", m.closeCancelWait)
+		m.log.Error("strategy event workers ignored cancellation; abandoning them", "wait", m.closeCancelWait)
 	}
 }
 

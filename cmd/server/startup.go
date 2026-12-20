@@ -64,12 +64,13 @@ type nativeDependencies struct {
 	client   *nativedata.Client
 }
 
+// The caller owns deps.close even on error if initialization acquired a lease.
 func (mode startupMode) initializeNative(useStdin bool, stdin io.Reader) (nativeDependencies, error) {
 	switch mode {
 	case startupNetwork:
 		deps, err := networkBootstrap()
 		if err != nil {
-			return nativeDependencies{}, fmt.Errorf("network bridge initialization failed: %w", err)
+			return deps, fmt.Errorf("network bridge initialization failed: %w", err)
 		}
 		return deps, nil
 	case startupManagedUnix:
