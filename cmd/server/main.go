@@ -46,6 +46,12 @@ import (
 const shutdownDeadline = 50 * time.Second
 
 func main() {
+	os.Exit(runServer())
+}
+
+// Return synchronous startup errors through the cleanup stack. In network
+// mode the host lease can already be held before configuration is loaded.
+func runServer() int {
 	configPath := flag.String("config", "", "path to config.yaml (optional; env vars also supported)")
 	migrateOnly := flag.Bool("migrate-only", false, "apply database migrations and exit without starting services or upstream requests")
 	resetAdmin := flag.String("reset-admin", "", "reset (or create) a super admin account with a generated password, then exit; e.g. --reset-admin --username admin")
@@ -60,12 +66,12 @@ func main() {
 	mode, err := integration.resolveMode(os.Getenv("NEWAPI_BRIDGE_ENABLED"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
 	native, err := mode.initializeNative(integration.nativeStdin, os.Stdin)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
 	defer native.close()
 	nativeVerifier, nativeDataClient := native.verifier, native.client
@@ -76,11 +82,11 @@ func main() {
 	cfg, usedConfigPath, err := config.LoadWithPath(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	if nativeDataClient != nil && nativeDataClient.ClusterEnabled() && usedConfigPath == "" {
 		fmt.Fprintln(os.Stderr, "cluster requires an existing shared configuration")
-		os.Exit(1)
+		return 1
 	}
 	resolvedConfigPath := config.ResolvePath(*configPath, usedConfigPath)
 
@@ -90,7 +96,7 @@ func main() {
 	if _, err := os.Stat(resolvedConfigPath); errors.Is(err, os.ErrNotExist) {
 		if err := config.Save(resolvedConfigPath, cfg); err != nil {
 			log.Error("create config failed", "path", resolvedConfigPath, "err", err)
-			os.Exit(1)
+			return 1
 		}
 		log.Info("config created", "path", resolvedConfigPath)
 	}
@@ -98,13 +104,13 @@ func main() {
 	cipher, err := crypto.NewCipher(cfg.Security.AppSecret)
 	if err != nil {
 		log.Error("init cipher failed (set APP_SECRET)", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	if mode == startupNetwork {
 		capabilities, err := nativeDataClient.Capabilities(context.Background())
 		if err != nil || capabilities.RelayIdentityEpoch != nativedata.FingerprintEpoch(cipher.NativeFingerprintKey()) {
 			log.Error("network bridge fingerprint epoch mismatch")
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -114,30 +120,30 @@ func main() {
 	db, err := storage.Open(cfg.Database.ToStorageConfig())
 	if err != nil {
 		log.Error("open database failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	if err := native.guardDatabase(db); err != nil {
 		log.Error("cluster database guard unavailable", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	if err := storage.AutoMigrate(db); err != nil {
 		log.Error("auto migrate failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	if *migrateOnly {
 		log.Info("database migrations completed; no services started")
-		return
+		return 0
 	}
 	identitySvc := identity.NewService(db, log)
 	if mode.managed() {
 		if !cfg.Auth.Enabled {
 			log.Error("managed mode requires authentication")
-			os.Exit(1)
+			return 1
 		}
 		var count int64
 		if err := db.Model(&storage.User{}).Count(&count).Error; err != nil || (count == 0 && cfg.Auth.Password == "") {
 			log.Error("managed mode requires an initial administrator password for an empty database")
-			os.Exit(1)
+			return 1
 		}
 	}
 
@@ -146,15 +152,15 @@ func main() {
 		password, err := identitySvc.ResetAdmin(*resetUsername)
 		if err != nil {
 			log.Error("--reset-admin failed", "err", err)
-			os.Exit(1)
+			return 1
 		}
 		fmt.Fprintf(os.Stderr, "管理员 %s 的口令已重置为：%s\n（请立即登录并修改，本消息不会再次显示）\n", *resetUsername, password)
-		return
+		return 0
 	}
 
 	if err := identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil {
 		log.Error("bootstrap admin failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Auth 默认启用。token secret 缺省回退到 AppSecret；
@@ -172,7 +178,7 @@ func main() {
 		)
 		if err != nil {
 			log.Error("init auth failed (set AUTH_TOKEN_SECRET or APP_SECRET)", "err", err)
-			os.Exit(1)
+			return 1
 		}
 		log.Info("auth enabled (multi-user)", "bootstrap_username", cfg.Auth.Username)
 	} else {
@@ -207,7 +213,7 @@ func main() {
 		cancel()
 		if err != nil {
 			log.Error("native data handshake failed")
-			os.Exit(1)
+			return 1
 		}
 		if !attached {
 			log.Warn("existing foreign downstream retained; local source not attached")
@@ -252,7 +258,7 @@ func main() {
 		})
 		if err != nil {
 			log.Error("native notify forwarder initialization failed")
-			os.Exit(1)
+			return 1
 		}
 		dispatcher.SetNativeBridgeStatusProvider(func() notify.NativeBridgeStatus {
 			st := notifyForwarder.Status()
@@ -270,7 +276,7 @@ func main() {
 	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, healthRepo, downstreamSvc, log)
 	if err != nil {
 		log.Error("init strategy service failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	strategySvc.SetEventPublisher(events)
 	strategyEventTriggers := strategyservice.NewEventTriggerManager(strategySvc, events, log)
@@ -278,7 +284,7 @@ func main() {
 		context.Background(), events, eventRecords, "strategy-event-triggers",
 	); err != nil {
 		log.Error("start strategy event trigger consumer failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		strategyEventTriggers.Close()
@@ -288,7 +294,7 @@ func main() {
 	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
 	if err != nil {
 		log.Error("native log events initialization failed")
-		os.Exit(1)
+		return 1
 	}
 	defer closeNativeEvents()
 
@@ -302,7 +308,7 @@ func main() {
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
 		log.Error("start scheduler failed", "err", err)
-		os.Exit(1)
+		return 1
 	}
 	defer sch.Stop()
 	runtimeMgr := runtimeconfig.New(
@@ -468,7 +474,7 @@ func main() {
 	if mode == startupNetwork {
 		if err := configureNetworkServer(srv, networkHandlers); err != nil {
 			log.Error("network bridge server configuration unavailable")
-			os.Exit(1)
+			return 1
 		}
 	}
 	go func() {
@@ -545,6 +551,7 @@ func main() {
 		Summary: "UpstreamOps 服务已停止",
 	})
 	log.Info("bye")
+	return 0
 }
 
 // Managed mode has no TCP listener. Socket access is limited to the parent
