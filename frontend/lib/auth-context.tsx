@@ -27,6 +27,8 @@ type AuthStatus = 'loading' | 'anonymous' | 'authenticated'
 
 interface AuthContextValue {
   status: AuthStatus
+  /** Changes with every accepted /me, even when a partial scope keeps the same version. */
+  sessionGeneration: number
   authProvider: 'newapi' | null
   nativeUserID: number | null
   nativeSessionExpired: boolean
@@ -105,8 +107,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [elevatedUntil, setElevatedUntil] = useState(0)
   const [mustChangePassword, setMustChangePassword] = useState(false)
   const authRequest = useRef(0)
+  const activeGeneration = useRef(0)
+  const [sessionGeneration, setSessionGeneration] = useState(0)
+  const pendingLogout = useRef<Promise<void> | null>(null)
 
-  // Every accepted /me creates a fresh permission set. Scope membership may
+  // Every accepted /me starts a fresh generation. Scope membership may
   // change even when the username and permissions_version stay the same.
   const querySession = useMemo(() => {
     if (status === 'loading') return null
@@ -123,10 +128,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     })
     return { controller, fetchShared }
-  }, [status, permissions])
+  }, [status, sessionGeneration])
   useLayoutEffect(() => () => querySession?.controller.abort(), [querySession])
 
   const applyMe = useCallback((me: MeResponse) => {
+    setSessionGeneration(++activeGeneration.current)
     const native = me.auth_provider === 'newapi'
     setNativeAuth(native)
     setAuthProvider(native ? 'newapi' : null)
@@ -153,6 +159,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refreshMe = useCallback(async () => {
+    // An async onSaved may still have the previous user's callback after logout.
+    if (status !== 'authenticated' || sessionGeneration !== activeGeneration.current) return
     const request = ++authRequest.current
     try {
       const me = await apiFetch<MeResponse>('/auth/me', { skipAuthErrorHandler: true })
@@ -161,7 +169,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (request === authRequest.current && isApiError(error, 401)) notifyUnauthorized()
       throw error
     }
-  }, [applyMe])
+  }, [applyMe, status, sessionGeneration])
 
   useEffect(() => {
     const request = ++authRequest.current
@@ -188,6 +196,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearSession = useCallback((expired: boolean) => {
     authRequest.current++
+    setSessionGeneration(++activeGeneration.current)
     setNativeSessionExpired(expired)
     setNativeUserID(null)
     setNativePartialScope(false)
@@ -203,14 +212,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setStatus('anonymous')
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setUnauthorizedHandler(() => clearSession(true))
     return () => setUnauthorizedHandler(null)
-  }, [clearSession])
+  }, [clearSession, sessionGeneration])
 
   const login = useCallback(
     async (u: string, p: string) => {
       const request = ++authRequest.current
+      // Let the previous logout finish expiring its cookie before a new login.
+      if (pendingLogout.current) await pendingLogout.current
+      if (request !== authRequest.current) return
       const res = await apiFetch<LoginResponse>('/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username: u, password: p }),
@@ -233,19 +245,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const logout = useCallback(async () => {
+    if (sessionGeneration !== activeGeneration.current) return
+    clearSession(authProvider === 'newapi')
     if (authProvider === 'newapi') {
       notifyNativeParent('upstreamops.logout')
-      clearSession(true)
       return
     }
-    const request = ++authRequest.current
     // 鉴权关闭时 logout 按钮在 UI 上不会展示，这里仍保留兜底逻辑
-    await apiFetch('/auth/logout', {
+    const pending = apiFetch<void>('/auth/logout', {
       method: 'POST',
       skipAuthErrorHandler: true,
     }).catch(() => {})
-    if (request === authRequest.current) clearSession(false)
-  }, [authProvider, clearSession])
+    pendingLogout.current = pending
+    await pending
+    if (pendingLogout.current === pending) pendingLogout.current = null
+  }, [authProvider, clearSession, sessionGeneration])
 
   const stepUp = useCallback(
     async (password: string) => {
@@ -282,6 +296,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({
       status,
+      sessionGeneration,
       authProvider,
       nativeUserID,
       nativeSessionExpired,
@@ -304,6 +319,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }),
     [
       status,
+      sessionGeneration,
       authProvider,
       nativeUserID,
       nativeSessionExpired,

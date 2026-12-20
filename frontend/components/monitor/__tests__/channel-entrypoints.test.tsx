@@ -10,10 +10,14 @@ import { MultiplierChanges } from '../multiplier-changes'
 
 const state = vi.hoisted(() => ({
   manage: true,
+  native: false,
   partial: false,
   username: 'operator',
   nativeUserID: 1,
   permissionsVersion: 1,
+  sessionGeneration: 1,
+  inventory: null as Channel[] | null,
+  inventoryError: null as string | null,
   permissions: [] as string[],
   config: vi.fn(),
   rates: vi.fn(),
@@ -25,15 +29,17 @@ const state = vi.hoisted(() => ({
 
 vi.mock('@/lib/auth-context', () => ({
   useAuth: () => ({
+    authProvider: state.native ? 'newapi' : null,
     can: (perm: string) => (state.manage && perm === 'channels:manage') || state.permissions.includes(perm),
     nativePartialScope: state.partial,
     username: state.username,
     nativeUserID: state.nativeUserID,
     permissionsVersion: state.permissionsVersion,
+    sessionGeneration: state.sessionGeneration,
   }),
 }))
 vi.mock('@/lib/queries', () => ({
-  useChannels: () => ({ data: state.channels, loading: false }),
+  useChannels: () => ({ data: state.inventory ?? state.channels, loading: false, error: state.inventoryError }),
   useRateChanges: () => ({ data: { items: [] }, loading: false }),
   useChannelsPage: (page: number) => page === state.loadingPage
     ? { data: null, loading: true }
@@ -55,7 +61,6 @@ vi.mock('@/lib/queries', () => ({
 vi.mock('@/lib/refresh-context', () => ({ useTriggerRefresh: () => state.refresh }))
 vi.mock('../channel-recharge-dialog', () => ({ ChannelRechargeDialog: () => null }))
 vi.mock('../channel-redeem-dialog', () => ({ ChannelRedeemDialog: () => null }))
-vi.mock('../channel-api-keys-dialog', () => ({ ChannelAPIKeysDialog: () => null }))
 vi.mock('../channel-subscription-usage-dialog', () => ({ ChannelSubscriptionUsageMetricTiles: () => null }))
 
 const channel = {
@@ -67,10 +72,14 @@ const request = vi.fn<typeof fetch>()
 
 beforeEach(() => {
   state.manage = true
+  state.native = false
   state.partial = false
   state.username = 'operator'
   state.nativeUserID = 1
   state.permissionsVersion = 1
+  state.sessionGeneration = 1
+  state.inventory = null
+  state.inventoryError = null
   state.refresh.mockClear()
   state.permissions = []
   state.channels = []
@@ -227,6 +236,53 @@ it.each([
   const [url, options] = request.mock.calls[0]
   expect(String(url).endsWith(suffix)).toBe(true)
   expect(options?.method).toBe(method)
+})
+
+it.each(['new scope', 'removed', 'denied'])('closes old key selections and cancels pending copies on %s', async (change) => {
+  state.channels = [channel]
+  state.native = true
+  state.partial = true
+  state.permissions = ['channels:credentials:read', 'channels:credentials:write']
+  const writeText = vi.fn()
+  vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { writeText } } }))
+  let finish!: (value: Response) => void
+  let signal: AbortSignal | undefined
+  request.mockImplementation(async (url, init) => {
+    const path = String(url)
+    if (path.endsWith('/groups')) return Response.json({ data: [] })
+    if (path.endsWith('/1/reveal')) return Response.json({ data: { key: 'visible fixture' } })
+    if (path.endsWith('/2/reveal')) {
+      signal = init?.signal ?? undefined
+      return new Promise<Response>((resolve) => { finish = resolve })
+    }
+    if (path.includes('/api-keys?')) return Response.json({ data: {
+      items: [1, 2].map((id) => ({ id, name: 'key ' + id, status: 'active', quota: 10 })), total: 2, pages: 1,
+    } })
+    throw new Error('unexpected request')
+  })
+  const view = render(<Entries />)
+  fireEvent.click(screen.getByRole('button', { name: '密钥' }))
+  fireEvent.click((await screen.findAllByTitle('点击显示完整密钥'))[0])
+  expect(await screen.findByDisplayValue('visible fixture')).toBeVisible()
+  fireEvent.click(screen.getAllByTitle('复制完整密钥')[1])
+  expect(signal?.aborted).toBe(false)
+  // The stale page still shows channel 8. The same actor keeps the same
+  // permissions_version and partial-scope flag after reassignment.
+  if (change === 'new scope') state.sessionGeneration++
+  if (change === 'removed') state.inventory = []
+  if (change === 'denied') state.inventoryError = 'HTTP 403'
+  view.rerender(<Entries />)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByDisplayValue('visible fixture')).toBeNull()
+  expect(signal?.aborted).toBe(true)
+  if (change !== 'new scope') expect(screen.queryByRole('button', { name: '密钥' })).toBeNull()
+  state.inventory = [channel]
+  state.inventoryError = null
+  view.rerender(<Entries />)
+  await act(async () => finish(Response.json({ data: { key: 'late fixture' } })))
+  expect(writeText).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(request).toHaveBeenCalledTimes(4)
 })
 
 it('gates operations, keys and rate queries independently and blocks partial bulk sync', () => {

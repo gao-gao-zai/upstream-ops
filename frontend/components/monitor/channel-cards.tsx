@@ -594,17 +594,22 @@ function ChannelManagementActions({ channel, canConfigure }: { channel: Channel;
 }
 
 export function ChannelCards() {
-  const { can, authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope } = useAuth()
+  const { can, authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope, sessionGeneration } = useAuth()
   const { canManage, canConfigure, openAdd, openEdit } = useAddChannel()
   // Remount only the management controls when the actor or authorization changes.
   const managementSession = JSON.stringify([
-    authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope, canConfigure,
+    sessionGeneration, authProvider, username, nativeUserID, isSuperAdmin, permissionsVersion, nativePartialScope, canConfigure,
   ])
   const canOperate = can("channels:operate")
   const canSyncAll = canOperate && !nativePartialScope
   const canReadKeys = can("channels:credentials:read")
   const canReadRates = can("rates:read")
-  const { data: channels, loading: channelsLoading } = useChannels()
+  const { data: channels, loading: channelsLoading, error: channelsError } = useChannels()
+  // A paged response may outlive the full authorized inventory. Never reuse
+  // a stale inventory after an error, including a 403 during polling.
+  const keyChannels = useMemo(() => new Set(
+    canReadKeys && channelsError == null ? channels?.map((channel) => channel.id) : [],
+  ), [canReadKeys, channels, channelsError])
   const config = useSystemConfig(canReadRates && !nativePartialScope && can("settings:read"))
   const channelRateScope = config.data?.config.display?.channelRateScope ?? "all"
   const channelRates = useRateGroups(channelRateScope, canReadRates)
@@ -624,15 +629,19 @@ export function ChannelCards() {
   const [groupsOpen, setGroupsOpen] = useState(false)
   const [redeeming, setRedeeming] = useState<Channel | null>(null)
   const [recharging, setRecharging] = useState<Channel | null>(null)
-  const [managingKeys, setManagingKeys] = useState<Channel | null>(null)
+  const [keySelection, setKeySelection] = useState<{ session: string; channel: Channel } | null>(null)
+  const managingKeys = keySelection?.session === managementSession && keyChannels.has(keySelection.channel.id)
+    ? keySelection.channel : null
+  useEffect(() => {
+    if (keySelection && !managingKeys) setKeySelection(null)
+  }, [keySelection, managingKeys])
   useEffect(() => {
     if (!canReadRates) setGroupsOpen(false)
-    if (!canReadKeys) setManagingKeys(null)
     if (!canOperate) {
       setRedeeming(null)
       setRecharging(null)
     }
-  }, [canReadRates, canReadKeys, canOperate])
+  }, [canReadRates, canOperate])
   // 每个渠道当前 sync 进度（最新一条事件） + 历史事件
   const [syncState, setSyncState] = useState<Record<number, ChannelSyncState>>({})
   const [bulkSync, setBulkSync] = useState<BulkSyncState>({ running: false, completed: 0, total: 0 })
@@ -1038,12 +1047,12 @@ export function ChannelCards() {
                         </Button>
                       </>
                     )}
-                    {canReadKeys && (
+                    {keyChannels.has(c.id) && (
                       <Button
                         variant="outline"
                         size="sm"
                         className="gap-1 text-xs"
-                        onClick={() => setManagingKeys(c)}
+                        onClick={() => setKeySelection({ session: managementSession, channel: c })}
                       >
                         <KeyRound className="size-3" />
                         {"密钥"}
@@ -1193,11 +1202,11 @@ export function ChannelCards() {
         </>
       )}
 
-      {canReadKeys && (
+      {managingKeys && (
         <ChannelAPIKeysDialog
-          open={managingKeys != null}
+          open
           onOpenChange={(v) => {
-            if (!v) setManagingKeys(null)
+            if (!v) setKeySelection(null)
           }}
           channel={managingKeys}
         />
