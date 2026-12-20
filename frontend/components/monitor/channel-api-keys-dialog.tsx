@@ -241,14 +241,14 @@ async function copyText(text: string, signal: AbortSignal, label = "已复制") 
 }
 
 export function ChannelAPIKeysDialog(props: ChannelAPIKeysDialogProps) {
-  const { can, authProvider, nativeUserID, username, nativePartialScope, permissionsVersion, nativeKeyMutationAllowed } = useAuth()
+  const { can, authProvider, nativeUserID, username, nativePartialScope, permissionsVersion, nativeKeyMutationAllowed, sessionGeneration } = useAuth()
   if (!props.open || !props.channel || !can("channels:credentials:read")) return null
   const canWrite = can("channels:credentials:write")
   // Older native servers do not expose the gateway read grant or downstream mode.
   const canMutate = canWrite && (authProvider !== "newapi" ||
     (nativeKeyMutationAllowed ?? (!nativePartialScope && can("downstream:read"))))
   // A new session discards drafts and revealed keys before rendering with changed permissions.
-  const session = [authProvider, nativeUserID ?? username, nativePartialScope, permissionsVersion, props.channel.id, canWrite, canMutate].join(":")
+  const session = [sessionGeneration, authProvider, nativeUserID ?? username, nativePartialScope, permissionsVersion, props.channel.id, canWrite, canMutate].join(":")
   return <ChannelAPIKeysSession key={session} {...props} canWrite={canWrite} canMutate={canMutate} />
 }
 

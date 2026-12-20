@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { StrictMode, type ReactNode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { AuthProvider, useAuth } from '../auth-context'
+import { apiFetch } from '../api'
 import { RefreshProvider } from '../refresh-context'
 import { useChannelRates, useMultiChannelRates, useSubscriptionQuotaSummary } from '../queries'
 
@@ -15,13 +16,16 @@ function sessionFixture() {
   const me = { username: 'first', permissions: ['rates:read', 'channels:read'], permissions_version: 1 }
   const reads: Array<{ path: string; signal: AbortSignal; resolve: (response: Response) => void }> = []
   const whoami = vi.fn(async () => response(me))
+  const logout = vi.fn(async () => response({ ok: true }))
+  const login = vi.fn(async () => response({ username: me.username }))
   // Ignore aborts here so that late transport completions still exercise the guards.
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
     if (url.endsWith('/auth/me')) return whoami()
-    if (url.endsWith('/auth/logout') || url.endsWith('/auth/login')) return response({ username: me.username })
+    if (url.endsWith('/auth/logout')) return logout()
+    if (url.endsWith('/auth/login')) return login()
     return new Promise<Response>((resolve) => reads.push({ path: url, signal: init.signal!, resolve }))
   }))
-  return { me, reads, whoami }
+  return { me, reads, whoami, login, logout }
 }
 
 function useRates() {
@@ -35,6 +39,56 @@ function useRates() {
 }
 
 afterEach(() => { vi.unstubAllGlobals() })
+
+it('invalidates saved callbacks immediately and serializes login behind pending cookie expiry', async () => {
+  const { me, reads, whoami, login, logout } = sessionFixture()
+  const { result } = renderHook(useRates, { wrapper })
+  await waitFor(() => expect(reads).toHaveLength(1))
+  await act(async () => reads[0].resolve(response([{ id: 1 }])))
+  let finish!: (value: Response) => void
+  logout.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+  const previous = result.current.auth
+  const before = whoami.mock.calls.length
+  let signingOut!: Promise<void>
+  act(() => { signingOut = previous.logout() })
+  expect(result.current.auth.status).toBe('anonymous')
+  expect(result.current.single.data).toBeNull()
+  await act(async () => previous.refreshMe())
+  expect(whoami).toHaveBeenCalledTimes(before)
+  me.username = 'second'
+  const signingIn = result.current.auth.login(me.username, 'fixture')
+  expect(login).not.toHaveBeenCalled()
+  await act(async () => {
+    finish(response({ ok: true }))
+    await signingOut
+    await signingIn
+    await previous.refreshMe()
+  })
+  expect(whoami).toHaveBeenCalledTimes(before + 1)
+  expect(result.current.auth.username).toBe('second')
+  expect(login).toHaveBeenCalledTimes(1)
+})
+
+it('rejects delayed direct API errors without expiring a replacement session', async () => {
+  const { reads } = sessionFixture()
+  const { result } = renderHook(useAuth, { wrapper })
+  await waitFor(() => expect(result.current.status).toBe('authenticated'))
+  const earlier = apiFetch('/channels/7/api-keys?page=1')
+  const previous = result.current.sessionGeneration
+  await act(async () => result.current.refreshMe())
+  expect(result.current.sessionGeneration).not.toBe(previous)
+  await act(async () => {
+    reads[0].resolve(response(null, 401))
+    await expect(earlier).rejects.toMatchObject({ status: 401 })
+  })
+  expect(result.current.status).toBe('authenticated')
+  const current = apiFetch('/channels/7/api-keys?page=1')
+  await act(async () => {
+    reads[1].resolve(response(null, 401))
+    await expect(current).rejects.toMatchObject({ status: 401 })
+  })
+  expect(result.current.status).toBe('anonymous')
+})
 
 it.each(['first', 'second'])('isolates cached and pending reads after logout and login as %s', async (username) => {
   const { me, reads } = sessionFixture()

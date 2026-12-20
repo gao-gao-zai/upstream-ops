@@ -86,6 +86,8 @@ export async function apiFetch<T = unknown>(
   path: string,
   options: FetchOptions = {},
 ): Promise<T> {
+  // AuthProvider replaces the handler on each accepted permission view.
+  const requestHandler = unauthorizedHandler
   const url = path.startsWith("/api") || path.startsWith("http")
     ? path
     : `/api${path.startsWith("/") ? path : `/${path}`}`
@@ -97,7 +99,7 @@ export async function apiFetch<T = unknown>(
   }
   const res = await nativeFetch(url.startsWith("http") ? url : appPath(url), { ...options, headers, credentials: "same-origin" }, options.skipStepUp)
 
-  if (res.status === 401 && !options.skipAuthErrorHandler) {
+  if (res.status === 401 && !options.skipAuthErrorHandler && !options.signal?.aborted && requestHandler === unauthorizedHandler) {
     notifyUnauthorized()
   }
   // Business conflicts stay on the current page. Native security challenges
