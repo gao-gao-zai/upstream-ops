@@ -3,6 +3,7 @@ package nativenotify
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/stretchr/testify/require"
@@ -194,4 +195,125 @@ func TestAcceptedRecoveryIncludesReadAheadInCheckpoint(t *testing.T) {
 	require.Equal(t, []int64{1}, sequences(client.batches(t)[0]))
 	_, s = replayForTest(t, bus, bus, client)
 	require.Empty(t, s.pending)
+}
+
+type retentionBus struct {
+	*fakeBus
+	failEarliest  bool
+	failWatermark bool
+	pruneTo       uint64
+	reads         int
+}
+
+func (b *retentionBus) EarliestSequence() (uint64, error) {
+	if b.failEarliest {
+		return 0, fmt.Errorf("earliest unavailable")
+	}
+	return b.fakeBus.EarliestSequence()
+}
+
+func (b *retentionBus) HighWatermark() (uint64, error) {
+	if b.failWatermark {
+		return 0, fmt.Errorf("watermark unavailable")
+	}
+	return b.fakeBus.HighWatermark()
+}
+
+func (b *retentionBus) Replay(after, through uint64, limit int) ([]eventbus.Event, error) {
+	b.reads++
+	if b.pruneTo != 0 {
+		b.earliest, b.pruneTo = b.pruneTo, 0
+	}
+	return b.fakeBus.Replay(after, through, limit)
+}
+
+func TestRetentionLookupFailuresCannotSkipTheGap(t *testing.T) {
+	bus := &retentionBus{fakeBus: newFakeBus(), failEarliest: true, failWatermark: true}
+	bus.publishForwardable(12)
+	bus.earliest = 10
+	bus.offsets[Consumer] = 5
+	client := &fakePusher{}
+	f, err := newForwarder(Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: client})
+	require.NoError(t, err)
+	s, err := f.load()
+	require.NoError(t, err)
+	_, err = f.fill(s)
+	require.ErrorContains(t, err, "earliest unavailable")
+	bus.failEarliest = false
+	_, err = f.fill(s)
+	require.ErrorContains(t, err, "watermark unavailable")
+	require.Zero(t, bus.reads)
+	require.Empty(t, s.pending)
+	require.EqualValues(t, 5, s.cursor)
+	f.saveOffset(s, true)
+	require.EqualValues(t, 5, bus.offset())
+
+	bus.failWatermark = false
+	_, err = f.fill(s)
+	require.NoError(t, err)
+	require.True(t, s.gap)
+	require.EqualValues(t, 5, s.last)
+	require.Equal(t, pushAccepted, f.push(t.Context(), s))
+	f.saveOffset(s, true)
+	require.EqualValues(t, 12, bus.offset())
+	require.Equal(t, gapID(6, 12), client.batches(t)[0].Events[0].ID)
+}
+
+func TestReplayRechecksOnlyConfirmedRetentionGaps(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prune=%t", prune), func(t *testing.T) {
+			bus := &retentionBus{fakeBus: newFakeBus()}
+			bus.publishFiltered(5)
+			bus.offsets[Consumer] = 5
+			if prune {
+				bus.publishForwardable(4)
+				bus.pruneTo = 10 // retention races the first earliest-sequence check
+			} else {
+				bus.next = 9 // explicitly assigned sparse sequences, no retention
+			}
+			bus.publishFiltered(2)
+			bus.publishForwardable(1)
+			client := &fakePusher{}
+			f, err := newForwarder(Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: client})
+			require.NoError(t, err)
+			s, err := f.load()
+			require.NoError(t, err)
+			_, err = f.fill(s)
+			require.NoError(t, err)
+			require.Equal(t, prune, s.gap)
+			require.Equal(t, pushAccepted, f.push(t.Context(), s))
+			event := client.batches(t)[0].Events[0]
+			require.EqualValues(t, 12, event.Sequence)
+			if prune {
+				require.Equal(t, gapID(6, 12), event.ID)
+			} else {
+				require.Equal(t, "downstream.connection.failed", event.Type)
+			}
+		})
+	}
+}
+
+func TestBacklogWatermarkFailurePreservesPendingBatch(t *testing.T) {
+	bus := &retentionBus{fakeBus: newFakeBus(), failWatermark: true}
+	bus.offsets[Consumer] = 0
+	bus.publish(eventbus.Event{
+		Type: "scheduler.job.failed", Data: map[string]any{"job": "strategy"},
+		OccurredAt: time.Now().Add(-24 * time.Hour),
+	})
+	f, err := newForwarder(Options{Events: bus, Offsets: bus, States: fakeSource{}, Client: &fakePusher{}})
+	require.NoError(t, err)
+	s, err := f.load()
+	require.NoError(t, err)
+	_, err = f.fill(s)
+	require.ErrorContains(t, err, "watermark unavailable")
+	require.Zero(t, s.last)
+	require.False(t, s.gap)
+	require.Len(t, s.pending, 1)
+	require.Equal(t, "scheduler.job.failed", s.pending[0].eventType)
+	bus.failWatermark = false
+	_, err = f.fill(s)
+	require.NoError(t, err)
+	require.True(t, s.gap)
+	require.Zero(t, s.last)
+	require.Equal(t, "notify.event_gap", s.pending[0].eventType)
 }
