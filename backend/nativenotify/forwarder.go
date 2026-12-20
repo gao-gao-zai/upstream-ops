@@ -235,30 +235,33 @@ func (f *Forwarder) run(ctx context.Context) {
 		return
 	}
 	defer f.saveOffset(s, true)
-	backoff := f.backoffMin
+	replayBackoff, pushBackoff := f.backoffMin, f.backoffMin
 	for ctx.Err() == nil {
 		more, err := f.fill(s)
 		f.recordReplay(len(s.pending), err)
 		if err != nil {
 			f.log.Warn("native notify replay failed", "sequence", s.cursor, "err", err)
-			if !wait(ctx, backoff, nil) {
+			if !wait(ctx, replayBackoff, nil) {
 				return
 			}
-			backoff = f.nextBackoff(backoff)
+			replayBackoff = f.nextBackoff(replayBackoff)
 			continue
 		}
+		// Even an empty read ends a storage outage. Delivery retries keep
+		// their own delay across intervening reads and storage failures.
+		replayBackoff = f.backoffMin
 		advanced := false
 		if f.due(s) {
 			result := f.push(ctx, s)
 			if result == pushRetry {
-				if !wait(ctx, backoff, nil) {
+				if !wait(ctx, pushBackoff, nil) {
 					return
 				}
-				backoff = f.nextBackoff(backoff)
+				pushBackoff = f.nextBackoff(pushBackoff)
 				continue
 			}
 			advanced = result == pushAccepted || result == pushSkipped
-			backoff = f.backoffMin
+			pushBackoff = f.backoffMin
 		}
 		f.saveOffset(s, advanced)
 		if more || advanced || f.due(s) {
