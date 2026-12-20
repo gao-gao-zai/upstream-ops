@@ -516,6 +516,7 @@ function SettingsForm({
   const [initialDedicatedPlan, setInitialDedicatedPlan] = useState('')
   const [createdKeyNames, setCreatedKeyNames] = useState<string[]>([])
   const formRef = useRef<HTMLFormElement>(null)
+  const channelsTab = useRef<HTMLButtonElement>(null)
   const policyTrigger = useRef<HTMLButtonElement | null>(null)
   const planTrigger = useRef<HTMLButtonElement | null>(null)
   const sourcesRequest = useRef<AbortController | null>(null)
@@ -1628,7 +1629,7 @@ function SettingsForm({
             >
               <Tabs value={activeTab} onValueChange={setActiveTab}>
                 <TabsList className='bg-muted sticky top-0 z-10 grid h-auto w-full grid-cols-3'>
-                  <TabsTrigger value='channels'>渠道</TabsTrigger>
+                  <TabsTrigger ref={channelsTab} value='channels'>渠道</TabsTrigger>
                   <TabsTrigger value='plans'>探测计划</TabsTrigger>
                   <TabsTrigger value='advanced'>高级策略</TabsTrigger>
                 </TabsList>
@@ -2537,7 +2538,9 @@ function SettingsForm({
             className='sm:max-w-4xl'
             onCloseAutoFocus={(event) => {
               event.preventDefault()
-              policyTrigger.current?.focus()
+              const trigger = policyTrigger.current
+              if (trigger?.isConnected) trigger.focus()
+              else channelsTab.current?.focus()
             }}
           >
             {expandedTarget ? (

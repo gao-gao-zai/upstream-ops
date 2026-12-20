@@ -48,7 +48,7 @@ export function NumberField({
         id={id}
         required
         type='number'
-        min={percentage ? '0.01' : min}
+        min={percentage ? '0' : min}
         max={percentage ? '100' : max}
         step={percentage ? 'any' : step}
         value={display}
