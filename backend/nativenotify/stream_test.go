@@ -1,8 +1,10 @@
 package nativenotify
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,4 +88,110 @@ func TestForwarderRestartAfterCheckpointFailureReusesEventIdentity(t *testing.T)
 	require.Equal(t, batches[0].Source, batches[1].Source)
 	require.Equal(t, batches[0].Events, batches[1].Events[:2], "the host can deduplicate already acknowledged events")
 	require.EqualValues(t, 3, bus.offset())
+}
+
+func TestRejectedRecoveryReconsidersReadAhead(t *testing.T) {
+	for _, status := range []int{400, 403} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d/restart=%t", status, restart), func(t *testing.T) {
+				bus := newFakeBus()
+				bus.offsets[Consumer] = 0
+				job := map[string]any{"job": "strategy"}
+				bus.publish(eventbus.Event{Type: "scheduler.job.failed", Data: job})
+				client := &fakePusher{respond: func(batch decodedBatch) int {
+					if batch.Events[0].Sequence == 2 {
+						return status
+					}
+					return 204
+				}}
+				f, s := replayForTest(t, bus, bus, client)
+				require.Equal(t, pushAccepted, f.push(t.Context(), s))
+				f.saveOffset(s, true)
+				completed := eventbus.Event{Type: "scheduler.job.completed", Data: job}
+				bus.publish(completed)
+				bus.publish(completed)
+				_, err := f.read(s)
+				require.NoError(t, err)
+				require.Len(t, s.pending, 1)
+				require.EqualValues(t, 3, s.cursor)
+				require.Equal(t, pushSkipped, f.push(t.Context(), s))
+				f.saveOffset(s, true)
+				require.EqualValues(t, 2, bus.offset())
+				if restart {
+					f, s = replayForTest(t, bus, bus, client)
+				} else {
+					_, err = f.read(s)
+					require.NoError(t, err)
+				}
+				require.Len(t, s.pending, 1)
+				require.Equal(t, pushAccepted, f.push(t.Context(), s))
+				bus.publish(completed)
+				_, err = f.read(s)
+				require.NoError(t, err)
+				require.Empty(t, s.pending, "a confirmed recovery suppresses subsequent completions")
+				f.saveOffset(s, true)
+				require.EqualValues(t, 4, bus.offset())
+				batches := client.batches(t)
+				require.Len(t, batches, 3)
+				for i, batch := range batches {
+					require.Equal(t, []int64{int64(i + 1)}, sequences(batch))
+				}
+			})
+		}
+	}
+}
+
+func TestSplitRecoveryRollbackPreservesAcknowledgedKeysAndOrder(t *testing.T) {
+	bus := newFakeBus()
+	bus.offsets[Consumer] = 0
+	publish := func(job, state string) {
+		bus.publish(eventbus.Event{Type: "scheduler.job." + state, Data: map[string]any{"job": job}})
+	}
+	publish("health_collect", "completed") // accepted in the split prefix
+	publish("strategy", "completed")       // rejected
+	publish("health_collect", "completed") // still covered by event 1
+	publish("strategy", "completed")       // required after event 2 is rejected
+	publish("health_collect", "failed")
+	publish("health_collect", "completed")
+	publish("strategy", "completed")
+	client := &fakePusher{respond: func(batch decodedBatch) int {
+		if len(batch.Events) > 1 || batch.Events[0].Sequence == 2 {
+			return 400
+		}
+		return 204
+	}}
+	f, s := replayForTest(t, bus, bus, client)
+	require.Equal(t, pushSplit, f.push(t.Context(), s))
+	require.Equal(t, pushAccepted, f.push(t.Context(), s))
+	require.Equal(t, pushSkipped, f.push(t.Context(), s))
+	require.EqualValues(t, 2, s.last)
+	_, err := f.read(s)
+	require.NoError(t, err)
+	require.Len(t, s.pending, 3)
+	for range 3 {
+		require.Equal(t, pushAccepted, f.push(t.Context(), s))
+	}
+	f.saveOffset(s, true)
+	require.EqualValues(t, 7, bus.offset())
+	var sent [][]int64
+	for _, batch := range client.batches(t) {
+		sent = append(sent, sequences(batch))
+	}
+	require.Equal(t, [][]int64{{1, 2, 5, 6}, {1}, {2}, {4}, {5}, {6}}, sent)
+}
+
+func TestAcceptedRecoveryIncludesReadAheadInCheckpoint(t *testing.T) {
+	bus := newFakeBus()
+	bus.offsets[Consumer] = 0
+	for range 3 {
+		bus.publish(eventbus.Event{Type: "scheduler.job.completed", Data: map[string]any{"job": "strategy"}})
+	}
+	client := &fakePusher{}
+	f, s := replayForTest(t, bus, bus, client)
+	require.Equal(t, pushAccepted, f.push(t.Context(), s))
+	f.saveOffset(s, true)
+	require.EqualValues(t, 3, bus.offset())
+	require.Equal(t, []int64{1}, sequences(client.batches(t)[0]))
+	_, s = replayForTest(t, bus, bus, client)
+	require.Empty(t, s.pending)
 }

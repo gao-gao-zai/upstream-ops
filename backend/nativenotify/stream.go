@@ -14,11 +14,12 @@ type pendingEvent struct {
 	readAt    time.Time
 	eventType string
 	raw       json.RawMessage
+	undo      filterChange
 }
 
 // stream tracks three positions: saved <= last <= cursor. The durable store
 // only knows saved. Events through last are acknowledged, explicitly skipped,
-// or filtered. Events through cursor have been read and projected once.
+// or filtered. Events through cursor have been read and projected.
 type stream struct {
 	source   string
 	last     uint64
@@ -28,9 +29,10 @@ type stream struct {
 
 	pending []pendingEvent
 	// batch is the size of the batch already sent once; retries resend the
-	// same events in the same order. split sends them one at a time.
-	batch int
-	split bool
+	// same events in the same order. Split through the original last sequence
+	// even if a rejected recovery forces the tail to be projected again.
+	batch        int
+	splitThrough uint64
 	// gap: pending holds only the synthetic gap event.
 	gap bool
 }
@@ -84,7 +86,10 @@ func (f *Forwarder) read(s *stream) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			s.pending = append(s.pending, pendingEvent{sequence: event.Sequence, occurred: event.OccurredAt, readAt: time.Now(), eventType: event.Type, raw: raw})
+			s.pending = append(s.pending, pendingEvent{
+				sequence: event.Sequence, occurred: event.OccurredAt, readAt: time.Now(),
+				eventType: event.Type, raw: raw, undo: f.project.undo,
+			})
 		}
 		s.cursor = event.Sequence
 	}
@@ -148,7 +153,26 @@ func (f *Forwarder) foldGap(s *stream, reason string) {
 	s.pending = []pendingEvent{{sequence: through, occurred: now, readAt: now, eventType: wire.Type, raw: raw}}
 	s.cursor = through
 	f.project.forget()
-	s.batch, s.split, s.gap = 0, false, true
+	s.batch, s.splitThrough, s.gap = 0, 0, true
+}
+
+// skipRecovery settles only the rejected success. It may have suppressed
+// later successes that were already read. Undo speculative changes in reverse
+// order and replay strictly after the rejection, keeping the accepted prefix.
+func (f *Forwarder) skipRecovery(s *stream) {
+	for i := len(s.pending) - 1; i >= 0; i-- {
+		undo := s.pending[i].undo
+		if undo.recovered != "" {
+			delete(f.project.successes, undo.recovered)
+		}
+		for _, key := range undo.reopened {
+			f.project.successes[key] = true
+		}
+	}
+	s.last = s.pending[0].sequence
+	s.cursor = s.last
+	s.pending = nil
+	s.batch = 0
 }
 
 // advance settles a contiguous prefix. Filtered events before the next pending
@@ -156,9 +180,6 @@ func (f *Forwarder) foldGap(s *stream, reason string) {
 func (s *stream) advance(count int) {
 	s.pending = s.pending[count:]
 	s.batch -= count
-	if s.batch <= 0 {
-		s.batch, s.split = 0, false
-	}
 	s.gap = false
 	if len(s.pending) == 0 {
 		s.pending = nil

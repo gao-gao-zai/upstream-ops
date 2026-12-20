@@ -102,10 +102,11 @@ type ChannelReader interface {
 	FindByID(uint) (*storage.Channel, error)
 }
 
-// successState is the in-memory success filter of one condition key.
-type successState struct {
-	seen   bool
-	failed bool
+// A projected success marks one condition recovered. A failure can reopen
+// up to two (a monitor job and its login). Only pending events need undo data.
+type filterChange struct {
+	recovered string
+	reopened  []string
 }
 
 // projector filters Ops events and projects the forwarded ones. It is used by
@@ -113,16 +114,18 @@ type successState struct {
 type projector struct {
 	channels           ChannelReader
 	nativeDownstreamID func() uint
-	successes          map[string]successState
+	successes          map[string]bool
+	undo               filterChange // owned by the current projection
 }
 
 func newProjector(channels ChannelReader, nativeDownstreamID func() uint) *projector {
-	return &projector{channels: channels, nativeDownstreamID: nativeDownstreamID, successes: make(map[string]successState)}
+	return &projector{channels: channels, nativeDownstreamID: nativeDownstreamID, successes: make(map[string]bool)}
 }
 
 // project returns the host event for an Ops event, or false when it is not
 // forwarded.
 func (p *projector) project(event eventbus.Event) (wireEvent, bool) {
+	p.undo = filterChange{}
 	if event.Sequence == 0 || event.Sequence > math.MaxInt64 || !eventID.MatchString(event.ID) {
 		return wireEvent{}, false
 	}
@@ -280,24 +283,28 @@ func (p *projector) projectData(event eventbus.Event) (wireData, bool) {
 // reaching the host, so the next success of every key is forwarded again; the
 // host ignores a recovery of a condition that is not open.
 func (p *projector) forget() {
-	p.successes = make(map[string]successState)
+	clear(p.successes)
+	p.undo = filterChange{}
 }
 
 // failed records a forwarded failure for the success filter.
 func (p *projector) failed(key string) {
-	state := p.successes[key]
-	state.failed = true
-	p.successes[key] = state
+	if p.successes[key] {
+		p.undo.reopened = append(p.undo.reopened, key)
+		delete(p.successes, key)
+	}
 }
 
 // succeeded reports whether a success is forwarded: after a forwarded failure,
 // or for the first success since the forwarder started, which clears a
 // condition an earlier process opened. Every other completion stays local.
 func (p *projector) succeeded(key string) bool {
-	state := p.successes[key]
-	forward := !state.seen || state.failed
-	p.successes[key] = successState{seen: true}
-	return forward
+	if p.successes[key] {
+		return false
+	}
+	p.undo.recovered = key
+	p.successes[key] = true
+	return true
 }
 
 func (p *projector) nativeDownstream() int64 {
