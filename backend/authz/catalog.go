@@ -109,7 +109,7 @@ var catalog = []PermissionGroup{
 		Name: "渠道健康",
 		Permissions: []PermissionDefinition{
 			{Perm: PermHealthRead, Name: "健康只读", Description: "读取渠道健康概览、趋势和探测消费"},
-			{Perm: PermHealthManage, Name: "健康管理", Description: "修改健康监控目标、设置和探测计划"},
+			{Perm: PermHealthManage, Name: "健康管理", Description: "查询上游探测来源，管理健康监控目标、设置和探测计划"},
 			{Perm: PermHealthOperate, Name: "健康操作", Description: "立即执行健康采集和探测用量采集"},
 		},
 	},

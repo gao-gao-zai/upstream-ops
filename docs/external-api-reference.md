@@ -146,7 +146,7 @@ Accept: application/json
 | GET | `/v1/rate-changes` | `rates:read` |
 | GET | `/v1/health/overview` | `health:read` |
 | GET | `/v1/health/settings` | `health:read` |
-| GET | `/v1/health/probe-sources` | `health:read` |
+| GET | `/v1/health/probe-sources` | `health:manage` |
 | POST | `/v1/health/probe-keys` | `health:manage` |
 | POST | `/v1/health/probe-plans/dedicated` | `health:manage` |
 | POST | `/v1/health/probe-plans` | `health:manage` |

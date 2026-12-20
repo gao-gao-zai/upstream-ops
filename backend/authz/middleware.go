@@ -46,6 +46,12 @@ func Guard(deny func(c *gin.Context, status int, code, message string, extra map
 			})
 			return
 		}
+		// These two GET routes optionally write the synchronized target inventory.
+		if c.Request.Method == http.MethodGet && (fullPath == "/api/health/settings" || fullPath == "/api/health/targets") &&
+			c.Query("sync") == "true" && !p.Can(PermHealthManage) {
+			denyGuard(c, deny, http.StatusForbidden, "permission_denied", "同步健康监控目标需要健康管理权限", map[string]any{"required": PermHealthManage})
+			return
+		}
 		elevated := p.Elevated()
 		if p.NativeProvider != "" {
 			elevated = p.NativeVerified
