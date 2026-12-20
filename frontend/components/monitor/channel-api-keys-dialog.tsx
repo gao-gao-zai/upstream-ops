@@ -241,12 +241,15 @@ async function copyText(text: string, signal: AbortSignal, label = "已复制") 
 }
 
 export function ChannelAPIKeysDialog(props: ChannelAPIKeysDialogProps) {
-  const { can, nativeUserID, username, nativePartialScope, permissionsVersion } = useAuth()
+  const { can, authProvider, nativeUserID, username, nativePartialScope, permissionsVersion, nativeKeyMutationAllowed } = useAuth()
   if (!props.open || !props.channel || !can("channels:credentials:read")) return null
   const canWrite = can("channels:credentials:write")
+  // Older native servers do not expose the gateway read grant or downstream mode.
+  const canMutate = canWrite && (authProvider !== "newapi" ||
+    (nativeKeyMutationAllowed ?? (!nativePartialScope && can("downstream:read"))))
   // A new session discards drafts and revealed keys before rendering with changed permissions.
-  const session = [nativeUserID ?? username, nativePartialScope, permissionsVersion, props.channel.id, canWrite].join(":")
-  return <ChannelAPIKeysSession key={session} {...props} canWrite={canWrite} />
+  const session = [authProvider, nativeUserID ?? username, nativePartialScope, permissionsVersion, props.channel.id, canWrite, canMutate].join(":")
+  return <ChannelAPIKeysSession key={session} {...props} canWrite={canWrite} canMutate={canMutate} />
 }
 
 function ChannelAPIKeysSession({
@@ -254,7 +257,8 @@ function ChannelAPIKeysSession({
   onOpenChange,
   channel,
   canWrite,
-}: ChannelAPIKeysDialogProps & { canWrite: boolean }) {
+  canMutate,
+}: ChannelAPIKeysDialogProps & { canWrite: boolean; canMutate: boolean }) {
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [mode, setMode] = useState<Mode>("list")
   const [editing, setEditing] = useState<ChannelAPIKey | null>(null)
@@ -367,7 +371,7 @@ function ChannelAPIKeysSession({
   }
 
   function openEdit(key: ChannelAPIKey) {
-    if (!channel || !canWrite) return
+    if (!channel || !canMutate) return
     setEditing(key)
     setForm(formFromKey(key, channel))
     setError(null)
@@ -418,6 +422,7 @@ function ChannelAPIKeysSession({
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    if (mode === "edit" && !canMutate) return
     const signal = writes.current?.signal
     if (!channel || !signal || signal.aborted) return
     setSubmitting(true)
@@ -524,7 +529,7 @@ function ChannelAPIKeysSession({
 
   async function deleteKey(key: ChannelAPIKey) {
     const signal = writes.current?.signal
-    if (!channel || deleting || !signal || signal.aborted) return
+    if (!canMutate || !channel || deleting || !signal || signal.aborted) return
     setDeleting(true)
     try {
       const impact = await confirmKeyImpact(key, "delete", signal)
@@ -698,27 +703,31 @@ function ChannelAPIKeysSession({
                                     <Copy className="size-4" />
                                   )}
                                 </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  title="编辑"
-                                  disabled={deleting || submitting}
-                                  onClick={() => openEdit(item)}
-                                >
-                                  <Pencil className="size-4" />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  title="删除"
-                                  disabled={deleting || submitting}
-                                  className="text-destructive hover:text-destructive"
-                                  onClick={() => void deleteKey(item)}
-                                >
-                                  <Trash2 className="size-4" />
-                                </Button>
+                                {canMutate && (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      title="编辑"
+                                      disabled={deleting || submitting}
+                                      onClick={() => openEdit(item)}
+                                    >
+                                      <Pencil className="size-4" />
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      title="删除"
+                                      disabled={deleting || submitting}
+                                      className="text-destructive hover:text-destructive"
+                                      onClick={() => void deleteKey(item)}
+                                    >
+                                      <Trash2 className="size-4" />
+                                    </Button>
+                                  </>
+                                )}
                               </div>
                             </TableCell>
                           )}

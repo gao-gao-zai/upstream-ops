@@ -177,13 +177,18 @@ func requestRemoteIP(r *http.Request) net.IP {
 func whoami(c *gin.Context, d *Deps) {
 	c.Header("Cache-Control", "no-store")
 	if p := authz.FromContext(c); p != nil && p.NativeProvider == "newapi" {
+		// Mirror nativeKeyImpactPermission for existing keys. Foreign downstreams
+		// bypass the impact check. Writes still require server-side verification.
+		canMutateKeys := p.Can(authz.PermChannelsCredentialsWrite) && (!nativeDownstreamEnabled(d.DownstreamSvc) ||
+			(p.NewAPIChannelRead && p.Can(authz.PermDownstreamRead) && (p.IsSuperAdmin || p.AllChannels)))
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{
 			"auth_provider": "newapi", "protocol_version": 1,
 			"native_user_id": p.NativeUserID, "username": p.Username,
 			"display_name": p.DisplayName, "is_super_admin": p.IsSuperAdmin,
 			"permissions": p.Permissions, "permissions_version": p.PermissionsVersion,
 			"auth_disabled": false, "elevated_until": 0,
-			"native_partial_scope": !p.AllChannels,
+			"native_partial_scope":        !p.AllChannels,
+			"native_key_mutation_allowed": canMutateKeys,
 		}})
 		return
 	}

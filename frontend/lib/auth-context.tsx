@@ -27,6 +27,7 @@ interface AuthContextValue {
   nativeUserID: number | null
   nativeSessionExpired: boolean
   nativePartialScope: boolean
+  nativeKeyMutationAllowed?: boolean
   username: string | null
   displayName: string | null
   /** 后端关闭了鉴权（AUTH_ENABLED=false），整套 UI 当作"匿名超管"渲染。 */
@@ -63,6 +64,7 @@ interface LoginResponse {
 
 export interface MeResponse {
   native_partial_scope?: boolean
+  native_key_mutation_allowed?: boolean
   auth_provider?: 'newapi'
   native_user_id?: number
   username: string
@@ -89,6 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [nativeUserID, setNativeUserID] = useState<number | null>(null)
   const [nativeSessionExpired, setNativeSessionExpired] = useState(false)
   const [nativePartialScope, setNativePartialScope] = useState(false)
+  const [nativeKeyMutationAllowed, setNativeKeyMutationAllowed] = useState<boolean>()
   const [username, setUsername] = useState<string | null>(null)
   const [displayName, setDisplayName] = useState<string | null>(null)
   const [authDisabled, setAuthDisabled] = useState(false)
@@ -105,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setNativeUserID(native ? (me.native_user_id ?? null) : null)
     setNativeSessionExpired(false)
     setNativePartialScope(native && me.native_partial_scope === true)
+    setNativeKeyMutationAllowed(native ? me.native_key_mutation_allowed : undefined)
     if (me.auth_disabled) {
       setAuthDisabled(true)
       setIsSuperAdmin(true)
@@ -251,6 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       nativeUserID,
       nativeSessionExpired,
       nativePartialScope,
+      nativeKeyMutationAllowed,
       username,
       displayName,
       authDisabled,
@@ -272,6 +277,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       nativeUserID,
       nativeSessionExpired,
       nativePartialScope,
+      nativeKeyMutationAllowed,
       username,
       displayName,
       authDisabled,
