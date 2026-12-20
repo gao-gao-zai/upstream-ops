@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { ChannelFormDialog } from '../channel-form-dialog'
 import type { Channel } from '@/lib/api-types'
@@ -131,6 +131,74 @@ it('requires new credentials on a mode change and submits only active Sub2API fi
     credential_mode: 'token', captcha_config_id: null, turnstile_enabled: false, login_extra_params: '',
   })
   expect(JSON.parse(body.token_credential)).toEqual({ access_token: 'mock-access', refresh_token: 'mock-refresh' })
+})
+
+it('requires confirmation before an access-only Sub2API replacement can remove a stored refresh token', async () => {
+  const close = vi.fn()
+  render(<ChannelFormDialog open onOpenChange={close} channel={channel} />)
+  expect(screen.getByLabelText('Access Token')).toHaveAttribute(
+    'placeholder', 'Leave both fields blank to keep the current credentials.',
+  )
+  fill('Access Token', ' replacement-access ')
+  fill('Refresh Token', '   ')
+  const warning = 'Saving only the Access Token removes any saved Refresh Token. Automatic renewal will be unavailable.'
+  expect(screen.getByLabelText('Refresh Token')).toHaveAccessibleDescription(warning)
+  const submit = () => fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  submit()
+  const prompt = await screen.findByRole('alertdialog', { name: 'Replace the Access Token without a Refresh Token?' })
+  expect(prompt).toHaveAccessibleDescription(warning)
+  expect(prompt).not.toHaveTextContent('replacement-access')
+  expect(apiFetch).not.toHaveBeenCalled()
+  fireEvent.click(within(prompt).getByRole('button', { name: 'Keep editing' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '保存' })).toBeEnabled())
+  expect(screen.getByLabelText('Access Token')).toHaveValue(' replacement-access ')
+  expect(apiFetch).not.toHaveBeenCalled()
+  expect(close).not.toHaveBeenCalled()
+  expect(refresh).not.toHaveBeenCalled()
+
+  submit()
+  const confirmed = await screen.findByRole('alertdialog')
+  fireEvent.click(within(confirmed).getByRole('button', { name: 'Save without automatic renewal' }))
+  await waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(apiFetch).toHaveBeenCalledTimes(1)
+  const [path, options] = vi.mocked(apiFetch).mock.calls[0]
+  expect(path).toBe('/channels/4')
+  expect(options?.method).toBe('PUT')
+  const body = JSON.parse(options?.body as string)
+  expect(JSON.parse(body.token_credential)).toEqual({ access_token: 'replacement-access' })
+  expect(body).not.toHaveProperty('password')
+  expect(refresh).toHaveBeenCalledTimes(1)
+})
+
+it('removes the warning when both replacement tokens are provided', async () => {
+  render(<ChannelFormDialog open onOpenChange={vi.fn()} channel={channel} />)
+  fill('Access Token', 'replacement-access')
+  expect(screen.getByLabelText('Refresh Token')).toHaveAttribute('aria-describedby')
+  fill('Refresh Token', ' replacement-refresh ')
+  expect(screen.getByLabelText('Refresh Token')).not.toHaveAttribute('aria-describedby')
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  const body = JSON.parse(vi.mocked(apiFetch).mock.calls[0][1]?.body as string)
+  expect(JSON.parse(body.token_credential)).toEqual({
+    access_token: 'replacement-access', refresh_token: 'replacement-refresh',
+  })
+})
+
+it('allows an access-only Sub2API creation without a replacement prompt', async () => {
+  render(<ChannelFormDialog open onOpenChange={vi.fn()} />)
+  fill('渠道名', 'supplier')
+  fill('站点地址', channel.site_url)
+  fireEvent.click(screen.getByRole('button', { name: /Token \(跳过登录\)/ }))
+  fill('Access Token', ' new-access ')
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1))
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  const [path, options] = vi.mocked(apiFetch).mock.calls[0]
+  expect(path).toBe('/channels')
+  expect(options?.method).toBe('POST')
+  const body = JSON.parse(options?.body as string)
+  expect(JSON.parse(body.token_credential)).toEqual({ access_token: 'new-access' })
 })
 
 it('treats whitespace as no NewAPI credential change for the same user', async () => {
