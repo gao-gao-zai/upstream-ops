@@ -55,9 +55,14 @@ export function useQuery<T>(key: string | null, load: QueryLoader<T>, watchRefre
     setResult((prev) => ({ owner, request, value: prev.owner === owner ? prev.value : undefined }))
     load(owner.key, tick, force, owner.session).then(
       (data) => setResult((prev) => prev.request === request ? { owner, value: { data } } : prev),
-      (error: unknown) => setResult((prev) => prev.request === request
-        ? { owner, value: prev.value, error: error instanceof Error ? error.message : String(error) }
-        : prev),
+      (error: unknown) => {
+        // A retry clears the error immediately. Discard denied data now so it
+        // cannot briefly authorize controls before the retry succeeds.
+        const denied = error instanceof Error && "status" in error && (error.status === 401 || error.status === 403)
+        setResult((prev) => prev.request === request
+          ? { owner, value: denied ? undefined : prev.value, error: error instanceof Error ? error.message : String(error) }
+          : prev)
+      },
     )
   }, [owner, load, tick, revision])
 

@@ -14,7 +14,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { apiFetch, notifyUnauthorized } from "@/lib/api"
+import { apiFetch, captureRequestSession, notifyUnauthorized } from "@/lib/api"
 import type { DomainEvent, DomainEventPage, EventSeverity } from "@/lib/api-types"
 import { dateTime, relativeTime } from "@/lib/format"
 import { nativeFetch } from "@/lib/native-auth"
@@ -72,6 +72,7 @@ export default function EventsPage() {
   useEffect(() => {
     if (!live) return
     const controller = new AbortController()
+    const isCurrent = captureRequestSession(controller.signal)
     const headers = new Headers({ Accept: "text/event-stream" })
     nativeFetch(`${import.meta.env.BASE_URL}api/events/stream`, {
       headers,
@@ -79,7 +80,7 @@ export default function EventsPage() {
       credentials: "same-origin",
     })
       .then(async (response) => {
-        if (response.status === 401) notifyUnauthorized()
+        if (response.status === 401 && isCurrent()) notifyUnauthorized()
         if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`)
         const reader = response.body.getReader()
         const decoder = new TextDecoder()

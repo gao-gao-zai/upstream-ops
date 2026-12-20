@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useRef, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -29,8 +29,7 @@ interface PendingStepUp {
  * 任何接口返回 403 step_up_required → 这里弹框 → 验证成功后 apiFetch
  * 自动重放原请求，调用方代码完全无感知，不需要每个页面自己处理。
  *
- * 并发场景：多个请求同时要求 step-up 时排队，一次验证全部放行
- * （后端 5 分钟窗口内不再重复要求）。
+ * 同一权限视图内串行处理请求。队首保留当前请求，换会话时一起取消。
  */
 export function GlobalStepUpDialog() {
   const { stepUp, authDisabled } = useAuth()
@@ -40,50 +39,40 @@ export function GlobalStepUpDialog() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const takeNext = useCallback(() => {
-    const next = queueRef.current.shift()
-    if (next) {
-      setCurrent(next)
-      setPassword("")
-      setError(null)
-    } else {
-      setCurrent(null)
-    }
-  }, [])
+  function settle(verified: boolean) {
+    if (!current || current !== queueRef.current[0]) return
+    queueRef.current.shift()
+    current.resolve(verified)
+    setCurrent(queueRef.current[0] ?? null)
+    setPassword("")
+    setError(null)
+  }
 
   /** 供 apiFetch 调用的入队接口：返回 Promise，验证结果由 resolve 回传。 */
   const enqueue = useCallback(
     (info: { required?: string }): Promise<boolean> => {
       return new Promise<boolean>((resolve) => {
-        queueRef.current.push({ required: info.required, resolve })
-        // 若当前没有弹着的对话框，取队首开始。
-        setCurrent((prev) => {
-          if (prev === null) {
-            const next = queueRef.current.shift()
-            if (next) {
-              setPassword("")
-              setError(null)
-              return next
-            }
-          }
-          return prev
-        })
+        const item = { required: info.required, resolve }
+        if (queueRef.current.push(item) === 1) setCurrent(item)
       })
     },
     [],
   )
 
   // 注册给 apiFetch 的全局提示器。鉴权关闭时不存在 step-up，直接通过。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (authDisabled) return
+    const queue = queueRef.current
     setStepUpPrompter(enqueue)
-    return () => setStepUpPrompter(null)
+    return () => {
+      setStepUpPrompter(null)
+      for (const item of queue.splice(0)) item.resolve(false)
+    }
   }, [authDisabled, enqueue])
 
   function handleCancel() {
     if (busy) return
-    current?.resolve(false)
-    takeNext()
+    settle(false)
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -93,9 +82,7 @@ export function GlobalStepUpDialog() {
     setError(null)
     try {
       await stepUp(password)
-      current.resolve(true)
-      setPassword("")
-      takeNext()
+      settle(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : "验证失败，请重试")
     } finally {

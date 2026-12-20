@@ -213,7 +213,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useLayoutEffect(() => {
-    setUnauthorizedHandler(() => clearSession(true))
+    setUnauthorizedHandler(() => clearSession(true), () => sessionGeneration === activeGeneration.current)
     return () => setUnauthorizedHandler(null)
   }, [clearSession, sessionGeneration])
 
@@ -263,6 +263,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const stepUp = useCallback(
     async (password: string) => {
+      if (sessionGeneration !== activeGeneration.current) return
       if (authProvider === 'newapi') {
         notifyNativeParent('upstreamops.security')
         return
@@ -271,12 +272,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: 'POST',
         body: JSON.stringify({ password }),
         skipAuthErrorHandler: true,
+        skipStepUp: true,
       })
+      if (sessionGeneration !== activeGeneration.current) return
       setElevatedUntil(
         res.elevated_until ?? Math.floor(Date.now() / 1000) + 300
       )
     },
-    [authProvider]
+    [authProvider, sessionGeneration]
   )
 
   const can = useCallback(
@@ -348,7 +351,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       </QuerySessionContext.Provider>
       {/* 全站唯一的 step-up 口令对话框：任何 apiFetch 命中 403 step_up_required
           都会经全局提示器弹到这里，验证通过后原请求自动重放。 */}
-      {authProvider !== 'newapi' && <GlobalStepUpDialog />}
+      {authProvider !== 'newapi' && <GlobalStepUpDialog key={sessionGeneration} />}
     </AuthContext.Provider>
   )
 }

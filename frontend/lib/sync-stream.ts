@@ -2,7 +2,7 @@
  * SSE 流读取：用 fetch 消费 POST 流，并沿用 HttpOnly 会话 Cookie。
  */
 
-import { notifyUnauthorized } from "@/lib/api"
+import { captureRequestSession, notifyUnauthorized } from "@/lib/api"
 import { appPath } from "@/lib/base-path"
 import { nativeFetch } from "@/lib/native-auth"
 
@@ -42,6 +42,7 @@ async function streamSSE(
   path: string,
   { onEvent, signal }: SyncOptions,
 ): Promise<void> {
+  const isCurrent = captureRequestSession(signal)
   const res = await nativeFetch(appPath(path), {
     method: "POST",
     headers: {
@@ -52,7 +53,7 @@ async function streamSSE(
   })
 
   if (res.status === 401) {
-    notifyUnauthorized()
+    if (isCurrent()) notifyUnauthorized()
     throw new Error("未登录或会话已过期")
   }
   if (!res.ok) {
