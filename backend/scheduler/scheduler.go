@@ -553,87 +553,52 @@ func (s *Scheduler) hasRetention() bool {
 func (s *Scheduler) runRetention(ctx context.Context) {
 	r := s.cfg.Retention
 	now := time.Now()
-	active := func(days int) bool { return days > 0 && ctx.Err() == nil }
-
-	if active(r.MonitorLogsDays) {
-		cutoff := now.AddDate(0, 0, -r.MonitorLogsDays)
-		n, err := s.monLogs.DeleteBefore(cutoff)
-		if err != nil {
-			s.log.Warn("retention monitor_logs failed", "err", err)
-		} else if n > 0 {
-			s.log.Info("retention monitor_logs deleted", "rows", n, "before", cutoff)
-		}
-	}
-
-	if active(r.BalanceSnapshotsDays) {
-		cutoff := now.AddDate(0, 0, -r.BalanceSnapshotsDays)
-		n, err := s.rates.DeleteBalanceSnapshotsBefore(cutoff)
-		if err != nil {
-			s.log.Warn("retention balance_snapshots failed", "err", err)
-		} else if n > 0 {
-			s.log.Info("retention balance_snapshots deleted", "rows", n, "before", cutoff)
-		}
-
-		if ctx.Err() != nil {
+	failures := 0
+	remove := func(name string, days int, logRows bool, deleteBefore func(time.Time) (int64, error)) {
+		if days <= 0 || ctx.Err() != nil {
 			return
 		}
-		n, err = s.rates.DeleteCostSnapshotsBefore(cutoff)
+		cutoff := now.AddDate(0, 0, -days)
+		n, err := deleteBefore(cutoff)
 		if err != nil {
-			s.log.Warn("retention cost_snapshots failed", "err", err)
-		} else if n > 0 {
-			s.log.Info("retention cost_snapshots deleted", "rows", n, "before", cutoff)
+			failures++
+			s.log.Warn("retention "+name+" failed", "err", err)
+		} else if logRows && n > 0 {
+			s.log.Info("retention "+name+" deleted", "rows", n, "before", cutoff)
 		}
 	}
 
-	if active(r.NotificationLogsDays) {
-		cutoff := now.AddDate(0, 0, -r.NotificationLogsDays)
-		n, err := s.notifies.DeleteLogsBefore(cutoff)
-		if err != nil {
-			s.log.Warn("retention notification_logs failed", "err", err)
-		} else if n > 0 {
-			s.log.Info("retention notification_logs deleted", "rows", n, "before", cutoff)
-		}
-	}
-	if active(r.EventLogsDays) {
-		cutoff := now.AddDate(0, 0, -r.EventLogsDays)
+	remove("monitor_logs", r.MonitorLogsDays, true, s.monLogs.DeleteBefore)
+	remove("balance_snapshots", r.BalanceSnapshotsDays, true, s.rates.DeleteBalanceSnapshotsBefore)
+	remove("cost_snapshots", r.BalanceSnapshotsDays, true, s.rates.DeleteCostSnapshotsBefore)
+	remove("notification_logs", r.NotificationLogsDays, true, s.notifies.DeleteLogsBefore)
+	if r.EventLogsDays > 0 && ctx.Err() == nil {
 		s.mu.RLock()
 		eventRecords := s.eventRecords
 		s.mu.RUnlock()
 		if eventRecords != nil {
-			n, err := eventRecords.DeleteBefore(cutoff)
-			if err != nil {
-				s.log.Warn("retention event_logs failed", "err", err)
-			} else if n > 0 {
-				s.log.Info("retention event_logs deleted", "rows", n, "before", cutoff)
-			}
+			remove("event_logs", r.EventLogsDays, true, eventRecords.DeleteBefore)
 		}
+	}
+	if s.announcements != nil {
+		remove("announcements", r.AnnouncementsDays, true, s.announcements.DeleteBefore)
+	}
+	if s.margin != nil {
+		remove("margin_facts", r.MarginFactsDays, false, s.margin.DeleteFactsBefore)
+	}
+	if s.health != nil {
+		remove("health observations", r.HealthObservationsDays, false, s.health.DeleteObservationsBefore)
+		remove("health probe usage", r.HealthObservationsDays, false, s.health.DeleteProbeUsageBefore)
 	}
 
-	if active(r.AnnouncementsDays) && s.announcements != nil {
-		cutoff := now.AddDate(0, 0, -r.AnnouncementsDays)
-		n, err := s.announcements.DeleteBefore(cutoff)
-		if err != nil {
-			s.log.Warn("retention announcements failed", "err", err)
-		} else if n > 0 {
-			s.log.Info("retention announcements deleted", "rows", n, "before", cutoff)
-		}
+	// Retention is log-only. Preserve the per-table warnings without creating
+	// another warning or a new notification event for the aggregate result.
+	outcome := "completed"
+	if ctx.Err() != nil {
+		outcome = "interrupted"
+	} else if failures > 0 {
+		outcome = "failed"
 	}
-	if active(r.MarginFactsDays) && s.margin != nil {
-		cutoff := now.AddDate(0, 0, -r.MarginFactsDays)
-		if _, err := s.margin.DeleteFactsBefore(cutoff); err != nil {
-			s.log.Warn("retention margin_facts failed", "err", err)
-		}
-	}
-	if active(r.HealthObservationsDays) && s.health != nil {
-		cutoff := now.AddDate(0, 0, -r.HealthObservationsDays)
-		if _, err := s.health.DeleteObservationsBefore(cutoff); err != nil {
-			s.log.Warn("retention health observations failed", "err", err)
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		if _, err := s.health.DeleteProbeUsageBefore(cutoff); err != nil {
-			s.log.Warn("retention health probe usage failed", "err", err)
-		}
-	}
+	s.log.Info("retention finished", "job", "retention", "duration_ms", time.Since(now).Milliseconds(),
+		"outcome", outcome, "failed_tables", failures)
 }
