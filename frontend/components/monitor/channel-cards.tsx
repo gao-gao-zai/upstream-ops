@@ -541,8 +541,10 @@ export function ChannelCards() {
   }, [])
 
   useEffect(() => {
-    setPage((prev) => Math.min(prev, totalPages))
-  }, [totalPages])
+    // The next page has no data while its request is pending. Its fallback
+    // page count cannot tell us whether the requested page still exists.
+    if (channelPage && page > totalPages) setPage(totalPages)
+  }, [channelPage, page, totalPages])
 
   function clearHideTimer(id: number) {
     const t = hideTimers.current.get(id)

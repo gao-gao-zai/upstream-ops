@@ -11,6 +11,8 @@ const state = vi.hoisted(() => ({
   manage: true,
   partial: false,
   channels: [] as Channel[],
+  pages: 1,
+  loadingPage: null as number | null,
   refresh: vi.fn(),
 }))
 
@@ -22,10 +24,12 @@ vi.mock('@/lib/auth-context', () => ({
 }))
 vi.mock('@/lib/queries', () => ({
   useChannels: () => ({ data: state.channels, loading: false }),
-  useChannelsPage: () => ({
-    data: { items: state.channels, total: state.channels.length, pages: 1 },
-    loading: false,
-  }),
+  useChannelsPage: (page: number) => page === state.loadingPage
+    ? { data: null, loading: true }
+    : {
+        data: { items: state.channels, total: (state.pages - 1) * 9 + state.channels.length, pages: state.pages },
+        loading: false,
+      },
   useSystemConfig: () => ({}),
   useRateGroups: () => ({ data: [], loading: false }),
   useCaptchaConfigs: () => ({ data: [] }),
@@ -47,6 +51,8 @@ beforeEach(() => {
   state.manage = true
   state.partial = false
   state.channels = []
+  state.pages = 1
+  state.loadingPage = null
   vi.stubGlobal('fetch', request.mockReset())
 })
 
@@ -136,4 +142,22 @@ it('discards the active editor when channel scope is reduced', () => {
   view.rerender(<Entries />)
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(request).not.toHaveBeenCalled()
+})
+
+it('keeps a pending page and clamps it only after the result confirms fewer pages', () => {
+  state.channels = [channel]
+  state.pages = 2
+  state.loadingPage = 2
+  const view = render(<Entries />)
+  fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+  expect(screen.getByText('加载中…')).toBeVisible()
+  state.loadingPage = null
+  view.rerender(<Entries />)
+  expect(screen.getByText('显示 10-10 / 10 个渠道')).toBeVisible()
+
+  state.pages = 1
+  view.rerender(<Entries />)
+  state.pages = 2
+  view.rerender(<Entries />)
+  expect(screen.getByRole('button', { name: '上一页' })).toBeDisabled()
 })
