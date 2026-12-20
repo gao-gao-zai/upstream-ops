@@ -40,7 +40,7 @@ func TestRunServerListenerFailure(t *testing.T) {
 			os.Args = append(os.Args, "-managed-unix", "admin.sock",
 				"-health-unix", "health.sock", "-external-unix", "external.sock")
 			go stopAfterReady()
-		case "scheduler":
+		case "scheduler", "invalid-config":
 			os.Args = append(os.Args, "-managed-unix", "admin.sock")
 			code := runWorker(func() { fmt.Println("armed shutdown deadline") })
 			fmt.Println("runWorker returned after cleanup")
@@ -63,6 +63,7 @@ func TestRunServerListenerFailure(t *testing.T) {
 		{"partial", []string{"http server error"}},
 		{"missing-external", []string{"managed external API requires a private Unix socket"}},
 		{"scheduler", []string{"start scheduler failed"}},
+		{"invalid-config", []string{"load config failed"}},
 		{"success", nil},
 	} {
 		t.Run(tc.scenario, func(t *testing.T) {
@@ -79,6 +80,9 @@ func TestRunServerListenerFailure(t *testing.T) {
 			if tc.scenario == "scheduler" {
 				cmd.Env = append(cmd.Env, "SCHEDULER_BALANCECRON=invalid")
 			}
+			if tc.scenario == "invalid-config" {
+				require.NoError(t, os.WriteFile(filepath.Join(cmd.Dir, "config.yaml"), []byte("server: ["), 0o600))
+			}
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, ctx.Err())
 			logs := string(output)
@@ -94,15 +98,17 @@ func TestRunServerListenerFailure(t *testing.T) {
 			var exit *exec.ExitError
 			require.ErrorAs(t, err, &exit)
 			require.Equal(t, 1, exit.ExitCode())
-			require.Empty(t, lifecycleEvents(t, cmd.Dir))
+			if tc.scenario != "invalid-config" {
+				require.Empty(t, lifecycleEvents(t, cmd.Dir))
+			}
 			require.NotContains(t, logs, "server listening")
 			for _, message := range tc.failures {
 				require.Truef(t, strings.Contains(logs, message), "missing worker log %q", message)
 			}
 			steps := []string{"shutting down after listener failure", "scheduler stopped", "strategy event triggers stopped", "runServer returned after cleanup"}
-			if tc.scenario == "scheduler" {
+			if tc.scenario == "scheduler" || tc.scenario == "invalid-config" {
 				require.Equal(t, 1, strings.Count(logs, "armed shutdown deadline"))
-				steps = []string{"start scheduler failed", "armed shutdown deadline", "runWorker returned after cleanup"}
+				steps = []string{"armed shutdown deadline", tc.failures[0], "runWorker returned after cleanup"}
 			}
 			for _, message := range steps {
 				_, rest, found := strings.Cut(logs, message)

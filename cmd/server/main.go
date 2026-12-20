@@ -84,12 +84,14 @@ func runWorker(armDeadline func()) int {
 
 	mode, err := integration.resolveMode(os.Getenv("NEWAPI_BRIDGE_ENABLED"))
 	if err != nil {
+		beginShutdown()
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	native, err := mode.initializeNative(integration.nativeStdin, os.Stdin)
 	defer cleanup(native.close)
 	if err != nil {
+		beginShutdown()
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -100,36 +102,42 @@ func runWorker(armDeadline func()) int {
 
 	cfg, usedConfigPath, err := config.LoadWithPath(*configPath)
 	if err != nil {
+		beginShutdown()
 		fmt.Fprintf(os.Stderr, "load config failed: %v\n", err)
 		return 1
 	}
 	if nativeDataClient != nil && nativeDataClient.ClusterEnabled() && usedConfigPath == "" {
+		beginShutdown()
 		fmt.Fprintln(os.Stderr, "cluster requires an existing shared configuration")
 		return 1
 	}
 	resolvedConfigPath := config.ResolvePath(*configPath, usedConfigPath)
 
 	log := logger.New(cfg.Log.Level, cfg.Log.Format)
+	// Arm before logging as well as before cleanup: a blocked log sink must
+	// not leave a failed worker renewing its host lease.
+	startupFailure := func(message string, args ...any) int {
+		beginShutdown()
+		log.Error(message, args...)
+		return 1
+	}
 	log.Info("starting UpstreamOps", "port", cfg.Server.Port, "mode", cfg.Server.Mode)
 
 	if _, err := os.Stat(resolvedConfigPath); errors.Is(err, os.ErrNotExist) {
 		if err := config.Save(resolvedConfigPath, cfg); err != nil {
-			log.Error("create config failed", "path", resolvedConfigPath, "err", err)
-			return 1
+			return startupFailure("create config failed", "path", resolvedConfigPath, "err", err)
 		}
 		log.Info("config created", "path", resolvedConfigPath)
 	}
 
 	cipher, err := crypto.NewCipher(cfg.Security.AppSecret)
 	if err != nil {
-		log.Error("init cipher failed (set APP_SECRET)", "err", err)
-		return 1
+		return startupFailure("init cipher failed (set APP_SECRET)", "err", err)
 	}
 	if mode == startupNetwork {
 		capabilities, err := nativeDataClient.Capabilities(context.Background())
 		if err != nil || capabilities.RelayIdentityEpoch != nativedata.FingerprintEpoch(cipher.NativeFingerprintKey()) {
-			log.Error("network bridge fingerprint epoch mismatch")
-			return 1
+			return startupFailure("network bridge fingerprint epoch mismatch")
 		}
 	}
 
@@ -138,16 +146,13 @@ func runWorker(armDeadline func()) int {
 	// 库里至少有一个超管，避免之后开启鉴权时无人能登录）。
 	db, err := storage.Open(cfg.Database.ToStorageConfig())
 	if err != nil {
-		log.Error("open database failed", "err", err)
-		return 1
+		return startupFailure("open database failed", "err", err)
 	}
 	if err := native.guardDatabase(db); err != nil {
-		log.Error("cluster database guard unavailable", "err", err)
-		return 1
+		return startupFailure("cluster database guard unavailable", "err", err)
 	}
 	if err := storage.AutoMigrate(db); err != nil {
-		log.Error("auto migrate failed", "err", err)
-		return 1
+		return startupFailure("auto migrate failed", "err", err)
 	}
 	if *migrateOnly {
 		log.Info("database migrations completed; no services started")
@@ -156,13 +161,11 @@ func runWorker(armDeadline func()) int {
 	identitySvc := identity.NewService(db, log)
 	if mode.managed() {
 		if !cfg.Auth.Enabled {
-			log.Error("managed mode requires authentication")
-			return 1
+			return startupFailure("managed mode requires authentication")
 		}
 		var count int64
 		if err := db.Model(&storage.User{}).Count(&count).Error; err != nil || (count == 0 && cfg.Auth.Password == "") {
-			log.Error("managed mode requires an initial administrator password for an empty database")
-			return 1
+			return startupFailure("managed mode requires an initial administrator password for an empty database")
 		}
 	}
 
@@ -170,16 +173,14 @@ func runWorker(armDeadline func()) int {
 	if *resetAdmin != "" {
 		password, err := identitySvc.ResetAdmin(*resetUsername)
 		if err != nil {
-			log.Error("--reset-admin failed", "err", err)
-			return 1
+			return startupFailure("--reset-admin failed", "err", err)
 		}
 		fmt.Fprintf(os.Stderr, "管理员 %s 的口令已重置为：%s\n（请立即登录并修改，本消息不会再次显示）\n", *resetUsername, password)
 		return 0
 	}
 
 	if err := identitySvc.EnsureBootstrapAdmin(cfg.Auth); err != nil {
-		log.Error("bootstrap admin failed", "err", err)
-		return 1
+		return startupFailure("bootstrap admin failed", "err", err)
 	}
 
 	// Auth 默认启用。token secret 缺省回退到 AppSecret；
@@ -196,8 +197,7 @@ func runWorker(armDeadline func()) int {
 			time.Duration(cfg.Auth.SessionTTLHours)*time.Hour,
 		)
 		if err != nil {
-			log.Error("init auth failed (set AUTH_TOKEN_SECRET or APP_SECRET)", "err", err)
-			return 1
+			return startupFailure("init auth failed (set AUTH_TOKEN_SECRET or APP_SECRET)", "err", err)
 		}
 		log.Info("auth enabled (multi-user)", "bootstrap_username", cfg.Auth.Username)
 	} else {
@@ -231,8 +231,7 @@ func runWorker(armDeadline func()) int {
 		attached, err := downstreamSvc.AttachNative(ctx, nativeDataClient)
 		cancel()
 		if err != nil {
-			log.Error("native data handshake failed")
-			return 1
+			return startupFailure("native data handshake failed")
 		}
 		if !attached {
 			log.Warn("existing foreign downstream retained; local source not attached")
@@ -276,8 +275,7 @@ func runWorker(armDeadline func()) int {
 			Client: nativeDataClient, NativeDownstreamID: downstreamSvc.NativeDownstreamID, Log: log,
 		})
 		if err != nil {
-			log.Error("native notify forwarder initialization failed")
-			return 1
+			return startupFailure("native notify forwarder initialization failed")
 		}
 		dispatcher.SetNativeBridgeStatusProvider(func() notify.NativeBridgeStatus {
 			st := notifyForwarder.Status()
@@ -294,24 +292,21 @@ func runWorker(armDeadline func()) int {
 	}
 	strategySvc, err := strategyservice.NewService(strategies, margins, downstreams, rates, channels, healthRepo, downstreamSvc, log)
 	if err != nil {
-		log.Error("init strategy service failed", "err", err)
-		return 1
+		return startupFailure("init strategy service failed", "err", err)
 	}
 	strategySvc.SetEventPublisher(events)
 	strategyEventTriggers := strategyservice.NewEventTriggerManager(strategySvc, events, log)
 	if err := strategyEventTriggers.Start(
 		context.Background(), events, eventRecords, "strategy-event-triggers",
 	); err != nil {
-		log.Error("start strategy event trigger consumer failed", "err", err)
-		return 1
+		return startupFailure("start strategy event trigger consumer failed", "err", err)
 	}
 	defer cleanup(strategyEventTriggers.Close)
 
 	// Establish consumer offsets before the first passive snapshot can commit.
 	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
 	if err != nil {
-		log.Error("native log events initialization failed")
-		return 1
+		return startupFailure("native log events initialization failed")
 	}
 	defer cleanup(closeNativeEvents)
 
@@ -324,8 +319,7 @@ func runWorker(armDeadline func()) int {
 	}
 	sch := schedulerFactory(cfg.Scheduler, cfg.Proxy)
 	if err := sch.Start(); err != nil {
-		log.Error("start scheduler failed", "err", err)
-		return 1
+		return startupFailure("start scheduler failed", "err", err)
 	}
 	defer cleanup(sch.Stop)
 	runtimeMgr := runtimeconfig.New(
@@ -467,8 +461,7 @@ func runWorker(armDeadline func()) int {
 	}
 	if mode == startupNetwork {
 		if err := configureNetworkServer(srv, networkHandlers); err != nil {
-			log.Error("network bridge server configuration unavailable")
-			return 1
+			return startupFailure("network bridge server configuration unavailable")
 		}
 	}
 	endpoints = append(endpoints, serverEndpoint{server: srv, socket: integration.managedUnix, tls: mode == startupNetwork, failure: "http server error"})
