@@ -123,7 +123,6 @@ func (f *Forwarder) read(s *stream) (bool, error) {
 	if len(s.pending) == 0 {
 		s.last = s.cursor
 	}
-	f.recordPending(len(s.pending))
 	return len(events) == replayLimit, nil
 }
 
