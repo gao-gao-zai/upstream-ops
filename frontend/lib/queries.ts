@@ -218,8 +218,8 @@ export function useMultiChannelRates(channelIDs: number[]) {
   return { data, loading, refetch }
 }
 
-export function useRateGroups(scope: RateScope = "all") {
-  return useApi<RateGroupView[]>(`/rate-groups?scope=${scope}`)
+export function useRateGroups(scope: RateScope = "all", enabled = true) {
+  return useApi<RateGroupView[]>(enabled ? `/rate-groups?scope=${scope}` : null)
 }
 
 export function useRateChanges(page = 1, pageSize = 20, channelID?: number, scope: RateScope = "all") {

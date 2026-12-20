@@ -250,6 +250,7 @@ it.each(['cancel', 'delete', 'update', 'denied'] as const)('checks current NewAP
   let impactReads = 0
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, options: RequestInit = {}) => {
     const path = String(input)
+    if (path.endsWith('/auth/me')) return response(200, { data: nativeMe })
     if (path.includes('/native-impact')) {
       impactReads++
       if (mode === 'denied') return response(403, { error: '不能读取完整影响' })
@@ -266,7 +267,7 @@ it.each(['cancel', 'delete', 'update', 'denied'] as const)('checks current NewAP
   vi.spyOn(window.parent, 'postMessage').mockImplementation(message => {
     if (message.kind === 'upstreamops.verify') window.dispatchEvent(new MessageEvent('message', { origin: window.location.origin, source: window.parent, data: { kind: 'upstreamops.verify.result', requestId: message.requestId, proof: 'key-impact-proof' } }))
   })
-  render(<ChannelAPIKeysDialog open onOpenChange={vi.fn()} channel={{ id: 7, name: '供应商', type: 'newapi' } as never} />)
+  render(<AuthProvider><ChannelAPIKeysDialog open onOpenChange={vi.fn()} channel={{ id: 7, name: '供应商', type: 'newapi' } as never} /></AuthProvider>)
   if (mode === 'update') {
     fireEvent.click(await screen.findByTitle('编辑'))
     fireEvent.click(screen.getByRole('button', { name: '保存', exact: true }))
