@@ -33,7 +33,7 @@ const (
 	PermDashboardRead            = "dashboard:read"
 	PermLogsRead                 = "logs:read"
 	PermSettingsRead             = "settings:read"
-	PermSettingsManage            = "settings:manage"
+	PermSettingsManage           = "settings:manage"
 	PermUsersRead                = "users:read"
 	PermUsersManage              = "users:manage"
 	PermRolesRead                = "roles:read"
@@ -54,15 +54,15 @@ type PermissionDefinition struct {
 // PermissionGroup 按模块分组的权限目录。
 type PermissionGroup struct {
 	Key         string                 `json:"key"`
-	Name        string `json:"name"`
+	Name        string                 `json:"name"`
 	Permissions []PermissionDefinition `json:"permissions"`
 }
 
 // HighRisk 是需要 step-up 再认证的权限集合。对应"写"端点在 Guard 中标记 Elevated。
 var HighRisk = map[string]struct{}{
 	PermUsersManage:              {},
-	PermRolesManage:               {},
-	PermSettingsManage:            {},
+	PermRolesManage:              {},
+	PermSettingsManage:           {},
 	PermChannelsCredentialsWrite: {},
 	PermExternalClientsManage:    {},
 }
