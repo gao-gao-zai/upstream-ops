@@ -260,8 +260,6 @@ func runWorker(armDeadline func()) int {
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
 	monitorSvc.SetEventPublisher(events)
 	channelSvc.SetEventPublisher(monitorSvc.ChannelEventPublisher())
-	closeNativeKeys := downstreamSvc.StartNativeKeyInventory(context.Background(), channelSvc, log)
-	defer cleanup(closeNativeKeys)
 	marginSvc := marginservice.NewService(margins, downstreams, downstreamSvc, channels, rates, channelSvc, log)
 	marginSvc.SetEventPublisher(events)
 	healthSvc := healthservice.NewService(healthRepo, downstreamSvc, channelSvc, log)
@@ -497,6 +495,7 @@ func runWorker(armDeadline func()) int {
 		}
 	}
 
+	closeNativeKeys := func() {}
 	var startupPublished chan error
 	ready := false
 	select {
@@ -514,6 +513,10 @@ func runWorker(armDeadline func()) int {
 			}
 		}
 	} else {
+		// Inventory can publish login failures immediately. Start only after
+		// the notification cursor exists and all required listeners are bound.
+		closeNativeKeys = sync.OnceFunc(downstreamSvc.StartNativeKeyInventory(stop, channelSvc, log))
+		defer cleanup(closeNativeKeys)
 		for _, endpoint := range endpoints {
 			listeners.Go(func() {
 				if err := endpoint.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
