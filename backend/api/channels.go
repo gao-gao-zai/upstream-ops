@@ -568,7 +568,9 @@ func listChannelAPIKeys(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	if p := authz.FromContext(c); p != nil && p.NativeProvider == "newapi" && res != nil {
+	// The list grants metadata access only. Both hosts use the elevated
+	// reveal route for plaintext. Keep the service's copy for key matching.
+	if res != nil {
 		pageCopy := *res
 		pageCopy.Items = slices.Clone(res.Items)
 		for i := range pageCopy.Items {

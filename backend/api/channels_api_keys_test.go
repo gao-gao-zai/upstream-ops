@@ -370,7 +370,7 @@ func TestChannelAPIKeyEndpoints(t *testing.T) {
 
 	stub := &apiKeyChannelServiceStub{
 		page: &connector.APIKeyPage{
-			Items:    []connector.APIKey{{ID: 11, Name: "key1", Status: "active", GroupName: "default", GroupDescription: "desc", GroupRatio: 1}},
+			Items:    []connector.APIKey{{ID: 11, Name: "key1", Key: "fixture-value", Status: "active", GroupName: "default", GroupDescription: "desc", GroupRatio: 1}},
 			Total:    1,
 			Page:     1,
 			PageSize: 20,
@@ -402,6 +402,10 @@ func TestChannelAPIKeyEndpoints(t *testing.T) {
 	}
 	if len(listResp.Data.Items) != 1 || listResp.Data.Items[0].ID != 11 {
 		t.Fatalf("list response = %#v", listResp.Data)
+	}
+
+	if listResp.Data.Items[0].Key != "" || listResp.Data.Items[0].Name != "key1" || stub.page.Items[0].Key != "fixture-value" {
+		t.Fatal("list must omit plaintext without mutating connector results")
 	}
 
 	groupsReq := httptest.NewRequest(http.MethodGet, "/api/channels/1/api-keys/groups", nil)
