@@ -11,7 +11,9 @@ vi.mock('@/lib/i18n', async () => {
   return { rechargeI18n: instance }
 })
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn(async () => ({})) }))
-vi.mock('@/lib/queries', () => ({ useCaptchaConfigs: () => ({ data: [] }) }))
+vi.mock('@/lib/queries', () => ({
+  useCaptchaConfigs: () => ({ data: [{ id: 9, name: 'Test provider', type: 'capsolver', enabled: true }] }),
+}))
 vi.mock('@/lib/refresh-context', () => ({ useTriggerRefresh: () => vi.fn() }))
 
 const channel = {
@@ -20,6 +22,33 @@ const channel = {
 } as Channel
 
 beforeEach(() => vi.mocked(apiFetch).mockReset().mockResolvedValue({}))
+
+function fill(label: string, value: string) {
+  fireEvent.change(screen.getByLabelText(label), { target: { value } })
+}
+
+async function selectOption(label: string, name: string) {
+  fireEvent.keyDown(screen.getByLabelText(label), { key: 'Enter' })
+  fireEvent.click(await screen.findByRole('option', { name }))
+}
+
+it('creates a password channel with the selected GeeTest challenge and provider', async () => {
+  render(<ChannelFormDialog open onOpenChange={vi.fn()} />)
+  fill('渠道名', 'supplier')
+  fill('站点地址', channel.site_url)
+  fill('账号 / 邮箱', 'test-user')
+  fill('密码', 'test-password')
+  await selectOption('验证码类型', 'GeeTest v4')
+  await selectOption('打码 provider', 'Test provider')
+  fireEvent.click(screen.getByRole('button', { name: '保存' }))
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1))
+  const [path, options] = vi.mocked(apiFetch).mock.calls[0]
+  expect(path).toBe('/channels')
+  expect(options?.method).toBe('POST')
+  expect(JSON.parse(options?.body as string)).toMatchObject({
+    type: 'sub2api', captcha_type: 'geetest_v4', turnstile_enabled: true, captcha_config_id: 9,
+  })
+})
 
 it('saves explicit relay mappings while retaining the management URL and existing credentials', async () => {
   const close = vi.fn()

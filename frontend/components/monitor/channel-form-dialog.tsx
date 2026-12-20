@@ -334,6 +334,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             recharge_multiplier: rechargeMultiplier,
             recharge_multiplier_mode: form.recharge_multiplier_mode,
             monitor_enabled: form.monitor_enabled,
+            captcha_type: form.captcha_type,
             turnstile_enabled: !isTokenMode && form.turnstile_enabled,
             ignore_announcements: form.ignore_announcements,
             subscription_enabled: supportsSubscription && form.subscription_enabled,
