@@ -2,13 +2,18 @@ import assert from 'node:assert/strict'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
-// Run after VITE_BASE=/upstreamops-app/ npm run build. All API calls use synthetic fixtures.
+// Run after building for / or /upstreamops-app/. All API calls use synthetic fixtures.
 // Set PLAYWRIGHT_MODULE when using the build server's shared Playwright installation.
 import { fileURLToPath } from 'node:url'
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright')
 const frontend = fileURLToPath(new URL('../../', import.meta.url))
 const base = path.join(frontend, 'dist')
+const html = await readFile(path.join(base, 'index.html'), 'utf8')
+const prefix = process.env.VITE_BASE || '/upstreamops-app/'
+assert.ok(['/', '/upstreamops-app/'].includes(prefix))
+assert.ok(html.includes(`src="${prefix}assets/`), 'bundle must match the requested mount')
+const managed = prefix !== '/'
 const out =
   process.env.HEALTH_UI_ARTIFACTS ||
   path.join(frontend, 'test-results/health-settings')
@@ -188,6 +193,7 @@ await new Promise((r) => server.listen(0, '127.0.0.1', r))
 const origin = `http://127.0.0.1:${server.address().port}`
 const browser = await chromium.launch({
   headless: true,
+  executablePath: process.env.CHROME_BIN || undefined,
   args: ['--no-sandbox'],
 })
 const findings = []
@@ -199,12 +205,15 @@ const translations = JSON.parse(
 ).translation
 const t = (key) => translations[key] ?? key
 try {
-  for (const [name, viewport] of [
+  for (const [name, viewport, locale = 'zh-CN'] of [
     ['desktop', { width: 1440, height: 1000 }],
     ['mobile', { width: 390, height: 844 }],
     ['tablet', { width: 768, height: 1024 }],
+    ['english', { width: 390, height: 844 }, 'en-US'],
+    ...(managed ? [['partial', { width: 390, height: 844 }]] : []),
   ]) {
-    const ctx = await browser.newContext({ viewport, locale: 'zh-CN' })
+    const partial = name === 'partial'
+    const ctx = await browser.newContext({ viewport, locale })
     const requests = []
     const stored = structuredClone({ defaults, targets, probe_plans: plans })
     const errors = []
@@ -222,7 +231,15 @@ try {
       })
       let data = []
       if (p === '/api/auth/me') {
-        data = { username: 'fixture', auth_disabled: true }
+        data = {
+          username: 'fixture',
+          permissions: ['health:read', 'health:manage', 'health:operate'],
+          ...(managed && {
+            auth_provider: 'newapi',
+            native_user_id: 17,
+            native_partial_scope: partial,
+          }),
+        }
       } else if (p === '/api/health/settings') {
         if (req.method() === 'PUT') {
           const updates = req.postDataJSON()
@@ -302,7 +319,19 @@ try {
     })
     const page = await ctx.newPage()
     page.on('pageerror', (e) => errors.push(e.message))
-    await page.goto(`${origin}/upstreamops-app/health`)
+    await page.goto(`${origin}${prefix}health`)
+    if (partial) {
+      for (const label of ['健康配置', '打开设置', '立即采集']) {
+        const button = page.getByRole('button', { name: label, exact: true })
+        await button.waitFor()
+        assert(await button.isDisabled(), label)
+      }
+      assert(!requests.some((r) => r.path === '/api/health/settings' || r.method !== 'GET'))
+      assert.deepEqual(errors, [])
+      findings.push({ viewport: name, prefix, partial_scope_protected: true })
+      await ctx.close()
+      continue
+    }
     await page.getByRole('button', { name: '健康配置', exact: true }).click()
     const sheet = page.getByRole('dialog', { name: '健康监控配置' })
     await sheet.getByText('渠道 01', { exact: true }).waitFor()
@@ -320,6 +349,15 @@ try {
       !requests.some((r) => r.path === '/api/health/probe-sources'),
       'opening must not contact upstream sources'
     )
+    if (name === 'english') {
+      const save = sheet.getByRole('button', { name: 'Save settings', exact: true })
+      await save.waitFor()
+      assert(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
+      assert.deepEqual(errors, [])
+      findings.push({ viewport: name, prefix, english_save_visible: true })
+      await ctx.close()
+      continue
+    }
     const footer = await sheet
       .getByRole('button', { name: t('Save settings'), exact: true })
       .boundingBox()
@@ -597,6 +635,7 @@ try {
     )
     assert.deepEqual(errors, [])
     findings.push({
+      prefix,
       viewport: name,
       no_automatic_provider_requests: true,
       footer_visible: true,
