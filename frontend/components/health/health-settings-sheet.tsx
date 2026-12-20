@@ -13,7 +13,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -79,6 +79,7 @@ import type {
   HealthTarget,
   HealthThresholdPreview,
 } from '@/lib/api-types'
+import { useAuth } from '@/lib/auth-context'
 import { decimal } from '@/lib/format'
 import { stateClass, stateText } from '@/lib/health-state'
 import { rechargeI18n } from '@/lib/i18n'
@@ -361,6 +362,7 @@ function ProbeSourcesControl(props: {
   loading: boolean
   onLoad: () => void
   groupsOnly?: boolean
+  disabled?: boolean
 }) {
   const { t } = useTranslation(undefined, { i18n: rechargeI18n })
   const failures = props.sources.filter((source) => source.error)
@@ -385,7 +387,7 @@ function ProbeSourcesControl(props: {
         variant='outline'
         size='sm'
         onClick={props.onLoad}
-        disabled={props.loading}
+        disabled={props.disabled || props.loading}
       >
         {props.loading ? <Loader2 className='animate-spin' /> : <RefreshCw />}
         {loadLabel}
@@ -426,21 +428,47 @@ function ProbeSourcesControl(props: {
   )
 }
 
-export default function TargetSettingsSheet({
-  open,
-  onOpenChange,
-  settings,
-  loading,
-  onSaved,
-  onReload,
-}: {
+type SettingsSheetProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   settings: HealthSettings | null
   loading: boolean
   onSaved: () => void
   onReload: () => void
-}) {
+}
+
+export default function TargetSettingsSheet(props: SettingsSheetProps) {
+  const { can, nativePartialScope } = useAuth()
+  if (nativePartialScope || !can('health:read')) return null
+  const canManage = can('health:manage')
+  // Drop unsaved edits, provider state and open confirmations on a role change.
+  return (
+    <SettingsForm
+      key={canManage ? 'manage' : 'read'}
+      {...props}
+      canManage={canManage}
+    />
+  )
+}
+
+function SettingsForm({
+  open,
+  onOpenChange,
+  settings,
+  loading,
+  onSaved,
+  onReload,
+  canManage,
+}: SettingsSheetProps & { canManage: boolean }) {
+  // A preview can resolve after the editor has lost its permissions.
+  const managementActive = useRef(false)
+  useLayoutEffect(() => {
+    managementActive.current = canManage && open
+    return () => {
+      managementActive.current = false
+    }
+  }, [canManage, open])
+
   const { t } = useTranslation(undefined, { i18n: rechargeI18n })
   const [draft, setDraft] = useState<HealthTarget[]>([])
   const [plans, setPlans] = useState<HealthProbePlan[]>([])
@@ -869,6 +897,7 @@ export default function TargetSettingsSheet({
     creatingDedicatedPlan ||
     reviewingKeyID != null
   const canSubmitSettings =
+    canManage &&
     settings != null &&
     !loading &&
     !busy &&
@@ -944,6 +973,7 @@ export default function TargetSettingsSheet({
   }
 
   async function loadProbeSources(channelID?: number, groupsOnly = false) {
+    if (!canManage) return
     if (channelID === 0) {
       setProbeSourcesError(
         t('Select an upstream channel before loading sources.')
@@ -962,6 +992,7 @@ export default function TargetSettingsSheet({
     ) {
       return
     }
+    if (!managementActive.current) return
     setProbeSourcesLoading(true)
     setProbeSourcesError('')
     setProbeSources((current) =>
@@ -1012,6 +1043,7 @@ export default function TargetSettingsSheet({
   }
 
   function update(id: number, patch: Partial<HealthTarget>) {
+    if (!canManage) return
     setDraft((items) =>
       items.map((item) => (item.id === id ? { ...item, ...patch } : item))
     )
@@ -1021,6 +1053,7 @@ export default function TargetSettingsSheet({
     key: K,
     value: HealthSettings['defaults'][K]
   ) {
+    if (!canManage) return
     setDefaults((current) => (current ? { ...current, [key]: value } : current))
   }
 
@@ -1044,6 +1077,7 @@ export default function TargetSettingsSheet({
   }
 
   function assignTargets(ids: Set<number>, value: string) {
+    if (!canManage) return
     const probePlanID = value === 'none' ? null : Number(value)
     // A newly created option can trigger an empty native-select change while
     // the closed list is updating. Only "none" explicitly clears assignment.
@@ -1067,6 +1101,7 @@ export default function TargetSettingsSheet({
   }
 
   function startCreateDedicatedPlan(target: HealthTarget) {
+    if (!canManage) return
     if (!target.upstream_channel_id) {
       toast.error('该渠道尚未绑定上游渠道')
       return
@@ -1115,6 +1150,7 @@ export default function TargetSettingsSheet({
   }
 
   async function createDedicatedPlan() {
+    if (!canManage) return
     if (!dedicatedPlanDraft || !dedicatedGroupReady || creatingDedicatedPlan) {
       return
     }
@@ -1178,6 +1214,7 @@ export default function TargetSettingsSheet({
   }
 
   async function refreshProbeKeys() {
+    if (!canManage) return
     try {
       const current = await apiFetch<HealthSettings>('/health/settings')
       setProbeKeys(current.probe_keys ?? [])
@@ -1188,6 +1225,7 @@ export default function TargetSettingsSheet({
   }
 
   function selectManagedProbeKey(key: HealthProbeKey) {
+    if (!canManage) return
     startCreatePlan()
     const channel = sourceOptions.find((source) => source.upstreamChannelID === key.upstream_channel_id)
     const next: HealthProbePlanDraft = {
@@ -1206,6 +1244,7 @@ export default function TargetSettingsSheet({
   }
 
   async function reviewProbeKey(key: HealthProbeKey) {
+    if (!canManage) return
     if (!key.operation_id || reviewingKeyID != null) return
     const prepared = key.state === 'prepared'
     const accepted = await confirm({
@@ -1216,7 +1255,7 @@ export default function TargetSettingsSheet({
       confirmLabel: prepared ? t('Continue creation') : t('Review creation'),
       cancelLabel: t('Cancel'),
     })
-    if (!accepted) return
+    if (!accepted || !managementActive.current) return
     setReviewingKeyID(key.id)
     try {
       await apiFetch<ChannelAPIKey>('/health/probe-keys', {
@@ -1283,7 +1322,7 @@ export default function TargetSettingsSheet({
     try {
       if (action === 'preview' || thresholdsChanged) {
         const result = await runPreview(body, action === 'preview')
-        if (!result || action === 'preview') return
+        if (!result || action === 'preview' || !managementActive.current) return
         if (result.changed > 0 || result.pending > 0) {
           const accepted = await confirm({
             title: '确认应用健康阈值',
@@ -1293,6 +1332,7 @@ export default function TargetSettingsSheet({
           if (!accepted) return
         }
       }
+      if (!managementActive.current) return
       await apiFetch('/health/settings', { method: 'PUT', body })
       toast.success('健康监控配置已保存')
       onOpenChange(false)
@@ -1305,6 +1345,7 @@ export default function TargetSettingsSheet({
   }
 
   function startCreatePlan() {
+    if (!canManage) return
     setKeyBudget('')
     setKeyCreation(null)
     setEditingPlanID('new')
@@ -1326,6 +1367,7 @@ export default function TargetSettingsSheet({
   }
 
   function startEditPlan(plan: HealthProbePlan) {
+    if (!canManage) return
     setKeyBudget('')
     setKeyCreation(null)
     const source = sourceOptions.find(
@@ -1353,6 +1395,7 @@ export default function TargetSettingsSheet({
   }
 
   async function generateProbeKey() {
+    if (!canManage) return
     if (!planDraft?.upstream_channel_id) {
       toast.error('请先选择上游渠道')
       return
@@ -1390,6 +1433,7 @@ export default function TargetSettingsSheet({
     ) {
       return
     }
+    if (!managementActive.current) return
     const operation = keyCreation ?? {
       operation_id: crypto.randomUUID(),
       channel_id: planDraft.upstream_channel_id,
@@ -1436,6 +1480,7 @@ export default function TargetSettingsSheet({
   }
 
   async function savePlan() {
+    if (!canManage) return
     if (!planDraft || savingPlan) return
     setSavingPlan(true)
     try {
@@ -1479,6 +1524,7 @@ export default function TargetSettingsSheet({
   }
 
   async function deletePlan(plan: HealthProbePlan) {
+    if (!canManage) return
     if (deletingPlan) return
     const memberCount = draft.filter(
       (target) => target.probe_plan_id === plan.id
@@ -1500,7 +1546,7 @@ export default function TargetSettingsSheet({
       confirmLabel: t('Delete now'),
       destructive: true,
     })
-    if (!accepted) return
+    if (!accepted || !managementActive.current) return
     setDeletingPlan(true)
     try {
       await apiFetch(`/health/probe-plans/${plan.id}`, { method: 'DELETE' })
@@ -1534,6 +1580,7 @@ export default function TargetSettingsSheet({
         <SheetHeader className='border-border shrink-0 border-b pr-12'>
           <SheetTitle>健康监控配置</SheetTitle>
           <SheetDescription>
+            {!canManage ? '当前为只读模式。' : null}
             渠道决定是否监控以及使用哪个探测计划；未分配计划的渠道不会产生主动探测请求。
           </SheetDescription>
         </SheetHeader>
@@ -1643,7 +1690,7 @@ export default function TargetSettingsSheet({
                       </Select>
                       <Select
                         value=''
-                        disabled={selectedTargetIDs.size === 0}
+                        disabled={!canManage || selectedTargetIDs.size === 0}
                         onValueChange={(value) =>
                           assignTargets(selectedTargetIDs, value)
                         }
@@ -1687,6 +1734,7 @@ export default function TargetSettingsSheet({
                   <div className='border-border bg-muted/30 flex flex-wrap items-center gap-2 rounded-md border p-3'>
                     <Label className='flex items-center gap-2 text-xs'>
                       <Checkbox
+                        disabled={!canManage}
                         checked={filteredSelection}
                         onCheckedChange={(checked) =>
                           toggleFilteredSelection(checked === true)
@@ -1704,7 +1752,7 @@ export default function TargetSettingsSheet({
                       type='button'
                       variant='outline'
                       size='sm'
-                      disabled={!selectedTargetIDs.size}
+                      disabled={!canManage || !selectedTargetIDs.size}
                       onClick={() =>
                         setDraft((items) =>
                           items.map((item) =>
@@ -1721,7 +1769,7 @@ export default function TargetSettingsSheet({
                       type='button'
                       variant='outline'
                       size='sm'
-                      disabled={!selectedTargetIDs.size}
+                      disabled={!canManage || !selectedTargetIDs.size}
                       onClick={() =>
                         setDraft((items) =>
                           items.map((item) =>
@@ -1738,7 +1786,7 @@ export default function TargetSettingsSheet({
                       type='button'
                       variant='ghost'
                       size='sm'
-                      disabled={!selectedTargetIDs.size}
+                      disabled={!canManage || !selectedTargetIDs.size}
                       onClick={() => setSelectedTargetIDs(new Set())}
                     >
                       {t('Clear selection')}
@@ -1763,6 +1811,7 @@ export default function TargetSettingsSheet({
                       >
                         <div className='bg-muted/50 flex items-center gap-2 px-3 py-2'>
                           <Checkbox
+                            disabled={!canManage}
                             aria-label={t('Select group {{name}}', {
                               name: group.name,
                             })}
@@ -1816,6 +1865,7 @@ export default function TargetSettingsSheet({
                               >
                                 <Checkbox
                                   className='mt-1'
+                                  disabled={!canManage}
                                   checked={selectedTargetIDs.has(target.id)}
                                   aria-label={`选择 ${target.name}`}
                                   onCheckedChange={(checked) =>
@@ -1849,6 +1899,7 @@ export default function TargetSettingsSheet({
                                     {t('Active probe plan')}
                                   </Label>
                                   <Select
+                                    disabled={!canManage}
                                     value={
                                       target.probe_plan_id
                                         ? String(target.probe_plan_id)
@@ -1955,6 +2006,7 @@ export default function TargetSettingsSheet({
                                 <div className='col-start-2 flex flex-wrap items-center gap-3 lg:col-start-auto'>
                                   <Label className='flex items-center gap-2 text-xs'>
                                     <Switch
+                                      disabled={!canManage}
                                       checked={target.enabled}
                                       onCheckedChange={(enabled) =>
                                         update(target.id, { enabled })
@@ -1972,9 +2024,13 @@ export default function TargetSettingsSheet({
                                         event.currentTarget
                                       setExpandedTargetID(target.id)
                                     }}
-                                    aria-label={t('Edit policy for {{name}}', {
-                                      name: target.name,
-                                    })}
+                                    aria-label={
+                                      canManage
+                                        ? t('Edit policy for {{name}}', {
+                                            name: target.name,
+                                          })
+                                        : `${t('Channel policy')} · ${target.name}`
+                                    }
                                   >
                                     {t('Channel policy')}
                                     {targetHasOverride(target) ||
@@ -2002,6 +2058,7 @@ export default function TargetSettingsSheet({
                       </p>
                     </div>
                     <Button
+                      disabled={!canManage}
                       type='button'
                       size='sm'
                       onClick={(event) => {
@@ -2015,6 +2072,7 @@ export default function TargetSettingsSheet({
                   </div>
 
                   <ProbeSourcesControl
+                    disabled={!canManage}
                     sources={probeSources}
                     error={probeSourcesError}
                     loading={probeSourcesLoading}
@@ -2052,12 +2110,12 @@ export default function TargetSettingsSheet({
                               </div>
                               <Badge variant='outline'>{stateLabels[key.state] ?? t('Key creation needs review')}</Badge>
                               {key.state === 'unused' && key.upstream_key_id > 0 ? (
-                                <Button type='button' variant='outline' size='sm' onClick={() => selectManagedProbeKey(key)} aria-label={t('Use key {{name}}', { name: key.name })}>
+                                <Button type='button' variant='outline' size='sm' disabled={!canManage} onClick={() => selectManagedProbeKey(key)} aria-label={t('Use key {{name}}', { name: key.name })}>
                                   {t('Use existing probe key')}
                                 </Button>
                               ) : null}
                               {['prepared', 'creating', 'review'].includes(key.state) && key.operation_id ? (
-                                <Button type='button' variant='outline' size='sm' disabled={reviewingKeyID != null} onClick={() => void reviewProbeKey(key)} aria-label={key.state === 'prepared' ? t('Continue key {{name}}', { name: key.name }) : t('Review key {{name}}', { name: key.name })}>
+                                <Button type='button' variant='outline' size='sm' disabled={!canManage || reviewingKeyID != null} onClick={() => void reviewProbeKey(key)} aria-label={key.state === 'prepared' ? t('Continue key {{name}}', { name: key.name }) : t('Review key {{name}}', { name: key.name })}>
                                   {reviewingKeyID === key.id ? <Loader2 className='size-4 animate-spin' /> : <RefreshCw className='size-4' />}
                                   {key.state === 'prepared' ? t('Continue creation') : t('Review creation')}
                                 </Button>
@@ -2123,6 +2181,7 @@ export default function TargetSettingsSheet({
                                     {plan.enabled ? '启用' : '停用'}
                                   </Badge>
                                   <Button
+                                    disabled={!canManage}
                                     type='button'
                                     variant='outline'
                                     size='sm'
@@ -2136,6 +2195,7 @@ export default function TargetSettingsSheet({
                                     {t('Edit')}
                                   </Button>
                                   <Button
+                                    disabled={!canManage}
                                     type='button'
                                     variant='outline'
                                     size='sm'
@@ -2166,7 +2226,7 @@ export default function TargetSettingsSheet({
                             'Collection reads request history. Active probes send real requests only when a plan is assigned.'
                           )}
                         </p>
-                        <div className='grid gap-3 sm:grid-cols-2'>
+                        <fieldset disabled={!canManage} className='grid min-w-0 gap-3 sm:grid-cols-2'>
                           <NumberField
                             label='无请求多久后开始探测（秒）'
                             value={defaults.backfill_delay_seconds}
@@ -2184,7 +2244,7 @@ export default function TargetSettingsSheet({
                               updateDefault('poll_interval_seconds', value)
                             }
                           />
-                        </div>
+                        </fieldset>
                       </section>
                       <Accordion type='multiple'>
                         <AccordionItem value='probe-intervals'>
@@ -2197,7 +2257,7 @@ export default function TargetSettingsSheet({
                                 'Intervals apply to assigned probe plans. Channels without plans do not send active probes.'
                               )}
                             </p>
-                            <div className='grid gap-3 sm:grid-cols-2 lg:grid-cols-3'>
+                            <fieldset disabled={!canManage} className='grid min-w-0 gap-3 sm:grid-cols-2 lg:grid-cols-3'>
                               <NumberField
                                 label='健康探测间隔（秒）'
                                 value={
@@ -2266,7 +2326,7 @@ export default function TargetSettingsSheet({
                                   )
                                 }
                               />
-                            </div>
+                            </fieldset>
                           </AccordionContent>
                         </AccordionItem>
                         <AccordionItem value='execution'>
@@ -2274,7 +2334,7 @@ export default function TargetSettingsSheet({
                             {t('Execution limits')}
                           </AccordionTrigger>
                           <AccordionContent>
-                            <div className='grid gap-3 sm:grid-cols-3'>
+                            <fieldset disabled={!canManage} className='grid min-w-0 gap-3 sm:grid-cols-3'>
                               <NumberField
                                 label='同时执行的探测计划（1–10）'
                                 value={defaults.probe_concurrency}
@@ -2305,7 +2365,7 @@ export default function TargetSettingsSheet({
                                   )
                                 }
                               />
-                            </div>
+                            </fieldset>
                           </AccordionContent>
                         </AccordionItem>
                         <AccordionItem value='thresholds'>
@@ -2323,12 +2383,14 @@ export default function TargetSettingsSheet({
                                 'Availability is entered as a percentage. Saving threshold changes previews their impact before applying them.'
                               )}
                             </p>
-                            <ThresholdEditor
-                              value={defaults.thresholds}
-                              onChange={(value) =>
-                                updateDefault('thresholds', value)
-                              }
-                            />
+                            <fieldset disabled={!canManage} className='min-w-0'>
+                              <ThresholdEditor
+                                value={defaults.thresholds}
+                                onChange={(value) =>
+                                  updateDefault('thresholds', value)
+                                }
+                              />
+                            </fieldset>
                           </AccordionContent>
                         </AccordionItem>
                       </Accordion>
@@ -2443,13 +2505,13 @@ export default function TargetSettingsSheet({
             }}
           >
             {expandedTarget ? (
-              <section className='border-border border-y py-4'>
+              <fieldset disabled={!canManage} className='border-border min-w-0 border-y py-4'>
                 <div>
                   <DialogTitle>{expandedTarget.name} 的渠道策略</DialogTitle>
                   <DialogDescription>
-                    {t(
-                      'Changes here are drafts. Use Save settings to apply them.'
-                    )}
+                    {canManage
+                      ? t('Changes here are drafts. Use Save settings to apply them.')
+                      : t('Channel policy')}
                   </DialogDescription>
                 </div>
                 <div className='border-border mt-4 border-y py-4'>
@@ -2604,7 +2666,7 @@ export default function TargetSettingsSheet({
                     )}
                   </p>
                 )}
-              </section>
+              </fieldset>
             ) : null}
             <DialogFooter>
               <Button type='button' onClick={() => setExpandedTargetID(null)}>
