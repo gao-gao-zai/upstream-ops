@@ -102,10 +102,10 @@ type ChannelReader interface {
 	FindByID(uint) (*storage.Channel, error)
 }
 
-// A projected success marks one condition recovered. A failure can reopen
-// up to two (a monitor job and its login). Only pending events need undo data.
+// A monitor success can recover both the job and its channel login.
+// Keep only keys actually changed, so rejection preserves earlier ACKs.
 type filterChange struct {
-	recovered string
+	recovered []string
 	reopened  []string
 }
 
@@ -202,16 +202,16 @@ func (p *projector) projectData(event eventbus.Event) (wireData, bool) {
 		if data.NotificationEvent == "" || !withChannel() {
 			return data, false
 		}
-		if data.Job != "" {
-			p.failed("monitor:" + channelKey + ":" + data.Job)
-		}
+		// The host opens exactly one condition based on notification_event.
 		if data.NotificationEvent == string(storage.EventLoginFailed) {
 			p.failed("login:" + channelKey)
+		} else if data.Job != "" {
+			p.failed("monitor:" + channelKey + ":" + data.Job)
 		}
 		return data, true
 	case "monitor.channel.succeeded":
 		data.Job = enum(source["job"], monitorJobs)
-		return data, data.Job != "" && withChannel() && p.succeeded("monitor:"+channelKey+":"+data.Job)
+		return data, data.Job != "" && withChannel() && p.succeeded("login:"+channelKey, "monitor:"+channelKey+":"+data.Job)
 	case "monitor.scan.failed":
 		data.Job = enum(source["job"], scanJobs)
 		data.ErrorClass = errorClass(source)
@@ -298,13 +298,14 @@ func (p *projector) failed(key string) {
 // succeeded reports whether a success is forwarded: after a forwarded failure,
 // or for the first success since the forwarder started, which clears a
 // condition an earlier process opened. Every other completion stays local.
-func (p *projector) succeeded(key string) bool {
-	if p.successes[key] {
-		return false
+func (p *projector) succeeded(keys ...string) bool {
+	for _, key := range keys {
+		if !p.successes[key] {
+			p.undo.recovered = append(p.undo.recovered, key)
+			p.successes[key] = true
+		}
 	}
-	p.undo.recovered = key
-	p.successes[key] = true
-	return true
+	return len(p.undo.recovered) > 0
 }
 
 func (p *projector) nativeDownstream() int64 {

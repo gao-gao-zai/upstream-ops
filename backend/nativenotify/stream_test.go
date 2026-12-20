@@ -92,6 +92,73 @@ func TestForwarderRestartAfterCheckpointFailureReusesEventIdentity(t *testing.T)
 	require.EqualValues(t, 3, bus.offset())
 }
 
+func TestReplayMonitorSuccessAfterStandaloneLoginFailure(t *testing.T) {
+	bus := newFakeBus()
+	bus.offsets[Consumer] = 0
+	login := map[string]any{"channel_id": uint(3)}
+	success := eventbus.Event{Type: "monitor.channel.succeeded", Data: map[string]any{"channel_id": uint(3), "job": "balance"}}
+	for _, event := range []eventbus.Event{
+		success,
+		{Type: "channel.login.failed", Data: login},
+		{Type: "channel.login.failed", Data: login},
+		success,
+		{Type: "channel.login.succeeded", Data: login},
+		success,
+	} {
+		bus.publish(replayed(t, event))
+	}
+	client := &fakePusher{}
+	f, s := replayForTest(t, bus, bus, client)
+	require.Equal(t, pushAccepted, f.push(t.Context(), s))
+	f.saveOffset(s, true)
+	require.Equal(t, []int64{1, 2, 3, 4}, sequences(client.batches(t)[0]))
+	require.EqualValues(t, 6, bus.offset())
+}
+
+func TestRejectedMonitorSuccessUndoesOnlyNewRecoveries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prefix []string
+		want   []int64
+	}{
+		{"both", nil, []int64{2, 3}},
+		{"job only", []string{"channel.login.succeeded"}, []int64{4}},
+		{"login only", []string{"monitor.channel.succeeded", "channel.login.failed"}, []int64{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bus := newFakeBus()
+			bus.offsets[Consumer] = 0
+			publish := func(kind string) {
+				bus.publish(eventbus.Event{Type: kind, Data: map[string]any{"channel_id": uint(3), "job": "balance"}})
+			}
+			for _, kind := range tc.prefix {
+				publish(kind)
+			}
+			client := &fakePusher{}
+			f, s := replayForTest(t, bus, bus, client)
+			if len(tc.prefix) > 0 {
+				require.Equal(t, pushAccepted, f.push(t.Context(), s))
+			}
+			publish("monitor.channel.succeeded")
+			publish("channel.login.succeeded")
+			publish("monitor.channel.succeeded")
+			_, err := f.read(s)
+			require.NoError(t, err)
+			require.Len(t, s.pending, 1)
+			client.respond = func(decodedBatch) int { return 403 }
+			require.Equal(t, pushSkipped, f.push(t.Context(), s))
+			require.EqualValues(t, len(tc.prefix)+1, s.last)
+			_, err = f.read(s)
+			require.NoError(t, err)
+			require.NotEmpty(t, s.pending)
+			client.respond = nil
+			require.Equal(t, pushAccepted, f.push(t.Context(), s))
+			batches := client.batches(t)
+			require.Equal(t, tc.want, sequences(batches[len(batches)-1]))
+		})
+	}
+}
+
 func TestRejectedRecoveryReconsidersReadAhead(t *testing.T) {
 	for _, status := range []int{400, 403} {
 		for _, restart := range []bool{false, true} {
