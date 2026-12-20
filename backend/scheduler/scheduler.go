@@ -409,19 +409,7 @@ func (s *Scheduler) runTemporaryGroupRatios(ctx context.Context) {
 	if service == nil {
 		return
 	}
-	if err := jobError(ctx, service.EvaluateTemporaryGroupRatios(ctx)); err != nil {
-		if s.interrupted("temporary_group_ratios", err) {
-			return
-		}
-		s.log.Warn("temporary group ratio evaluation failed", "err", err)
-		s.temporaryRatioSucceeded = false
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "临时分组倍率检查失败", Data: map[string]any{"job": "temporary_group_ratios", "error": err.Error()}})
-		return
-	}
-	if !s.temporaryRatioSucceeded {
-		s.temporaryRatioSucceeded = true
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "临时分组倍率检查完成", Data: map[string]any{"job": "temporary_group_ratios"}})
-	}
+	s.observeJob(ctx, "temporary_group_ratios", "临时分组倍率检查", "temporary group ratio evaluation failed", service.EvaluateTemporaryGroupRatios)
 }
 
 // Stop prevents new runs and waits a bounded time for running jobs. Jobs still
@@ -463,128 +451,91 @@ func (s *Scheduler) Stop() {
 	})
 }
 
-// interrupted reports whether a job error was caused by Stop cancelling the
-// shared context. Such runs are logged once and not published as failures.
-func (s *Scheduler) interrupted(job string, err error) bool {
-	if s.ctx.Err() == nil {
-		return false
-	}
-	s.log.Info("scheduler job interrupted by stop", "job", job, "err", err)
-	return true
-}
-
-// A service that returns nil after its deadline still timed out.
-func jobError(ctx context.Context, err error) error {
-	if err != nil {
-		return err
-	}
-	return ctx.Err()
-}
-
-func (s *Scheduler) runBalance(ctx context.Context) {
+// observeJob runs inside wrapJob's admission and overlap guards. Report only
+// after the service returns, including when it outlives its deadline.
+func (s *Scheduler) observeJob(ctx context.Context, job, title, warning string, run func(context.Context) error) {
 	started := time.Now()
-	s.monitor.ScanAllBalancesWithConcurrency(ctx, s.cfg.Concurrency)
-	if ctx.Err() == nil && s.captchas != nil && s.cipher != nil {
-		if _, err := captcha.RefreshAllBalancesWithProxy(ctx, s.captchas, s.cipher, s.log, s.proxy); err != nil {
-			s.log.Warn("refresh captcha balances failed", "err", err)
-		}
+	err := run(ctx)
+	elapsed := time.Since(started).Milliseconds()
+	if err == nil {
+		err = ctx.Err()
 	}
-	s.publishScanResult(ctx, "balance", "余额监控任务完成", "余额监控任务失败", started)
+	if s.ctx.Err() != nil {
+		s.log.Info("scheduler job interrupted by stop", "job", job, "duration_ms", elapsed, "err", err)
+		return
+	}
+
+	// This frequent job publishes every failure but only its first success
+	// and recoveries. The flag is handed off to the replacement scheduler.
+	if job == "temporary_group_ratios" {
+		if err == nil && s.temporaryRatioSucceeded {
+			return
+		}
+		s.temporaryRatioSucceeded = err == nil
+	}
+
+	data := map[string]any{"job": job, "duration_ms": elapsed}
+	if err != nil {
+		s.log.Warn(warning, "job", job, "duration_ms", elapsed, "err", err)
+		data["error"] = err.Error()
+		s.publish(ctx, eventbus.Event{
+			Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError,
+			Summary: title + "失败", Data: data,
+		})
+		return
+	}
+	s.publish(ctx, eventbus.Event{
+		Type: "scheduler.job.completed", Source: "scheduler",
+		Summary: title + "完成", Data: data,
+	})
+}
+
+// Monitor reports individual channel errors. Only a scan deadline or stop
+// changes the scheduler outcome, including when captcha refresh fails.
+func (s *Scheduler) runBalance(ctx context.Context) {
+	s.observeJob(ctx, "balance", "余额监控任务", "scheduler scan did not complete", func(ctx context.Context) error {
+		s.monitor.ScanAllBalancesWithConcurrency(ctx, s.cfg.Concurrency)
+		if ctx.Err() == nil && s.captchas != nil && s.cipher != nil {
+			if _, err := captcha.RefreshAllBalancesWithProxy(ctx, s.captchas, s.cipher, s.log, s.proxy); err != nil {
+				s.log.Warn("refresh captcha balances failed", "err", err)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Scheduler) runRates(ctx context.Context) {
-	started := time.Now()
-	s.monitor.ScanAllRatesWithConcurrency(ctx, s.cfg.Concurrency)
-	s.publishScanResult(ctx, "rates", "倍率监控任务完成", "倍率监控任务失败", started)
-}
-
-// The monitor scans report individual channel errors themselves. Their
-// scheduler event also records when the scan ran past its deadline.
-func (s *Scheduler) publishScanResult(ctx context.Context, job, success, failure string, started time.Time) {
-	data := map[string]any{"job": job, "duration_ms": time.Since(started).Milliseconds()}
-	if err := ctx.Err(); err != nil {
-		if s.interrupted(job, err) {
-			return
-		}
-		s.log.Warn("scheduler scan did not complete", "job", job, "err", err)
-		data["error"] = err.Error()
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: failure, Data: data})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: success, Data: data})
+	s.observeJob(ctx, "rates", "倍率监控任务", "scheduler scan did not complete", func(ctx context.Context) error {
+		s.monitor.ScanAllRatesWithConcurrency(ctx, s.cfg.Concurrency)
+		return nil
+	})
 }
 
 func (s *Scheduler) runHealthCollect(ctx context.Context) {
-	if err := jobError(ctx, s.health.Collect(ctx)); err != nil {
-		if s.interrupted("health_collect", err) {
-			return
-		}
-		s.log.Warn("health collect failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "渠道健康采集任务失败", Data: map[string]any{"job": "health_collect", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "渠道健康采集任务完成", Data: map[string]any{"job": "health_collect"}})
+	s.observeJob(ctx, "health_collect", "渠道健康采集任务", "health collect failed", s.health.Collect)
 }
 
 func (s *Scheduler) runHealthProbeUsageCollect(ctx context.Context) {
-	if err := jobError(ctx, s.health.CollectProbeUsage(ctx)); err != nil {
-		if s.interrupted("health_probe_usage_collect", err) {
-			return
-		}
-		s.log.Warn("health probe usage collect failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "探测消费采集任务失败", Data: map[string]any{"job": "health_probe_usage_collect", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "探测消费采集任务完成", Data: map[string]any{"job": "health_probe_usage_collect"}})
+	s.observeJob(ctx, "health_probe_usage_collect", "探测消费采集任务", "health probe usage collect failed", s.health.CollectProbeUsage)
 }
 
 func (s *Scheduler) runMarginCollect(ctx context.Context) {
-	if err := jobError(ctx, s.margin.Collect(ctx)); err != nil {
-		if s.interrupted("margin_collect", err) {
-			return
-		}
-		s.log.Warn("margin collect failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润采集任务失败", Data: map[string]any{"job": "margin_collect", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润采集任务完成", Data: map[string]any{"job": "margin_collect"}})
+	s.observeJob(ctx, "margin_collect", "利润采集任务", "margin collect failed", s.margin.Collect)
 }
 
 func (s *Scheduler) runMarginSettle(ctx context.Context) {
-	end := time.Now().Truncate(time.Hour)
-	if err := jobError(ctx, s.margin.Settle(ctx, end.Add(-time.Hour), end, false)); err != nil {
-		if s.interrupted("margin_settle", err) {
-			return
-		}
-		s.log.Warn("margin settle failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润结算任务失败", Data: map[string]any{"job": "margin_settle", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润结算任务完成", Data: map[string]any{"job": "margin_settle"}})
+	s.observeJob(ctx, "margin_settle", "利润结算任务", "margin settle failed", func(ctx context.Context) error {
+		end := time.Now().Truncate(time.Hour)
+		return s.margin.Settle(ctx, end.Add(-time.Hour), end, false)
+	})
 }
 
 func (s *Scheduler) runStrategy(ctx context.Context) {
-	if err := jobError(ctx, s.strategy.EvaluateScheduled(ctx)); err != nil {
-		if s.interrupted("strategy", err) {
-			return
-		}
-		s.log.Warn("strategy evaluation failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "策略评估任务失败", Data: map[string]any{"job": "strategy", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "策略评估任务完成", Data: map[string]any{"job": "strategy"}})
+	s.observeJob(ctx, "strategy", "策略评估任务", "strategy evaluation failed", s.strategy.EvaluateScheduled)
 }
 
 func (s *Scheduler) runMarginReconcile(ctx context.Context) {
-	if err := jobError(ctx, s.margin.Reconcile(ctx)); err != nil {
-		if s.interrupted("margin_reconcile", err) {
-			return
-		}
-		s.log.Warn("margin reconcile failed", "err", err)
-		s.publish(ctx, eventbus.Event{Type: "scheduler.job.failed", Source: "scheduler", Severity: eventbus.SeverityError, Summary: "利润对账任务失败", Data: map[string]any{"job": "margin_reconcile", "error": err.Error()}})
-		return
-	}
-	s.publish(ctx, eventbus.Event{Type: "scheduler.job.completed", Source: "scheduler", Summary: "利润对账任务完成", Data: map[string]any{"job": "margin_reconcile"}})
+	s.observeJob(ctx, "margin_reconcile", "利润对账任务", "margin reconcile failed", s.margin.Reconcile)
 }
 
 func (s *Scheduler) hasRetention() bool {
