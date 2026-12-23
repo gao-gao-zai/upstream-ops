@@ -57,8 +57,6 @@ func nativeCollectionBindings(id uint, channels []downstream.RemoteChannel) []st
 	return out
 }
 
-const nativeCalculationVersion = 2
-
 func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time, backfill bool) error {
 	requests, err := nativeRevenue(item.ID, pricing, logs, start, end)
 	if err != nil {
@@ -145,10 +143,16 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		}
 		fact := requests.facts[key]
 		if fact == nil {
-			fact = key.newFact(downstreamID, end, nativeCalculationVersion, binding)
+			fact = key.newFact(downstreamID, end, storage.NativeRatioCalculation, binding)
 			requests.facts[key] = fact
 		}
 		revenue := addRevenue(fact, entry, pricing.QuotaPerUnit)
+		// An old gateway without billing evidence and future unknown categories
+		// are both unpriced. Preserve income and independently observed bills.
+		if entry.NativeBillingBasis != "token" {
+			fact.CalculationVersion = storage.NativeNonRatioCalculation
+			continue
+		}
 		if binding != nil && finiteNonNegative(binding.UpstreamRatio) && entry.NativeGroupRatio != nil && finiteNonNegative(*entry.NativeGroupRatio) && *entry.NativeGroupRatio > 0 {
 			cost := connector.ApplyRechargeMultiplier(revenue*binding.UpstreamRatio / *entry.NativeGroupRatio, entry.NativeRechargeMultiplier, entry.NativeRechargeMode)
 			if finiteNonNegative(cost) {
@@ -280,11 +284,21 @@ func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge
 	if usage.quality == storage.MarginQualityIncomplete {
 		return "missing_usage"
 	}
+	// A supplier hour is allocated in proportion to revenue. If that hour
+	// mixes billing units, even its token-only rows cannot independently
+	// calibrate the contract. Keep the actual bill and the token estimate.
+	mixed := false
 	for _, fact := range rows {
+		mixed = mixed || fact.CalculationVersion == storage.NativeNonRatioCalculation
+	}
+	for _, fact := range rows {
+		if observed && mixed {
+			fact.CalculationVersion = storage.NativeNonRatioCalculation
+		}
 		if observed {
 			fact.Cost, fact.UpstreamQuota = cost*fact.Revenue/total, charge.quota*fact.Revenue/total
 			fact.Quality = usage.quality
-		} else if usage.allowsEstimate() && fact.ExpectedRevenue == fact.Revenue {
+		} else if usage.allowsEstimate() && fact.CalculationVersion != storage.NativeNonRatioCalculation && fact.ExpectedRevenue == fact.Revenue {
 			fact.Cost, fact.Quality = fact.ExpectedCost, usage.quality
 		}
 		applyBackfillQuality(fact, backfill)

@@ -450,13 +450,14 @@ func TestNativeKeyAssociationInventoryAndMigration(t *testing.T) {
 					exerciseNativeMarginReplacement(t, db)
 					proofAt := channels[0].NativeAssociations[0].ValidFrom.Add(2 * time.Millisecond)
 					billed := 1.25
-					reader.logRows = []nativedata.Log{{ID: 500, Type: 2, UserID: 2, ChannelID: 10, CreatedAt: proofAt.Unix() + 1, Quota: 100, BilledGroupRatio: &billed, RelayKeyIdentity: &nativedata.RelayKeyIdentity{ChannelID: 10, SelectedAt: proofAt, Epoch: epoch, Fingerprint: fp, CredentialVersion: strings.Repeat("b", 64)}}}
+					reader.logRows = []nativedata.Log{{ID: 500, Type: 2, UserID: 2, ChannelID: 10, CreatedAt: proofAt.Unix() + 1, Quota: 100, BillingBasis: "token", BilledGroupRatio: &billed, RelayKeyIdentity: &nativedata.RelayKeyIdentity{ChannelID: 10, SelectedAt: proofAt, Epoch: epoch, Fingerprint: fp, CredentialVersion: strings.Repeat("b", 64)}}}
 					marginLogs, err := service.MarginLogs(context.Background(), proofAt.Add(-time.Second), proofAt.Add(2*time.Second))
 					require.NoError(t, err)
 					require.Len(t, marginLogs, 1)
 					require.NotNil(t, marginLogs[0].NativeBinding)
 					assert.EqualValues(t, 8, marginLogs[0].NativeBinding.UpstreamKeyID)
 					assert.Equal(t, billed, *marginLogs[0].NativeGroupRatio)
+					assert.Equal(t, "token", marginLogs[0].NativeBillingBasis)
 					rawMargin, err := json.Marshal(marginLogs)
 					require.NoError(t, err)
 					assert.NotContains(t, string(rawMargin), fp)

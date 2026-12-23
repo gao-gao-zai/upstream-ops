@@ -80,27 +80,29 @@ type Pricing struct {
 	GroupRatios  map[string]float64 `json:"group_ratios"`
 }
 type Log struct {
-	BilledGroupRatio *float64          `json:"billed_group_ratio,omitempty"`
-	RelayKeyIdentity *RelayKeyIdentity `json:"relay_key_identity,omitempty"`
-	ID               int64             `json:"id"`
-	UserID           int64             `json:"user_id"`
-	CreatedAt        int64             `json:"created_at"`
-	Type             int               `json:"type"`
-	ChannelID        int64             `json:"channel_id"`
-	Group            string            `json:"group"`
-	ModelName        string            `json:"model_name"`
-	RequestID        string            `json:"request_id"`
-	Quota            int64             `json:"quota"`
-	PromptTokens     int64             `json:"prompt_tokens"`
-	CompletionTokens int64             `json:"completion_tokens"`
-	CacheTokens      int64             `json:"cache_tokens"`
-	FirstTokenMS     *int64            `json:"first_token_ms"`
-	TotalLatencyMS   *int64            `json:"total_latency_ms"`
-	StatusCode       int               `json:"status_code"`
-	ErrorClass       string            `json:"error_class,omitempty"`
-	HealthOutcome    string            `json:"health_outcome,omitempty"`
-	GenerationMS     *int64            `json:"generation_ms,omitempty"`
-	TextMetrics      bool              `json:"text_metrics"`
+	BillingBasis      string            `json:"billing_basis,omitempty"`
+	BilledGroupRatio  *float64          `json:"billed_group_ratio,omitempty"`
+	RelayKeyIdentity  *RelayKeyIdentity `json:"relay_key_identity,omitempty"`
+	ExclusionIdentity *RelayKeyIdentity `json:"exclusion_identity,omitempty"`
+	ID                int64             `json:"id"`
+	UserID            int64             `json:"user_id"`
+	CreatedAt         int64             `json:"created_at"`
+	Type              int               `json:"type"`
+	ChannelID         int64             `json:"channel_id"`
+	Group             string            `json:"group"`
+	ModelName         string            `json:"model_name"`
+	RequestID         string            `json:"request_id"`
+	Quota             int64             `json:"quota"`
+	PromptTokens      int64             `json:"prompt_tokens"`
+	CompletionTokens  int64             `json:"completion_tokens"`
+	CacheTokens       int64             `json:"cache_tokens"`
+	FirstTokenMS      *int64            `json:"first_token_ms"`
+	TotalLatencyMS    *int64            `json:"total_latency_ms"`
+	StatusCode        int               `json:"status_code"`
+	ErrorClass        string            `json:"error_class,omitempty"`
+	HealthOutcome     string            `json:"health_outcome,omitempty"`
+	GenerationMS      *int64            `json:"generation_ms,omitempty"`
+	TextMetrics       bool              `json:"text_metrics"`
 }
 type LogPage struct {
 	Items       []Log `json:"items"`

@@ -293,6 +293,9 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 }
 
 func (s *Service) validateAutomaticRatioActions(actions []storage.RecommendationAction, policy storage.StrategyPolicy, now time.Time) error {
+	// Plans can outlive a settlement refresh. Never let an old floor-repair
+	// exemption bypass a newly observed billing-unit mismatch.
+	var blocked map[string]bool
 	for _, action := range actions {
 		if action.ActionType != "set_group_ratio" {
 			continue
@@ -307,6 +310,25 @@ func (s *Service) validateAutomaticRatioActions(actions []storage.Recommendation
 			direction = "raise"
 		}
 		impact := decodeMap(action.ImpactJSON)
+		if blocked == nil && s.downstreams != nil && s.margins != nil {
+			item, err := s.downstreams.Get()
+			if err != nil {
+				return err
+			}
+			facts, err := s.margins.ListFacts(item.ID, now.Add(-24*time.Hour), now)
+			if err != nil {
+				return err
+			}
+			blocked = make(map[string]bool)
+			for _, fact := range facts {
+				if fact.CalculationVersion == storage.NativeNonRatioCalculation {
+					blocked[strings.TrimSpace(fact.DownstreamGroup)] = true
+				}
+			}
+		}
+		if blocked[action.ScopeID] || impact["pricing_evidence_source"] == "unverified_billing_basis" {
+			return fmt.Errorf("分组 %s 计费口径未核实，不能自动调价", action.ScopeID)
+		}
 		prefix := direction
 		revenue, _ := numberFloat(impact[prefix+"_revenue"])
 		coverage, _ := numberFloat(impact[prefix+"_coverage"])

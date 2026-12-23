@@ -26,7 +26,7 @@ func requestTestLog(id int64, row NativeKeyAssociation, at time.Time) nativedata
 		ID: id, ChannelID: row.ChannelID, CreatedAt: at.Unix(),
 		RelayKeyIdentity: &nativedata.RelayKeyIdentity{
 			ChannelID: row.ChannelID, SelectedAt: at, Epoch: row.Epoch,
-			Fingerprint: row.Fingerprint, CredentialVersion: row.CredentialVersion,
+			Fingerprint: row.Fingerprint, AliasFingerprint: row.Fingerprint, CredentialVersion: row.CredentialVersion,
 		},
 	}
 }

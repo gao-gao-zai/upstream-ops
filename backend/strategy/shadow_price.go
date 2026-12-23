@@ -61,13 +61,7 @@ func (w *shadowWindow) quote(in shadowPriceInput) shadowQuote {
 	if w.high > 0 {
 		upper = min(upper, w.high)
 	}
-	high := math.Floor(upper*scale) / scale
-	if nearest := math.Round(upper*scale) / scale; matchesFloorRatio(nearest, upper) {
-		high = nearest
-	}
-	if in.MaxRaise == 0 && high > in.Current {
-		high = math.Floor(in.Current*scale) / scale
-	}
+	high := upperTick(in, upper)
 	if in.MaxLower == 0 && low < in.Current {
 		low = math.Ceil(in.Current*scale) / scale
 	}
@@ -132,6 +126,18 @@ func (w *shadowWindow) quote(in shadowPriceInput) shadowQuote {
 		reason = "floor"
 	}
 	return shadowQuote{best, minimum, reason}
+}
+
+func upperTick(in shadowPriceInput, upper float64) float64 {
+	scale := math.Pow10(in.Precision)
+	high := math.Floor(upper*scale) / scale
+	if nearest := math.Round(upper*scale) / scale; matchesFloorRatio(nearest, upper) {
+		high = nearest
+	}
+	if in.MaxRaise == 0 && high > in.Current {
+		high = math.Floor(in.Current*scale) / scale
+	}
+	return high
 }
 
 // Use the exact nominal route that v19 evaluated, keeping the aggregate and

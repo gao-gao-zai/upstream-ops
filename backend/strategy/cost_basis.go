@@ -122,7 +122,7 @@ type bucketStats struct {
 func collectBucketStats(facts []storage.MarginFact) bucketStats {
 	stats := bucketStats{hours: map[int64]struct{}{}, byBucket: map[int64]*[2]float64{}}
 	for _, fact := range facts {
-		if !pricedQuality(fact.Quality) || fact.ExpectedCost <= 0 {
+		if !fact.CanCalibrateRate() || !pricedQuality(fact.Quality) || fact.ExpectedCost <= 0 {
 			continue
 		}
 		// 排除“有预期成本、但已实现成本为 0”的行。

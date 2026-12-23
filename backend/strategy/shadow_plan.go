@@ -34,6 +34,7 @@ type shadowGroup struct {
 	QuoteRevision string            `json:"quote_revision"`
 	Input         *shadowPriceInput `json:"input,omitempty"`
 	Preview       shadowQuote       `json:"preview"`
+	Fallback      *shadowFallback   `json:"fallback,omitempty"`
 }
 
 func (g *shadowGroup) add(channel downstream.RemoteChannel, health storage.HealthState, stage string, basis CostBasis) {
@@ -179,7 +180,7 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 		compact := make(map[int]*shadowGroup)
 		for i, g := range items {
 			if g.Input != nil {
-				compact[i] = &shadowGroup{Input: g.Input, Preview: g.Preview, QuoteRevision: g.QuoteRevision}
+				compact[i] = &shadowGroup{Input: g.Input, Preview: g.Preview, QuoteRevision: g.QuoteRevision, Fallback: g.Fallback}
 			}
 		}
 		delete(payload, "unpriced")

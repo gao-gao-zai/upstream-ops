@@ -48,6 +48,8 @@ type ChannelKeyMatches struct {
 }
 
 type RelayKeyIdentity struct {
+	AliasFingerprint  string    `json:"alias_fingerprint_v1,omitempty"`
+	Scope             string    `json:"scope,omitempty"`
 	ChannelID         int64     `json:"channel_id"`
 	SelectedAt        time.Time `json:"selected_at"`
 	Epoch             string    `json:"epoch"`

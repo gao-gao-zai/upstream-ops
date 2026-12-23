@@ -321,7 +321,8 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 			continue
 		}
 		log := MarginLog{ID: row.ID, UserID: userID, CreatedAt: time.Unix(row.CreatedAt, 0), ChannelID: row.ChannelID, GroupName: row.Group, ModelName: row.ModelName, Quota: float64(row.Quota), PromptTokens: row.PromptTokens, CompletionTokens: row.CompletionTokens, CacheTokens: row.CacheTokens, NativeGroupRatio: row.BilledGroupRatio, NativeCoverageComplete: complete}
-		log.NativeIdentityMissing = row.RelayKeyIdentity == nil
+		log.NativeBillingBasis = row.BillingBasis
+		log.NativeIdentityMissing = row.RelayKeyIdentity == nil && row.ExclusionIdentity == nil
 		if association, ok := associations[row.ID]; ok {
 			log.NativeCostIsolated = isolated[row.ID]
 			log.NativeRechargeMultiplier = association.RechargeMultiplier

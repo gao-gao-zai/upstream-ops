@@ -11,6 +11,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNativeEstimateCannotConfirmItsOwnContract(t *testing.T) {
+	fact := storage.MarginFact{CalculationVersion: storage.NativeRatioCalculation,
+		Revenue: 1, ExpectedRevenue: 1, Cost: .2, ExpectedCost: .2}
+	for _, quality := range []storage.MarginQuality{storage.MarginQualityEstimated, storage.MarginQualityBackfilledEstimate, storage.MarginQualityExact} {
+		fact.Quality = quality
+		rows := []storage.MarginFact{fact}
+		require.Equal(t, quality == storage.MarginQualityExact, gradeContractBasis(rows) == "high")
+		require.Equal(t, quality == storage.MarginQualityExact, storage.AggregateMargins(rows).Samples == 1)
+	}
+	fact.ExpectedRevenue = .5
+	require.Equal(t, "medium", gradeContractBasis([]storage.MarginFact{fact}))
+}
+
 func TestPricingDecisionContractPrimaries(t *testing.T) {
 	now := time.Date(2026, 1, 2, 0, 30, 0, 0, time.UTC)
 	svc := &Service{}

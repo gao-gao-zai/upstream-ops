@@ -25,6 +25,7 @@ type candidateInfo struct {
 	modelConfidences map[string]string
 	confidence       string
 	currentPrimary   bool
+	nonRatioBilling  bool
 	healthState      storage.HealthState
 	healthReason     string
 	healthRank       int
@@ -83,6 +84,19 @@ type pendingAction struct {
 func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, healthSignals map[int64]channelHealth, health healthSummary, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
 	groups24 := groupFacts(facts24)
 	groups1 := groupFacts(facts1)
+	// A standby may have served the same model only in a different group.
+	// No prior traffic is required for a contract quote, but do not ignore
+	// an observed unit mismatch on that same channel and model.
+	nonRatioModels := map[int64]map[string]bool{}
+	for _, row := range facts24 {
+		if row.CalculationVersion == storage.NativeNonRatioCalculation {
+			id := row.DownstreamChannelID
+			if nonRatioModels[id] == nil {
+				nonRatioModels[id] = map[string]bool{}
+			}
+			nonRatioModels[id][strings.TrimSpace(row.ModelName)] = true
+		}
+	}
 	// Configured groups must be priced even before their first request.
 	for _, channel := range state.Channels {
 		if channel.Status == 1 {
@@ -119,6 +133,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		_, controlLow, controlHigh := storage.StrategyPriceControlBandForGroup(policy, group)
 		priceControl := storage.EffectiveStrategyPriceControlForGroup(policy, group)
 		rows24 := groups24[group]
+		nonRatioBilling := false
+		for _, row := range rows24 {
+			if row.CalculationVersion == storage.NativeNonRatioCalculation {
+				nonRatioBilling = true
+				break
+			}
+		}
 		raiseRows := marginFactsWithin(rows24, now, priceControl.RaiseWindowMinutes)
 		lowerRows := marginFactsWithin(rows24, now, priceControl.LowerWindowMinutes)
 		stableRows := marginFactsWithin(rows24, now, priceControl.LowerStableWindowMinutes)
@@ -291,6 +312,15 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if minimumCount < 1 {
 			minimumCount = 1
 		}
+		for i := range candidates {
+			c := &candidates[i]
+			for model := range nonRatioModels[c.channel.ID] {
+				if _, required := requiredModels[model]; required || model == "" || len(requiredModels) == 0 {
+					c.nonRatioBilling = true
+					break
+				}
+			}
+		}
 		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount, policy.EnforceModelCoverage)
 		selectedRaw := make([]optimizer.Candidate, 0, len(selectedCandidates))
 		candidateByID := map[int64]candidateInfo{}
@@ -336,6 +366,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		contractAuto := contractPricing
 		for _, candidate := range selectedCandidates {
 			contractBasis = contractBasis && candidate.costBasis.Contract > 0
+			nonRatioBilling = nonRatioBilling || candidate.nonRatioBilling
 			contractAuto = contractAuto && candidate.costBasis.Contract > 0 && costConfidenceMeets(candidate.confidence, policy.AutoMinCostConfidence)
 		}
 		pricingMargin := targetMargin
@@ -383,6 +414,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			MaxRaise: maxRaisePct, MaxLower: policy.MaxLowerPct, Precision: ratioPrecision,
 		}, selectedCandidates, routes, routesByModel, policy.MaxPrimaryShare, contractBasis,
 			healthAutoEligible && healthSignals != nil && !confidenceBlocksAuto)
+		candidateResult.shadow.checkFallback(selectedCandidates, candidates, requiredModels, healthSignals, policy, nonRatioBilling)
 		// 价格下界：最坏压力场景下利润率仍不低于硬底线的最低倍率。
 		// 这把“售价不得低于成本”从一句可选校验变成候选域自身的边界——
 		// 低于该值的候选解在搜索空间里根本不存在。历史上价格曾被压到
@@ -511,6 +543,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if contractBasis {
 			impact["pricing_evidence_source"] = "contract"
 		}
+		if nonRatioBilling {
+			impact["pricing_evidence_source"] = "unverified_billing_basis"
+		}
 		blockReason := healthBlockedReason
 		manualOverrideAllowed := healthBlockedReason != ""
 		if !passed {
@@ -548,6 +583,10 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				assessmentControl = costFloorRepairControl(priceControl)
 			}
 			assessment := s.assessRatioAutomation(group, direction, currentRatio, proposedRatio, evidence, assessmentControl, emergencyRaise, now)
+			if nonRatioBilling {
+				assessment.eligible = false
+				assessment.reasons = append(assessment.reasons, "存在非按量或计费口径未知的请求，需先核对上游单价")
+			}
 			if direction == "raise" && !priceControl.AutoRaisePrice {
 				assessment.reasons = append(assessment.reasons, "该分组未启用自动涨价")
 				assessment.eligible = false

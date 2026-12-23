@@ -21,7 +21,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const plannerVersion = 19
+const plannerVersion = 20
 
 type controlClient interface {
 	ReadControlState(ctx context.Context) (*downstream.ControlState, error)
@@ -658,6 +658,7 @@ type channelHealth struct {
 	state    storage.HealthState
 	rawState storage.HealthState
 	reason   string
+	fresh    bool
 }
 
 type healthSummary struct {
@@ -689,6 +690,7 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 		snapshotByTarget[snapshot.TargetID] = snapshot
 	}
 	signals := make(map[int64]channelHealth)
+	now := time.Now()
 	for _, target := range targets {
 		if target.DownstreamID != downstreamID {
 			continue
@@ -696,6 +698,11 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 		signal := channelHealth{state: storage.HealthStateUnknown, rawState: storage.HealthStateUnknown, reason: "暂无健康快照"}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
 			signal.state, signal.rawState, signal.reason = snapshot.State, snapshot.State, snapshot.Reason
+			policy := target.EffectiveThresholds
+			storage.NormalizeHealthThresholdPolicy(&policy)
+			freshAfter := now.Add(-time.Duration(policy.Unknown.StaleAfterSeconds) * time.Second)
+			signal.fresh = target.Enabled && snapshot.ObservedAt != nil && !snapshot.ObservedAt.Before(freshAfter) &&
+				!snapshot.ObservedAt.After(now) && snapshot.PendingState == ""
 			if baseline := healthservice.RecoveryBaseline(&snapshot); baseline.State != snapshot.State {
 				signal.state = baseline.State
 				signal.reason = "健康证据过期，等待故障恢复验证"

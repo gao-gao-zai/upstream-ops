@@ -26,7 +26,7 @@ func TestShadowPlanIsSeparateFromLegacyPriceAndDigest(t *testing.T) {
 		ch := coverageChannel(id, "private-model")
 		ch.Name, ch.Binding.UpstreamKeyName, ch.Binding.UpstreamRatio = "private-name", "private-key-name", .08
 		ch.Weight = 40
-		signals[id] = channelHealth{state: storage.HealthStateHealthy, reason: "private-health"}
+		signals[id] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateHealthy, fresh: true, reason: "private-health"}
 		switch id {
 		case 3:
 			ch.Status = 2
@@ -101,6 +101,93 @@ func TestShadowDoesNotInferRedundancyFromDistinctModels(t *testing.T) {
 	group.price(previewInput(), selected[:1], routes[:1], nil, .7, true, true)
 	require.Nil(t, group.Input)
 	require.Equal(t, "no_takeover", group.Preview.Reason)
+}
+
+func TestShadowFallbackKeepsTheOriginalRejection(t *testing.T) {
+	p := storage.DefaultStrategyPolicy()
+	in := previewInput()
+	in.Current, in.NormalCost, in.StressCost, in.TakeoverCost = .13, .24048, .27, .30
+	signals := map[int64]channelHealth{}
+	makeCandidate := func(id int64, cost float64) candidateInfo {
+		channel := coverageChannel(id, "x")
+		channel.Binding.UpstreamChannelID = uint(id)
+		signals[id] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateHealthy, fresh: true}
+		return candidateInfo{channel: channel, confidence: "high", costBase: cost, costBasis: CostBasis{Contract: cost},
+			supportedModels: map[string]struct{}{"x": {}}, modelConfidences: map[string]string{"x": "high"}, modelCostBases: map[string]float64{"x": cost}}
+	}
+	selected := []candidateInfo{makeCandidate(1, .30), makeCandidate(2, .10)}
+	run := func(extra []candidateInfo, mixed bool) shadowGroup {
+		t.Helper()
+		g := shadowGroup{Input: &in}
+		g.checkFallback(selected, append(extra, selected...), map[string]struct{}{"x": {}}, signals, p, mixed)
+		return g
+	}
+	cheap, dear := makeCandidate(3, .11), makeCandidate(4, .14)
+	g := run([]candidateInfo{dear, cheap}, false)
+	require.Equal(t, "no_safe_tick", (&shadowWindow{}).quote(*g.Input).Reason)
+	require.NotNil(t, g.Fallback)
+	require.Equal(t, .19, g.Fallback.Maximum)
+	require.Equal(t, .15, g.Fallback.Gap)
+	require.True(t, g.Fallback.Complete)
+	require.Equal(t, []int64{2, 3}, g.Fallback.Channels)
+	require.Equal(t, .13, g.Fallback.Ratio)
+	require.Equal(t, .16, run([]candidateInfo{dear}, false).Fallback.Ratio)
+	require.Empty(t, run(nil, false).Fallback.Channels)
+	require.Equal(t, "unverified_billing_basis", run(nil, true).Preview.Reason)
+	signals[3] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateHealthy}
+	require.Empty(t, run([]candidateInfo{cheap}, false).Fallback.Channels)
+	signals[3] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateOpen, fresh: true}
+	require.Empty(t, run([]candidateInfo{cheap}, false).Fallback.Channels)
+	cheap = makeCandidate(3, .11)
+	cheap.nonRatioBilling = true
+	require.Empty(t, run([]candidateInfo{cheap}, false).Fallback.Channels)
+	cheap.nonRatioBilling = false
+	cheap.channel.Binding.UpstreamChannelID = 2
+	require.Empty(t, run([]candidateInfo{cheap}, false).Fallback.Channels)
+	cheap = makeCandidate(3, .11)
+	cheap.supportedModels = nil
+	require.Empty(t, run([]candidateInfo{cheap}, false).Fallback.Channels)
+	var many []candidateInfo
+	for i := int64(9); i < 25; i++ {
+		many = append(many, makeCandidate(i, .24))
+	}
+	limited := run(many, false).Fallback
+	require.False(t, limited.Complete)
+	require.Equal(t, shadowPairBudget, limited.Checked)
+	p.MinPrimaryChannels = 3
+	require.Equal(t, "preserve_redundancy", run(nil, false).Fallback.Next)
+	signals[2] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateUnknown}
+	require.Equal(t, "unverified_health", run(nil, false).Preview.Reason)
+}
+
+func TestMixedBillingBlocksAutomaticFloorRepair(t *testing.T) {
+	repo, margins, downstreams, _, _, _ := openStrategyTestDB(t)
+	require.NoError(t, downstreams.Create(&storage.Downstream{ID: 1, Enabled: true}))
+	svc := &Service{repo: repo, margins: margins, downstreams: downstreams}
+	p, state := floorRepairFixture(.139)
+	now := time.Now()
+	signals := map[int64]channelHealth{1: {state: storage.HealthStateHealthy, rawState: storage.HealthStateHealthy}}
+	row := storage.MarginFact{DownstreamGroup: "Plus", DownstreamChannelID: 1, ModelName: "a", Revenue: 1, BucketStart: now.Add(-time.Hour), BucketEnd: now, SettlementStatus: "settled", Quality: storage.MarginQualityIncomplete}
+	for _, v := range []int{2, storage.NativeNonRatioCalculation} {
+		row.CalculationVersion = v
+		plan, actions, _, err := svc.buildPlan(p, &state, []storage.MarginFact{row}, nil, signals, healthSummary{used: true}, "test", now)
+		require.NoError(t, err)
+		require.Len(t, actions, 1)
+		require.Equal(t, "set_group_ratio", actions[0].ActionType)
+		require.Equal(t, v == 2, actions[0].AutoEligible)
+		if v == 2 {
+			require.NoError(t, svc.validateAutomaticRatioActions(actions, p, now))
+			newFact := row
+			newFact.DownstreamID, newFact.CalculationVersion = 1, storage.NativeNonRatioCalculation
+			require.NoError(t, margins.UpsertFacts([]storage.MarginFact{newFact}))
+			require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now), "计费口径")
+		}
+		if v == storage.NativeNonRatioCalculation {
+			require.Contains(t, plan.SummaryJSON, "unverified_billing_basis")
+			require.Contains(t, actions[0].ImpactJSON, "unverified_billing_basis")
+			require.ErrorContains(t, svc.validateAutomaticRatioActions(actions, p, now), "计费口径")
+		}
+	}
 }
 
 func TestShadowSummaryIncidentAndSizeLimits(t *testing.T) {

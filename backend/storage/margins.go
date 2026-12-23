@@ -12,6 +12,28 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// A mixed supplier hour also marks its proportionally allocated token
+// rows. The bill is still reportable, but cannot calibrate those rows.
+const (
+	NativeRatioCalculation    = 2
+	NativeNonRatioCalculation = 3
+)
+
+// Never confirm a declared rate against its own backfill or a prorated
+// counter. Only compare bills covering the same revenue as the quote.
+func (fact MarginFact) CanCalibrateRate() bool {
+	switch fact.CalculationVersion {
+	case NativeNonRatioCalculation:
+		return false
+	case NativeRatioCalculation:
+		return fact.Quality == MarginQualityExact && sameMarginRevenue(fact.Revenue, fact.ExpectedRevenue)
+	case 0, 1:
+		return true // preserve the standalone settlement contract
+	default:
+		return false
+	}
+}
+
 type Margins struct {
 	db          *gorm.DB
 	nativeScope *NativeReadScope
@@ -411,6 +433,11 @@ func parseMarginAggregateTime(value string) time.Time {
 	return time.Time{}
 }
 
+// A variance between different request populations is not a reconciliation.
+func sameMarginRevenue(total, covered float64) bool {
+	return total > 0 && math.Abs(total-covered) <= 1e-10*total
+}
+
 func MarginAggregateFromRow(row MarginAggregateRow) MarginAggregate {
 	result := MarginAggregate{
 		Revenue: row.Revenue, ExpectedRevenue: row.ExpectedRevenue, ExpectedCost: row.ExpectedCost,
@@ -434,7 +461,7 @@ func MarginAggregateFromRow(row MarginAggregateRow) MarginAggregate {
 		margin := (row.ExpectedRevenue - row.ExpectedCost) / row.ExpectedRevenue
 		result.ExpectedMarginRate = &margin
 	}
-	if result.GrossMarginRate != nil && result.ExpectedMarginRate != nil {
+	if result.GrossMarginRate != nil && result.ExpectedMarginRate != nil && sameMarginRevenue(result.Revenue, result.ExpectedRevenue) && sameMarginRevenue(result.Revenue, row.CoveredRevenue) {
 		variance := (*result.GrossMarginRate - *result.ExpectedMarginRate) * 100
 		result.VariancePP = &variance
 	}
@@ -512,7 +539,7 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 			// 不是“成本极低”。实盘中这类行占比很高（Plus 组 24 小时内 exact
 			// 72 行中有 15 行、占该组收入 34%），其 variance 恒为 0，会把
 			// 分桶方差往下拽，让分组看起来异常便宜，伪造出可降价的证据。
-			if fact.ExpectedCost > 0 && !(fact.Cost <= 0 && fact.Revenue > 0) {
+			if fact.CanCalibrateRate() && fact.ExpectedCost > 0 && !(fact.Cost <= 0 && fact.Revenue > 0) {
 				result.Samples++
 				bucket := fact.BucketStart.Unix() / 3600
 				hours[bucket] = struct{}{}
@@ -544,7 +571,7 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 		value := (result.ExpectedRevenue - result.ExpectedCost) / result.ExpectedRevenue
 		result.ExpectedMarginRate = &value
 	}
-	if result.GrossMarginRate != nil && result.ExpectedMarginRate != nil {
+	if result.GrossMarginRate != nil && result.ExpectedMarginRate != nil && sameMarginRevenue(result.Revenue, result.ExpectedRevenue) && sameMarginRevenue(result.Revenue, coveredRevenue) {
 		value := (*result.GrossMarginRate - *result.ExpectedMarginRate) * 100
 		result.VariancePP = &value
 	}

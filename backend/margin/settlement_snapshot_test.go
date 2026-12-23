@@ -50,7 +50,7 @@ func newSettlementSnapshot(t *testing.T, native bool) settlementSnapshot {
 	require.NoError(t, db.Create(&binding).Error)
 	first := downstream.MarginLog{
 		CreatedAt: start, ChannelID: 10, GroupName: " g ", ModelName: "a", Quota: 100,
-		NativeBinding: &binding, NativeGroupRatio: &ratio, NativeCoverageComplete: true,
+		NativeBinding: &binding, NativeBillingBasis: "token", NativeGroupRatio: &ratio, NativeCoverageComplete: true,
 		NativeRechargeMultiplier: &recharge, NativeRechargeMode: "divide",
 	}
 	second := first
@@ -325,6 +325,46 @@ func TestSettlementSnapshotMissingOrResetCounter(t *testing.T) {
 		require.Equal(t, 0.75, summary.CoverageRate)
 		checkSnapshotProfit(t, summary, 0.75, 2.25, 0.75)
 	})
+}
+
+func TestNativeBillingEvidencePreservesRevenueAndBills(t *testing.T) {
+	for _, basis := range []string{"media_or_mixed", "request", "unknown", "", "future"} {
+		t.Run("no_estimate_"+basis, func(t *testing.T) {
+			f := newSettlementSnapshot(t, true)
+			f.down.logs[0].NativeBillingBasis = basis
+			summary, rows := f.settle(t, 2*time.Hour, true)
+			require.Equal(t, storage.NativeNonRatioCalculation, rows[0].CalculationVersion)
+			require.Equal(t, storage.MarginQualityIncomplete, rows[0].Quality)
+			require.Zero(t, rows[0].ExpectedRevenue)
+			require.Zero(t, rows[0].ExpectedCost)
+			require.Equal(t, 3.0, summary.ExpectedRevenue)
+			require.Nil(t, summary.VariancePP)
+		})
+	}
+	for _, sameModel := range []bool{true, false} {
+		f := newSettlementSnapshot(t, true)
+		f.down.logs[0].NativeBillingBasis = "request"
+		f.down.logs[1].CreatedAt = f.start
+		if sameModel {
+			f.down.logs[1].ModelName = f.down.logs[0].ModelName
+		}
+		f.up.result = &connector.MarginUsageResult{QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{{CreatedAt: f.start, Quota: 60}}}
+		end := f.start.Add(time.Hour)
+		require.NoError(t, f.svc.Settle(t.Context(), f.start, end, false))
+		rows, err := f.svc.Detail("channel", "10", f.start, end)
+		require.NoError(t, err)
+		agg := storage.AggregateMargins(rows)
+		require.Equal(t, 4.0, agg.Revenue)
+		require.Equal(t, 3.0, agg.ExpectedRevenue)
+		require.Equal(t, .75, agg.ExpectedCost)
+		require.NotNil(t, agg.Cost)
+		require.InDelta(t, .2, *agg.Cost, 1e-10)
+		require.Nil(t, agg.VariancePP)
+		require.Zero(t, agg.Samples)
+		for _, row := range rows {
+			require.Equal(t, storage.NativeNonRatioCalculation, row.CalculationVersion)
+		}
+	}
 }
 
 func TestSettlementSnapshotReadFailure(t *testing.T) {

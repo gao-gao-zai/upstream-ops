@@ -34,6 +34,21 @@ func TestNativeHourIsolation(t *testing.T) {
 	unknown.ChannelID = 42 // no historical association for this channel
 	logs := []nativedata.Log{requestTestLog(1, a, at), requestTestLog(2, b, at), requestTestLog(3, unknown, at)}
 	check(logs, map[int64]bool{2: true})
+	// Even an exact inventory match cannot promote exclusion evidence.
+	scoped := requestTestLog(21, a, at)
+	scoped.RelayKeyIdentity.Scope = "exclude_only"
+	scoped.ExclusionIdentity, scoped.RelayKeyIdentity = scoped.RelayKeyIdentity, nil
+	owners, err := repo.RequestAssociations(t.Context(), 1, []nativedata.Log{scoped})
+	require.NoError(t, err)
+	require.Empty(t, owners)
+	check([]nativedata.Log{logs[0], logs[1], scoped}, map[int64]bool{2: true})
+	scoped.ExclusionIdentity.Fingerprint = strings.Repeat("f", 64)
+	check([]nativedata.Log{logs[0], logs[1], scoped}, map[int64]bool{2: true})
+	scoped.ExclusionIdentity.AliasFingerprint = ""
+	check([]nativedata.Log{logs[0], logs[1], scoped}, nil)
+	scoped.ExclusionIdentity.AliasFingerprint = a.Fingerprint
+	scoped.ExclusionIdentity.Scope = "future"
+	check([]nativedata.Log{logs[0], logs[1], scoped}, nil)
 	check([]nativedata.Log{logs[2], logs[0], logs[1]}, map[int64]bool{2: true})
 	other := unknown
 	other.Fingerprint = b.Fingerprint
@@ -93,18 +108,19 @@ func TestIsolationFollowsSelectionTimeAcrossRotation(t *testing.T) {
 
 func TestIsolationRequiresUninterruptedProof(t *testing.T) {
 	row := requestTestAssociation()
+	confirmed := requestTestLog(1, row, row.ValidFrom).RelayKeyIdentity
 	cut := row.ValidFrom.Add(time.Minute)
 	u := unknownSelections{epoch: row.Epoch, fingerprints: map[string]bool{strings.Repeat("e", 64): true},
 		first: cut.Add(-time.Second), last: cut.Add(time.Second)}
 	next := row
 	row.RetiredAt, next.ValidFrom = &cut, cut
-	require.True(t, u.excludes([]NativeKeyAssociation{row, next}))
+	require.True(t, u.excludes([]NativeKeyAssociation{row, next}, confirmed))
 	next.ValidFrom = cut.Add(time.Nanosecond)
-	require.False(t, u.excludes([]NativeKeyAssociation{row, next}))
+	require.False(t, u.excludes([]NativeKeyAssociation{row, next}, confirmed))
 	next.ValidFrom = cut
 	next.Fingerprint = strings.Repeat("d", 64)
-	require.False(t, u.excludes([]NativeKeyAssociation{row, next}))
+	require.False(t, u.excludes([]NativeKeyAssociation{row, next}, confirmed))
 	next.Fingerprint = "invalid"
 	next.ValidFrom = u.first
-	require.False(t, u.excludes([]NativeKeyAssociation{next}))
+	require.False(t, u.excludes([]NativeKeyAssociation{next}, confirmed))
 }

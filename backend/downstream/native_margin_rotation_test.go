@@ -36,7 +36,7 @@ func exerciseMarginAcrossKeyRotation(t *testing.T, db *gorm.DB) {
 			ID: id, Type: 2, UserID: 2, ChannelID: owner.ChannelID, CreatedAt: cut.Unix() + 2, Quota: 100,
 			RelayKeyIdentity: &nativedata.RelayKeyIdentity{
 				ChannelID: owner.ChannelID, SelectedAt: selected, Epoch: owner.Epoch,
-				Fingerprint: owner.Fingerprint, CredentialVersion: owner.CredentialVersion,
+				Fingerprint: owner.Fingerprint, AliasFingerprint: owner.Fingerprint, CredentialVersion: owner.CredentialVersion,
 			},
 		}
 	}

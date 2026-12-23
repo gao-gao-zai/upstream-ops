@@ -17,7 +17,15 @@ type nativeRequestKey struct {
 
 func nativeRequestKeyEvidence(log nativedata.Log) *nativedata.RelayKeyIdentity {
 	identity := log.RelayKeyIdentity
-	if identity == nil || log.ID <= 0 || identity.ChannelID != log.ChannelID || identity.SelectedAt.IsZero() || identity.SelectedAt.Unix() <= 0 || identity.SelectedAt.Unix() > log.CreatedAt {
+	if log.ExclusionIdentity != nil {
+		if identity != nil || log.ExclusionIdentity.Scope != "exclude_only" {
+			return nil
+		}
+		identity = log.ExclusionIdentity
+	} else if identity != nil && identity.Scope != "" {
+		return nil
+	}
+	if identity == nil || log.ID <= 0 || log.ChannelID <= 0 || identity.ChannelID != log.ChannelID || identity.SelectedAt.IsZero() || identity.SelectedAt.Unix() <= 0 || identity.SelectedAt.Unix() > log.CreatedAt {
 		return nil
 	}
 	for _, value := range []string{identity.Epoch, identity.Fingerprint, identity.CredentialVersion} {
@@ -47,7 +55,7 @@ func prepareNativeRequests(logs []nativedata.Log) nativeRequestBatch {
 	seen := map[int64]bool{}
 	for _, log := range logs {
 		identity := nativeRequestKeyEvidence(log)
-		if identity == nil {
+		if identity == nil || identity.Scope != "" {
 			continue
 		}
 		batch.requests = append(batch.requests, nativeRequestEvidence{

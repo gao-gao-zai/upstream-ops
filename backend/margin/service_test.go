@@ -196,7 +196,7 @@ func TestNativeSettlementUsesRequestEvidenceAndPreservesCoverage(t *testing.T) {
 			require.NoError(t, db.Create(&storage.DownstreamKeyBinding{DownstreamID: 1, DownstreamChannelID: 10, UpstreamChannelID: 2, UpstreamKeyID: 99}).Error)
 			ratio, recharge := 2.0, 2.0
 			binding := storage.DownstreamKeyBinding{DownstreamID: 1, DownstreamChannelID: 10, UpstreamChannelID: 2, UpstreamKeyID: 20, UpstreamRatio: 0.5, UpstreamKeyName: "historical"}
-			entry := downstream.MarginLog{ID: 1, CreatedAt: start.Add(time.Minute), ChannelID: 10, ModelName: "model", GroupName: "default", Quota: 100, NativeBinding: &binding, NativeGroupRatio: &ratio, NativeCoverageComplete: true, NativeRechargeMultiplier: &recharge, NativeRechargeMode: "divide"}
+			entry := downstream.MarginLog{ID: 1, CreatedAt: start.Add(time.Minute), ChannelID: 10, ModelName: "model", GroupName: "default", Quota: 100, NativeBinding: &binding, NativeBillingBasis: "token", NativeGroupRatio: &ratio, NativeCoverageComplete: true, NativeRechargeMultiplier: &recharge, NativeRechargeMode: "divide"}
 			second := entry
 			binding2 := binding
 			binding2.UpstreamKeyID = 21
