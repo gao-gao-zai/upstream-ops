@@ -287,9 +287,29 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 	if !complete {
 		return nil, errors.New("原生请求日志覆盖不完整，不能结算")
 	}
+	// The log feed includes the end second. Only the half-open settlement
+	// range may contribute to either revenue or the isolation proof.
+	rows = slices.DeleteFunc(rows, func(row nativedata.Log) bool {
+		at := time.Unix(row.CreatedAt, 0)
+		return at.Before(start) || !at.Before(end)
+	})
+	// Both ownership and negative evidence are keyed by host log ID.
+	// Never let an unidentifiable duplicate borrow a different row's proof.
+	seen := make(map[int64]struct{}, len(rows))
+	for _, row := range rows {
+		if _, exists := seen[row.ID]; row.ID <= 0 || exists {
+			return nil, errors.New("原生毛利日志 ID 无效或重复，保留原结算结果")
+		}
+		seen[row.ID] = struct{}{}
+	}
 	associations := map[int64]storage.NativeKeyAssociation{}
+	var isolated map[int64]bool
 	if s.nativeKeys != nil {
 		associations, err = s.nativeKeys.RequestAssociations(ctx, s.nativeID, rows)
+		if err != nil {
+			return nil, err
+		}
+		isolated, err = s.nativeKeys.IsolatedRequestCosts(ctx, s.nativeID, rows, associations)
 		if err != nil {
 			return nil, err
 		}
@@ -301,7 +321,9 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 			continue
 		}
 		log := MarginLog{ID: row.ID, UserID: userID, CreatedAt: time.Unix(row.CreatedAt, 0), ChannelID: row.ChannelID, GroupName: row.Group, ModelName: row.ModelName, Quota: float64(row.Quota), PromptTokens: row.PromptTokens, CompletionTokens: row.CompletionTokens, CacheTokens: row.CacheTokens, NativeGroupRatio: row.BilledGroupRatio, NativeCoverageComplete: complete}
+		log.NativeIdentityMissing = row.RelayKeyIdentity == nil
 		if association, ok := associations[row.ID]; ok {
+			log.NativeCostIsolated = isolated[row.ID]
 			log.NativeRechargeMultiplier = association.RechargeMultiplier
 			log.NativeRechargeMode = association.RechargeMode
 			log.NativeBinding = &storage.DownstreamKeyBinding{DownstreamID: s.nativeID, DownstreamChannelID: row.ChannelID, UpstreamChannelID: association.UpstreamChannelID, UpstreamChannelName: association.UpstreamChannelName, UpstreamKeyID: association.UpstreamKeyID, UpstreamKeyName: association.UpstreamKeyName, UpstreamKeyGroup: association.GroupName, UpstreamRatio: association.Ratio}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -20,6 +21,18 @@ func testCapabilities() (string, string, string, string, string) {
 	}
 	encode := func(from int) string { return base64.RawURLEncoding.EncodeToString(material[from : from+32]) }
 	return encode(0), encode(32), encode(64), encode(96), encode(128)
+}
+
+type rejectedRead struct{}
+
+func (rejectedRead) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("private response"))}, nil
+}
+
+func TestReadRejectionOnlyNamesOperationAndStatus(t *testing.T) {
+	c := Client{http: &http.Client{Transport: rejectedRead{}}, capability: "private capability"}
+	_, err := c.Logs(t.Context(), url.Values{"start": {"private query"}})
+	require.EqualError(t, err, "native data request rejected (logs, HTTP 503)")
 }
 
 func TestBootstrapNotifyCapability(t *testing.T) {

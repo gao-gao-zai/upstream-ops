@@ -82,7 +82,7 @@ func (r *NativeKeys) loadRequestIntervals(ctx context.Context, downstreamID uint
 		// Read one extra row across the whole window to detect truncation.
 		err := r.db.WithContext(ctx).
 			Where("downstream_id = ? AND channel_id IN ?", downstreamID, channels).
-			Where("valid_from <= ? AND (retired_at IS NULL OR retired_at > ?)", batch.end, batch.start).
+			Where("valid_from <= ? AND (retired_at IS NULL OR retired_at > ?)", batch.end.UTC(), batch.start.UTC()).
 			Limit(remaining + 1).Find(&rows).Error
 		if err != nil {
 			return nil, err
@@ -100,20 +100,17 @@ func (r *NativeKeys) loadRequestIntervals(ctx context.Context, downstreamID uint
 	return intervals, nil
 }
 
+func (row *NativeKeyAssociation) usableAt(at time.Time) bool {
+	return row.Active && row.UpstreamChannelID != 0 && row.UpstreamKeyID > 0 &&
+		(row.Reason == "matched" || row.Reason == "manual_matched") &&
+		!row.ValidFrom.After(at) && row.ValidUntil != nil && row.ValidUntil.After(at) &&
+		(row.RetiredAt == nil || row.RetiredAt.After(at))
+}
+
 func (intervals nativeRequestIntervals) uniqueMatch(request nativeRequestEvidence) *NativeKeyAssociation {
 	var chosen *NativeKeyAssociation
-	at := request.selectedAt
 	for _, row := range intervals[request.key] {
-		if !row.Active || row.UpstreamChannelID == 0 || row.UpstreamKeyID <= 0 {
-			continue
-		}
-		if row.Reason != "matched" && row.Reason != "manual_matched" {
-			continue
-		}
-		if row.ValidFrom.After(at) || row.ValidUntil == nil || !row.ValidUntil.After(at) {
-			continue
-		}
-		if row.RetiredAt != nil && !row.RetiredAt.After(at) {
+		if !row.usableAt(request.selectedAt) {
 			continue
 		}
 		if chosen != nil {

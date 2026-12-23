@@ -65,28 +65,43 @@ func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pr
 		return err
 	}
 	usageByKey := make(map[usageKey]bindingUsage, len(requests.keyChannels))
+	sources := map[string]int{}
 	for key, channels := range requests.keyChannels {
 		if len(channels) > 1 {
+			sources["shared_key"]++
 			usageByKey[key] = bindingUsage{quality: storage.MarginQualityUnavailable}
 			continue
 		}
-		usage, err := s.nativeUsage(ctx, key, start, end)
+		usage, source, err := s.nativeUsage(ctx, key, start, end)
 		if err != nil {
 			return err
 		}
 		usageByKey[key] = usage
+		sources[source]++
 	}
 	out, err := requests.allocateCosts(usageByKey, nativeRecharges(logs), backfill)
 	if err != nil {
 		return err
 	}
-	return s.repo.ReplaceFacts(item.ID, start, end, out)
+	if err := s.repo.ReplaceFacts(item.ID, start, end, out); err != nil {
+		return err
+	}
+	if s.log != nil {
+		s.log.Info("native margin allocation evidence", "start", start, "end", end,
+			"unattributed_hours", len(requests.unknownHours), "unattributed_requests", requests.unknownCount,
+			"missing_identity_requests", requests.missingIdentity, "key_sources", sources, "key_hours", requests.outcomes)
+	}
+	return nil
 }
 
 type nativeRequests struct {
-	facts        map[nativeFactKey]*storage.MarginFact
-	keyChannels  map[usageKey]map[int64]bool
-	unknownHours map[int64]bool
+	facts           map[nativeFactKey]*storage.MarginFact
+	keyChannels     map[usageKey]map[int64]bool
+	unknownHours    map[int64]bool
+	unknownCount    int
+	missingIdentity int
+	unproven        map[nativeCostBucket]bool
+	outcomes        map[string]int
 }
 
 func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time) (*nativeRequests, error) {
@@ -97,6 +112,7 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		facts:        map[nativeFactKey]*storage.MarginFact{},
 		keyChannels:  map[usageKey]map[int64]bool{},
 		unknownHours: map[int64]bool{},
+		unproven:     map[nativeCostBucket]bool{},
 	}
 	partial := false
 	for _, entry := range logs {
@@ -112,6 +128,9 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		// Only request-time bindings can establish historical usage.
 		if binding != nil && binding.DownstreamID == downstreamID && binding.DownstreamChannelID == entry.ChannelID && binding.UpstreamChannelID != 0 && binding.UpstreamKeyID > 0 {
 			key.usageKey = usageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}
+			if !entry.NativeCostIsolated {
+				requests.unproven[nativeCostBucket{key.usageKey, key.bucket.Unix()}] = true
+			}
 			if requests.keyChannels[key.usageKey] == nil {
 				requests.keyChannels[key.usageKey] = map[int64]bool{}
 			}
@@ -119,6 +138,10 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		} else {
 			binding = nil
 			requests.unknownHours[key.bucket.Unix()] = true
+			requests.unknownCount++
+			if entry.NativeIdentityMissing {
+				requests.missingIdentity++
+			}
 		}
 		fact := requests.facts[key]
 		if fact == nil {
@@ -141,24 +164,24 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 	return requests, nil
 }
 
-func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time) (bindingUsage, error) {
+func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time) (bindingUsage, string, error) {
 	incomplete := bindingUsage{quality: storage.MarginQualityIncomplete}
 	// Deleted accounts leave revenue visible without calling the provider.
 	if _, err := s.channels.FindByID(key.account); err != nil {
-		return incomplete, nil
+		return incomplete, "account_unavailable", nil
 	}
 	result, err := s.upstream.GetMarginUsage(ctx, key.account, connector.MarginUsageQuery{Start: start, End: end, KeyID: key.key})
 	if err != nil || result == nil {
-		return incomplete, nil
+		return incomplete, "usage_unavailable", nil
 	}
 	if result.CumulativeUsage == nil {
-		return nativeRecords(result, start, end), nil
+		return nativeRecords(result, start, end), "records", nil
 	}
 	samples, err := s.repo.KeyUsageWindow(key.account, key.key, start, end)
 	if err != nil {
-		return bindingUsage{}, err
+		return bindingUsage{}, "", err
 	}
-	return cumulativeUsage(samples, start, end), nil
+	return cumulativeUsage(samples, start, end), "cumulative", nil
 }
 
 func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bindingUsage {
@@ -209,8 +232,17 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 			byBucket[bucket] = append(byBucket[bucket], fact)
 		}
 	}
+	requests.outcomes = map[string]int{}
 	for key, rows := range byBucket {
-		allocateNativeCost(rows, usageByKey[key.usageKey], recharges[key], requests.unknownHours[key.unix], backfill)
+		ambiguous := requests.unknownHours[key.unix] && requests.unproven[key]
+		usage := usageByKey[key.usageKey]
+		// A negative ownership proof cannot supply a missing bill. The
+		// legacy backfill fallback is only valid outside mixed hours.
+		if _, observed := usage.byBucket[rows[0].BucketStart]; !observed && requests.unknownHours[key.unix] && usage.allowsEstimate() {
+			usage.quality = storage.MarginQualityIncomplete
+		}
+		outcome := allocateNativeCost(rows, usage, recharges[key], ambiguous, backfill)
+		requests.outcomes[outcome]++
 	}
 
 	out := make([]storage.MarginFact, 0, len(requests.facts))
@@ -224,13 +256,13 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 	return out, nil
 }
 
-func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge nativeRecharge, unknownHour, backfill bool) {
+func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge nativeRecharge, ambiguous, backfill bool) string {
 	usage = usage.forBucket(rows[0].BucketStart, backfill)
 	if usage.quality == storage.MarginQualityUnavailable {
 		for _, fact := range rows {
 			fact.Quality = usage.quality
 		}
-		return
+		return "shared_key"
 	}
 	charge, observed := usage.byBucket[rows[0].BucketStart]
 	cost := charge.cost
@@ -239,11 +271,17 @@ func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge
 		cost = connector.ApplyRechargeMultiplier(cost, recharge.multiplier, recharge.mode)
 	}
 	total := bucketRevenue(rows)
-	if unknownHour || recharge.conflict || !finiteNonNegative(cost) || total <= 0 {
-		return
+	if ambiguous {
+		return "ownership_not_excluded"
+	}
+	if recharge.conflict || !finiteNonNegative(cost) || total <= 0 {
+		return "invalid_allocation"
+	}
+	if usage.quality == storage.MarginQualityIncomplete {
+		return "missing_usage"
 	}
 	for _, fact := range rows {
-		if observed && usage.quality != storage.MarginQualityIncomplete {
+		if observed {
 			fact.Cost, fact.UpstreamQuota = cost*fact.Revenue/total, charge.quota*fact.Revenue/total
 			fact.Quality = usage.quality
 		} else if usage.allowsEstimate() && fact.ExpectedRevenue == fact.Revenue {
@@ -251,4 +289,10 @@ func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge
 		}
 		applyBackfillQuality(fact, backfill)
 	}
+	for _, fact := range rows[1:] {
+		if fact.Quality != rows[0].Quality {
+			return "partial"
+		}
+	}
+	return string(rows[0].Quality)
 }

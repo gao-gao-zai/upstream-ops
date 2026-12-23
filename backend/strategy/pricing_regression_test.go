@@ -491,6 +491,26 @@ func TestSettleLagExcludesUnsettledBuckets(t *testing.T) {
 	}
 }
 
+func TestObservedCostUsesOnlyMatchingRevenue(t *testing.T) {
+	now := time.Now()
+	priced := storage.MarginFact{SettlementStatus: "settled", Revenue: 10, Cost: 6, Quality: storage.MarginQualityExact}
+	for _, quality := range []storage.MarginQuality{storage.MarginQualityIncomplete, storage.MarginQualityUnavailable} {
+		for _, missing := range []float64{0, 5, 10, 11} {
+			other := storage.MarginFact{SettlementStatus: "settled", Revenue: missing, Quality: quality}
+			got, ok := deriveObservedCostBase([]storage.MarginFact{priced, other}, .30, now)
+			if missing > priced.Revenue {
+				if ok {
+					t.Fatalf("below coverage threshold, got %+v", got)
+				}
+				continue
+			}
+			if !ok || got.Source != "observed_only" || math.Abs(got.Value-.18) > 1e-12 {
+				t.Fatalf("quality %s, uncovered revenue %v, got %+v, want cost 0.18", quality, missing, got)
+			}
+		}
+	}
+}
+
 // TestObservedOnlyPathIgnoresUnsettledBuckets 锁定“仅用已结算分桶定价”这条
 // 不变量在**纯观测路径**上同样成立。
 //

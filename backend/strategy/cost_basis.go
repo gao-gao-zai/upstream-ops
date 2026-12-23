@@ -288,7 +288,7 @@ const observedCoverageMin = 0.5
 // 与 deriveCostBasisAmendment 的区别很重要：修正路径是在“已经有一个可靠
 // 的合同数字”之上再乘一个噪声系数，风险最高，因此门禁最严；而这里没有
 // 任何合同数字可用，观测是唯一信号，门禁沿用原有的覆盖率判定。
-// Value 折算为下游倍率口径（成本/收入 × 当前倍率）。
+// Value 折算为下游倍率口径（已覆盖成本 / 同批已覆盖收入 × 当前倍率）。
 func deriveObservedCostBase(facts []storage.MarginFact, currentRatio float64, now time.Time) (CostBasis, bool) {
 	if currentRatio <= 0 {
 		return CostBasis{}, false
@@ -310,7 +310,10 @@ func deriveObservedCostBase(facts []storage.MarginFact, currentRatio float64, no
 	}
 	aggregate := storage.AggregateMargins(settled)
 	if aggregate.Cost != nil && aggregate.Revenue > 0 && aggregate.CoverageRate >= observedCoverageMin {
-		value := (*aggregate.Cost / aggregate.Revenue) * currentRatio
+		// Cost only includes priced facts. Counting the remaining revenue
+		// here would silently assign zero cost to every uncovered request.
+		coveredRevenue := aggregate.Revenue * aggregate.CoverageRate
+		value := (*aggregate.Cost / coveredRevenue) * currentRatio
 		if value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
 			return CostBasis{}, false
 		}

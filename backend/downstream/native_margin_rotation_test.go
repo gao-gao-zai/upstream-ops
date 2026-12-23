@@ -66,4 +66,24 @@ func exerciseMarginAcrossKeyRotation(t *testing.T, db *gorm.DB) {
 	}
 	require.Nil(t, byID[3], "retired credential at the exclusive boundary")
 	require.Nil(t, byID[4], "missing request evidence")
+	for _, log := range logs {
+		require.False(t, log.NativeCostIsolated, "one missing identity must prevent a negative proof")
+	}
+	// The known request uses the new key. The unknown one selected a
+	// different credential at the exact retirement boundary.
+	missing.CreatedAt = cut.Unix() + 3 // end is exclusive, even when returned by the host
+	service.native = &nativeReaderFixture{logRows: []nativedata.Log{
+		request(2, current, cut), request(3, old, cut), missing,
+	}}
+	logs, err = service.MarginLogs(context.Background(), cut.Add(-time.Second), cut.Add(3*time.Second))
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	require.True(t, logs[0].NativeCostIsolated)
+	require.False(t, logs[1].NativeCostIsolated)
+	require.Nil(t, logs[1].NativeBinding)
+	missing.ID, missing.CreatedAt = 2, cut.Unix()+2
+	service.native = &nativeReaderFixture{logRows: []nativedata.Log{request(2, current, cut), missing}}
+	logs, err = service.MarginLogs(context.Background(), cut.Add(-time.Second), cut.Add(3*time.Second))
+	require.ErrorContains(t, err, "ID 无效或重复")
+	require.Nil(t, logs)
 }

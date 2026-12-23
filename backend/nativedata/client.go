@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -211,7 +212,9 @@ func (c *Client) read(ctx context.Context, endpoint string, q url.Values, out an
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return errors.New("native data request rejected")
+		// Endpoint is one of the fixed read operations below. Never log the
+		// request URL, capability, query parameters or gateway response.
+		return fmt.Errorf("native data request rejected (%s, HTTP %d)", endpoint, res.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, MaxResponseBytes+1))
 	if err != nil || len(body) > MaxResponseBytes {

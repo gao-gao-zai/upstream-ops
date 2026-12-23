@@ -14,6 +14,8 @@ import (
 
 type MarginLog struct {
 	NativeBinding            *storage.DownstreamKeyBinding `json:"-"`
+	NativeCostIsolated       bool                          `json:"-"`
+	NativeIdentityMissing    bool                          `json:"-"`
 	NativeGroupRatio         *float64                      `json:"-"`
 	NativeCoverageComplete   bool                          `json:"-"`
 	NativeRechargeMultiplier *float64                      `json:"-"`

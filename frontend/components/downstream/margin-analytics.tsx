@@ -11,6 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { MarginQualityBadge } from "@/components/downstream/margin-quality-badge"
 import { apiFetch } from "@/lib/api"
+import { consumptionProfit, coveredRevenue, reportedCost } from "@/lib/margin-display"
 import type { MarginBreakdownItem, MarginFact } from "@/lib/api-types"
 import { useMarginBreakdown, useMarginSummary, useMarginTrend } from "@/lib/queries"
 import { money, percent, percentagePoints, relativeTime } from "@/lib/format"
@@ -73,10 +74,7 @@ export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabl
   const trend = useMarginTrend(enabled, range.start, range.end, interval)
   const breakdown = useMarginBreakdown(enabled, scope, range.start, range.end)
   const data = summary.data
-  const consumptionAdjustedGrossProfit =
-    data?.gross_margin_rate != null
-      ? data.revenue * data.gross_margin_rate
-      : null
+  const consumptionAdjustedGrossProfit = consumptionProfit(data)
 
   async function refresh() {
     setRefreshing(true)
@@ -155,13 +153,13 @@ export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabl
           {data ? <MarginQualityBadge quality={data.quality} pending={data.settlement_status === "pending"} /> : null}
         </div>
         <div className="grid border-t border-border sm:grid-cols-2 lg:grid-cols-5">
-          <Metric label="实际毛利率" value={percent(data?.gross_margin_rate)} footer={`收入 ${money(data?.revenue)} · 成本 ${money(data?.cost)}`} tone={marginClass(data?.gross_margin_rate ?? null)} />
+          <Metric label="已覆盖毛利率" value={percent(data?.gross_margin_rate)} footer={`已覆盖收入 ${money(coveredRevenue(data))} · 成本 ${money(data?.cost)}`} tone={marginClass(data?.gross_margin_rate ?? null)} />
           <Metric label="预期毛利率" value={percent(data?.expected_gross_margin_rate)} footer="按当前倍率和同期用量结构估算" />
           <Metric label="较预期偏差" value={percentagePoints(data?.variance_pp)} footer={data?.variance_pp == null ? "等待实际成本覆盖" : data.variance_pp < 0 ? "低于当前预期" : "达到或高于预期"} tone={data?.variance_pp != null && data.variance_pp < 0 ? "text-danger" : data?.variance_pp != null ? "text-success" : "text-muted-foreground"} />
           <Metric label="已采集毛利额" value={money(data?.gross_profit)} footer={`收入覆盖率 ${percent(data?.coverage_rate)}`} tone={data?.gross_profit != null && data.gross_profit < 0 ? "text-danger" : "text-foreground"} />
-          <Metric label="按消费折算毛利额" value={money(consumptionAdjustedGrossProfit)} footer="消费 × 实际毛利率" tone={consumptionAdjustedGrossProfit != null && consumptionAdjustedGrossProfit < 0 ? "text-danger" : "text-foreground"} />
+          <Metric label="按消费折算毛利额" value={money(consumptionAdjustedGrossProfit)} footer={consumptionAdjustedGrossProfit == null ? "待成本覆盖全部收入后折算" : "消费 × 已覆盖毛利率"} tone={consumptionAdjustedGrossProfit != null && consumptionAdjustedGrossProfit < 0 ? "text-danger" : "text-foreground"} />
         </div>
-        <p className="px-4 pb-3 text-xs text-muted-foreground">收入覆盖率表示有成本依据的下游收入占比。累计用量按快照间隔分摊，无法关联到当小时收入的扣费不计入这里的成本。</p>
+        <p className="px-4 pb-3 text-xs text-muted-foreground">总收入 {money(data?.revenue)}。毛利只统计有成本依据的收入，可能含估算。累计用量按快照间隔分摊，无法关联到当小时收入的扣费不计入这里的成本。</p>
       </Card>
 
       <Card className="border border-border shadow-none">
@@ -218,12 +216,12 @@ export function DownstreamMarginAnalytics({ enabled, readOnly = false }: { enabl
       <Sheet open={Boolean(selected)} onOpenChange={(open) => { if (!open) setSelected(null) }}>
         <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
           <SheetHeader><SheetTitle>{selected?.name || "毛利明细"}</SheetTitle><SheetDescription>收入、成本归属及模型用量明细</SheetDescription></SheetHeader>
-          {selected ? <div className="mt-5 grid grid-cols-2 gap-3"><div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">实际毛利率</p><p className={cn("mt-1 text-xl font-semibold", marginClass(selected.gross_margin_rate))}>{percent(selected.gross_margin_rate)}</p></div><div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">收入 / 成本</p><p className="mt-1 text-sm font-semibold">{money(selected.revenue)} / {money(selected.cost)}</p></div></div> : null}
+          {selected ? <div className="mt-5 grid grid-cols-2 gap-3"><div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">已覆盖毛利率</p><p className={cn("mt-1 text-xl font-semibold", marginClass(selected.gross_margin_rate))}>{percent(selected.gross_margin_rate)}</p></div><div className="rounded-md border p-3"><p className="text-xs text-muted-foreground">已覆盖收入 / 成本</p><p className="mt-1 text-sm font-semibold">{money(coveredRevenue(selected))} / {money(selected.cost)}</p></div></div> : null}
           <div className="mt-4 space-y-2">
             {detail.length === 0 ? <p className="py-8 text-center text-sm text-muted-foreground">暂无模型明细</p> : detail.map((fact) => (
               <div key={fact.id} className="rounded-md border border-border p-3">
                 <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-medium">{fact.model_name || "未标记模型"}</p><p className="mt-0.5 truncate text-xs text-muted-foreground">{fact.downstream_channel_name} · {fact.downstream_group || "未分组"}</p></div><MarginQualityBadge quality={fact.quality} pending={fact.settlement_status === "pending"} /></div>
-                <div className="mt-3 grid grid-cols-3 gap-2 text-xs"><div><p className="text-muted-foreground">收入</p><p className="mt-0.5 font-medium">{money(fact.revenue)}</p></div><div><p className="text-muted-foreground">成本</p><p className="mt-0.5 font-medium">{money(fact.cost)}</p></div><div><p className="text-muted-foreground">上游 Key</p><p className="mt-0.5 truncate font-medium">{fact.upstream_key_name || "未绑定"}</p></div></div>
+                <div className="mt-3 grid grid-cols-3 gap-2 text-xs"><div><p className="text-muted-foreground">收入</p><p className="mt-0.5 font-medium">{money(fact.revenue)}</p></div><div><p className="text-muted-foreground">成本</p><p className="mt-0.5 font-medium">{money(reportedCost(fact))}</p></div><div><p className="text-muted-foreground">上游 Key</p><p className="mt-0.5 truncate font-medium">{fact.upstream_key_name || "未绑定"}</p></div></div>
                 {fact.quality !== "exact" ? <p className="mt-3 flex items-center gap-1.5 text-xs text-warning"><AlertTriangle className="size-3.5" />该项包含估算或缺失数据</p> : null}
               </div>
             ))}
