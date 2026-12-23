@@ -46,6 +46,7 @@ type channelModelPolicy struct {
 }
 
 type groupCandidateResult struct {
+	shadow                  shadowGroup
 	candidates              []candidateInfo
 	healthExcluded          int
 	enabledChannels         int
@@ -105,6 +106,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	notices := []pendingAction{}
 	scenarioRows := []storage.StrategyScenarioResult{}
 	groupSummaries := []map[string]any{}
+	shadowGroups := map[string]*shadowGroup{}
 	channelModels := channelModelPolicy{ignoreAll: policy.IgnoreChannelModels, exclusions: strategyModelExclusionSets(policy.ModelExclusions)}
 	weightedMargin, weightedRevenue := 0.0, 0.0
 	totalRevenue, modeledRevenue := 0.0, 0.0
@@ -171,6 +173,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				summary["current_ratio"], summary["proposed_ratio"] = 0.0, 0.0
 			}
 			groupSummaries = append(groupSummaries, summary)
+			shadowGroups[group] = skippedShadow(group, reason, state.Channels, healthSignals)
 			continue
 		}
 		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, state.Channels, rows24, now)
@@ -178,9 +181,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if contractPricing {
 			currentMargin = contractMargin
 		} else if aggregate24.Revenue <= 0 {
+			shadowGroups[group] = skippedShadow(group, "no_contract_or_sales", state.Channels, healthSignals)
 			continue
 		}
 		if currentMargin == nil {
+			shadowGroups[group] = skippedShadow(group, "insufficient_cost_data", state.Channels, healthSignals)
 			planConfidence = "low"
 			scenarioCoverageComplete = false
 			blocked := "实际成本与预期成本数据均不完整，无法评估分组定价"
@@ -242,8 +247,10 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			pricingRows = lowerRows
 		}
 		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels, now)
+		shadowGroups[group] = &candidateResult.shadow
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
+			candidateResult.shadow.Preview.Reason = "no_candidate"
 			reason, blocked := candidateBlockedReason(candidateResult)
 			impact := map[string]any{
 				"current_margin":            *currentMargin,
@@ -371,6 +378,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			gain = 1
 		}
 		ratioPrecision := optimizer.NormalizeRatioPrecision(policy.RatioPrecision)
+		candidateResult.shadow.price(shadowPriceInput{
+			Current: currentRatio, Target: targetMargin, Tolerance: priceControl.TargetDeadband, Floor: policy.HardFloor,
+			MaxRaise: maxRaisePct, MaxLower: policy.MaxLowerPct, Precision: ratioPrecision,
+		}, selectedCandidates, routes, routesByModel, policy.MaxPrimaryShare, contractBasis,
+			healthAutoEligible && healthSignals != nil && !confidenceBlocksAuto)
 		// 价格下界：最坏压力场景下利润率仍不低于硬底线的最低倍率。
 		// 这把“售价不得低于成本”从一句可选校验变成候选域自身的边界——
 		// 低于该值的候选解在搜索空间里根本不存在。历史上价格曾被压到
@@ -756,6 +768,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	if marshalErr != nil {
 		return nil, nil, nil, marshalErr
 	}
+	summaryJSON = appendShadow(summaryJSON, summary, shadowGroups, routingActions, s.repo.PlanDiagnosticBudget(len(summaryJSON)))
 	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: plannerVersion, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: summaryJSON, BlockedReason: blockedReason}
 	return plan, actions, scenarioRows, nil
 }

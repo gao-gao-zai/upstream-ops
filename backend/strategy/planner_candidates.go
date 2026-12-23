@@ -21,11 +21,21 @@ func (s *Service) candidateResultForGroup(group string, currentRatio float64, ma
 	staticMissing := cloneModelSet(requiredModels)
 	base := []candidateInfo{}
 	for _, channel := range channels {
-		if channel.Status != 1 || !contains(channel.Groups, group) {
+		if !contains(channel.Groups, group) {
+			continue
+		}
+		signal := channelHealthSignal(healthSignals, channel.ID)
+		observed := signal.state
+		if healthSignals == nil {
+			observed = storage.HealthStateUnknown
+		}
+		if channel.Status != 1 {
+			result.shadow.add(channel, observed, "disabled", CostBasis{})
 			continue
 		}
 		result.enabledChannels++
 		if channel.Binding == nil {
+			result.shadow.add(channel, observed, "unbound", CostBasis{})
 			continue
 		}
 		result.boundChannels++
@@ -34,17 +44,21 @@ func (s *Service) candidateResultForGroup(group string, currentRatio float64, ma
 
 		candidate, ok := s.costedCandidate(channel, currentRatio, maxPriority, supported, indexed, now)
 		if !ok {
+			result.shadow.add(channel, observed, "missing_cost", CostBasis{})
 			continue
 		}
 		result.costedChannels++
 		removeCoveredModels(staticMissing, supported)
-		if !candidate.applyHealth(channelHealthSignal(healthSignals, channel.ID)) {
+		if !candidate.applyHealth(signal) {
+			result.shadow.add(channel, observed, "health_excluded", candidate.costBasis)
 			result.healthExcluded++
 			continue
 		}
+		result.shadow.add(channel, observed, "candidate", candidate.costBasis)
 		base = append(base, candidate)
 	}
 	result.candidates = eligibleCandidates(base)
+	result.shadow.finalize(result.candidates)
 	result.capabilityMissingModels = sortedModelKeys(capabilityMissing)
 	result.staticMissingModels = sortedModelKeys(staticMissing)
 	result.eligibleMissingModels = missingModelCoverage(result.candidates, requiredModels)

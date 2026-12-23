@@ -17,6 +17,16 @@ type Strategies struct{ db *gorm.DB }
 
 func NewStrategies(db *gorm.DB) *Strategies { return &Strategies{db: db} }
 
+// Optional diagnostics must fit alongside the original plan. MySQL stores
+// summary_json as TEXT, which has a 65535-byte limit (not character count).
+func (r *Strategies) PlanDiagnosticBudget(summaryBytes int) int {
+	const limit = 32 * 1024
+	if r == nil || r.db == nil || r.db.Dialector.Name() == "mysql" {
+		return min(limit, max(0, 65535-summaryBytes))
+	}
+	return limit
+}
+
 // DefaultStrategyPolicy 返回新建策略的默认值。
 //
 // 这里的门禁参数刻意**非零**。下层判定普遍写作 `if X > 0`（如
