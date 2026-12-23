@@ -1,10 +1,12 @@
 """Executable examples. Run with py -3 -B check.py. No third-party packages."""
 from dataclasses import replace
+from datetime import datetime, timedelta
 from fractions import Fraction as F
 from random import Random
 from unittest import TestCase, main
 
 from evidence import Adjustment, Attempt, Budget, Charge, Order, Outcome, reconcile, verify
+from history import Sample, boundary, followups, sample, sequence, snapshots
 from policy import (Case, Channel, Market, Pool, Route, Rule, Tape,
                     bounded, candidates, evaluate, neighbours, plan, quote, stress)
 from replay import bills, compare, grid, market_of, price_metrics, price_series, timeline
@@ -265,6 +267,69 @@ class Evidence(TestCase):
         with self.assertRaises(ValueError):
             b.settle("y", 21)
         self.assertFalse(b.admit(3, "z", 0))
+
+
+class History(TestCase):
+    params = dict(hard_floor=0.1, max_primary_share=0.7, max_raise_pct=0.5, max_lower_pct=0.5)
+
+    def setUp(self):
+        now = datetime(2020, 1, 1)
+        self.base = Sample(1, now, now + timedelta(minutes=1), "G1", "applied", False,
+                           "usable", 50, 40, Rule(target=F(1, 2)),
+                           (("C1", F(5), 60), ("C2", F(15), 20)),
+                           (Case("normal", F(8)), Case("shock", F(42, 5)), Case("concentration", F(12))))
+
+    def test_import_validates_archive_and_does_not_clip_large_prices(self):
+        p = dict(seq=1, when="2020-01-01 00:00", actions=[])
+        def scenario(cost, **kwargs):
+            return dict(cost=cost, revenue=1.2, margin=1-cost/1.2, **kwargs)
+        g = dict(group="G1", current_ratio=1.2, proposed_ratio=1.2, target_margin=0.5,
+                 proposed_margin=0.25, worst_margin=0.2125, ratio_precision=2, target_deadband=0.01,
+                 basis="contract", confidence="medium", health_auto_eligible=True,
+                 channels=[dict(ch="C1", weight=80, share=1, cost_rate=0.75, health="healthy")],
+                 ignore_channel_models=True, models=[], scenarios=dict(
+                     normal=scenario(0.9), upstream_rate_shock=scenario(0.945, cost_multiplier=1.05),
+                     channel_concentration=scenario(0.9, max_share=0.7)))
+        s = sample(p, g, self.params)
+        self.assertEqual(s.recommend(120), 180)
+        self.assertIsNone(s.risk(120))
+        for change in (dict(proposed_margin=0.5), dict(group="raw-name"), dict(ratio_precision=3)):
+            with self.assertRaises(ValueError):
+                sample(p, {**g, **change}, self.params)
+
+    def test_eligible_pairs_only_and_fixed_incident_route(self):
+        s = self.base
+        r, duplicate, incident, bad = snapshots(
+            [s, replace(s, seq=2), replace(s, incident=True), replace(s, quality="health")], self.params)
+        self.assertEqual((r["direct"], r["protected"], r["v2"]), (0.16, 0.17, 0.17))
+        self.assertEqual(r["state"], duplicate["state"])
+        self.assertLess(r["direct_takeover_pct"], 10)
+        self.assertGreaterEqual(r["v2_takeover_pct"], 10)
+        self.assertEqual(incident["v2"], 0.5)
+        self.assertTrue(r["raw_cap_exceeded"])
+        self.assertNotIn("v2", bad)
+
+    def test_out_of_range_does_not_ratchet_or_fake_a_safe_price(self):
+        locks = {}
+        self.assertEqual(boundary(self.base, 51, locks, self.params), (26, "limit"))
+        self.assertEqual(boundary(self.base, 26, locks, self.params), (26, "locked"))
+        self.assertEqual(boundary(self.base, 10, {}, self.params), (10, "unsafe"))
+
+    def test_execution_order_group_independence_and_no_lookahead(self):
+        a = self.base
+        other = replace(a, group="G2", current=24, old=20)
+        later = replace(a, seq=3, when=a.when+timedelta(minutes=3),
+                        executed=a.when+timedelta(minutes=4), current=40, old=32)
+        pending = replace(a, seq=2, status="pending", executed=None, when=a.executed)
+        samples = [a, other, pending, later]
+        events = list(sequence(samples, self.params))
+        self.assertEqual([(e["v2"], e["edge"]) for e in events], [(0.5, 0.25), (0.17, 0.17), (0.5, 0.25)])
+        held, = followups(samples, events)
+        self.assertEqual((held["seq"], held["prior_seq"], held["old"], held["edge"]), (3, 1, 0.4, 0.25))
+        self.assertEqual(list(sequence([a], self.params))[0], events[0])
+        for change in (dict(when=a.executed), dict(current=37), dict(quality="cost")):
+            with self.assertRaises(ValueError):
+                list(sequence([a, replace(later, **change)], self.params))
 
 
 if __name__ == "__main__":

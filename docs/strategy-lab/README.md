@@ -1,6 +1,6 @@
 # 自动策略离线实验室
 
-这里用小规模、能手算的交易和故障序列检验[自动策略设计](../自动策略算法设计-v2.md)。先读 [本次运行结果](RESULTS.md)，每个数据点都能在本目录重放。实验只用 Python 3.10+ 标准库和合成输入，不读环境凭据、站点配置、用户日志或数据库，没有联网或执行策略的入口。
+这里用小规模、能手算的交易和故障序列检验[自动策略设计](../自动策略算法设计-v2.md)。先读[合成实验结果](RESULTS.md)，每个数据点都能在本目录重放。另有[历史计划回放](#历史计划回放)，输入由操作者在仓库外提供。实验只用 Python 3.10+ 标准库，不读环境凭据、站点配置、原始用户日志或数据库，没有联网或执行策略的入口。
 
 ## 复跑和改参数
 
@@ -17,6 +17,32 @@ py -3 -B replay.py --costs 10 20 14 --weights 7 3 0 --price 18 --full
 - 后两行可替换三个渠道的成本、起始权重和现价。成本和售价以 0.01 为一档，10 代表 0.10。权重合计 10，0 表示不在本次可达集合。示例用全为正权重的比例分流，未模拟 NewAPI 的零权重、优先级回退和会话亲和。禁止把示例权重原样写到网关。
 - `--fixed` 只允许调整路由。默认展示局部移动加一条低价候选，`--full` 展示小规模完整搜索。若不传 `--costs` 则运行整套报告。
 - 想修改故障、过期账单或限额，可以直接看 [check.py](check.py) 中的构造样例。运行条件由 [policy.py](policy.py) 里的 Rule、Market、Channel 和 Pool 决定。输入成本均为已按相同用量、币种和充值折算归一的成本，不能直接用上游网页上的单一分组倍率代替。
+
+## 历史计划回放
+
+[history.py](history.py) 比较旧版计划实际给出的建议和新定价规则。两边使用同一份旧计划推荐的渠道和份额。入选前的候选池、网关真实选路、容量、账户余额、人工授权和独立账单都不在回放中。不要据此推算真实利润或承诺实际可执行次数。
+
+```powershell
+py -3 -B history.py <脱敏输入目录> <私有输出目录>
+```
+
+输入输出均放在仓库外。输出覆盖同名的三个 CSV。输入需事先脱敏，脚本没有采集或清洗原始响应的功能。匿名标识应在窗口内稳定，分组用 G 加数字，渠道用 C 加数字。脚本按下列约定验证输入，遇到价格断点、混合版本或无法还原的权重时停止。
+
+- `meta.json` 包含计划数 `available` 和 `params`。后者给出 `version, hard_floor, max_primary_share, max_raise_pct, max_lower_pct`，比例采用小数。
+- `observations.jsonl` 每行一份 v19 计划，按生成先后排列。`seq` 从 1 连续递增，`planner` 为 19，`version` 与策略一致，`when` 为生成时间，`executed` 为已执行计划的应用时间。两者使用同一时区的 `YYYY-MM-DD HH:MM`。同分钟可以有多份计划。
+- `groups` 只保留有成本可算的分组。`group, current_ratio, proposed_ratio, target_margin, target_deadband, ratio_precision, proposed_margin, worst_margin, basis, confidence, health_auto_eligible, ignore_channel_models` 沿用存档含义。`channels` 每项含 `ch, weight, share, cost_rate, health`。`models` 可为空数组，非空时每个模型的 `channels` 含 `ch, share, cost_base`，须与分组成本和分流一致。只支持一到两条正权重渠道、统一分流、两位倍率和线性定价。
+- `scenarios` 为以 `normal, upstream_rate_shock, channel_concentration` 为键的对象，各项含 `cost, revenue, margin`，后两项分别带 `cost_multiplier, max_share`。用 `current_ratio × cost_rate` 还原单路单位成本，保留十位小数去除浮点尾差，按历史正权重各加 10 还原份额。校验常态、涨价情景和存档毛利。集中压力直接使用存档成本，避免用简化的两路分摊覆盖历史模型用量结构。
+- `actions` 中调价保留 `type=set_group_ratio, group, status`，路由保留 `type=set_group_routing, groups, reason`。同组计划出现 `health_failover` 作为故障处置标记。旧版实际调价只认 `status=applied`，不能把待审或被拦的建议算作已执行。合成构造样例见 [check.py](check.py) 的 History 类。
+
+### 如何读三个输出
+
+1. **snapshots.csv** 按每个时点的原售价重新报价。只对健康条件满足且所有入选渠道健康、合同成本至少中置信的行计算新建议。单路不生成接管指标。双路分别比较旧建议 `old`、按原压力直接求目标档 `direct`、再加任一路独自接管底价 `protected`、再加入故障时仅守底线且不主动降价 `v2`。后者是数学报价，`within_step` 标记调幅是否合规。`held` 是超幅整笔保持的结果，`edge` 则试算幅度边界内最靠近目标的安全档位。重复状态按分组、现价、故障标记、目标、容差、底线、渠道成本和权重、冲击系数归类，先在状态内求均值，再给每种状态相同权重。该归类忽略模型用量细分和旧执行器的内部状态。
+2. **events.csv** 只在历史已应用调价的时点更新各组自己的模拟价格，按实际应用时间排序。这里 `v2` 采用超幅整笔保持，`requested` 保留原建议。`edge` 在允许范围内调整，超限后整个窗口锁住对应方向的边界，避免重复计划分步越界。若允许的最高价仍不安全，保持且标记 `unsafe`，不能算通过。只检验这项幅度约束，未复刻日累计、审批和冷却。两个方案都沿用历史时机，不能据此预测自主决策的动作数。
+3. **followups.csv** 把上次实际及模拟价格放到后续同组可比较的双路计划上复算，直到该组下一次执行。跳过与执行同一分钟的快照。`first_after` 标记每次应用后的第一份可比较计划。仅做事后评估，不回传给决策器。快照等权，不代表时间、请求量或金额加权。
+
+`*_error_pp` 是预计常态毛利率与目标之差的绝对值，单位为百分点。`*_takeover_pct` 是任一入选渠道独自接管时较低的毛利率，单位为百分比。假设接管成功，未计额外重试费。没有历史账单证据时不能将预计毛利写成已实现毛利。
+
+额外的 `raw_*` 比较原始权重比例。`allocation, search, reweighted, modeled_cost, saving_pct` 用 [policy.py](policy.py) 的 `bounded` 和 `plan` 检查同一对渠道能否重新分配，按存档份额折成整数权重，假设两路独立、余量足、无切换和重试费用。只使用原型的常态和故障情景，结果不参与定价主对照。局部搜索无最优保证，模拟权重不能直接下发到网关。
 
 ## 为什么这样改
 
