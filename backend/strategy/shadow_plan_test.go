@@ -119,7 +119,9 @@ func TestShadowFallbackKeepsTheOriginalRejection(t *testing.T) {
 	run := func(extra []candidateInfo, mixed bool) shadowGroup {
 		t.Helper()
 		g := shadowGroup{Input: &in}
-		g.checkFallback(selected, append(extra, selected...), map[string]struct{}{"x": {}}, signals, p, mixed)
+		g.compareRoutes(in, routeComparison{group: "g", channels: []downstream.RemoteChannel{selected[0].channel, selected[1].channel},
+			selected: selected, candidates: append(extra, selected...), models: map[string]struct{}{"x": {}},
+			signals: signals, policy: p, groupBillingUnknown: mixed, originalBillingUnknown: mixed})
 		return g
 	}
 	cheap, dear := makeCandidate(3, .11), makeCandidate(4, .14)

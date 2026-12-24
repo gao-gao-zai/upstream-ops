@@ -312,6 +312,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if minimumCount < 1 {
 			minimumCount = 1
 		}
+		groupBillingUnknown := nonRatioBilling
 		for i := range candidates {
 			c := &candidates[i]
 			for model := range nonRatioModels[c.channel.ID] {
@@ -409,12 +410,17 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			gain = 1
 		}
 		ratioPrecision := optimizer.NormalizeRatioPrecision(policy.RatioPrecision)
-		candidateResult.shadow.price(shadowPriceInput{
+		shadowInput := shadowPriceInput{
 			Current: currentRatio, Target: targetMargin, Tolerance: priceControl.TargetDeadband, Floor: policy.HardFloor,
 			MaxRaise: maxRaisePct, MaxLower: policy.MaxLowerPct, Precision: ratioPrecision,
-		}, selectedCandidates, routes, routesByModel, policy.MaxPrimaryShare, contractBasis,
+		}
+		candidateResult.shadow.price(shadowInput, selectedCandidates, routes, routesByModel, policy.MaxPrimaryShare, contractBasis,
 			healthAutoEligible && healthSignals != nil && !confidenceBlocksAuto)
-		candidateResult.shadow.checkFallback(selectedCandidates, candidates, requiredModels, healthSignals, policy, nonRatioBilling)
+		candidateResult.shadow.compareRoutes(shadowInput, routeComparison{
+			group: group, channels: state.Channels, candidates: candidates, selected: selectedCandidates,
+			models: requiredModels, facts: rows24, signals: healthSignals, policy: policy,
+			groupBillingUnknown: groupBillingUnknown, originalBillingUnknown: nonRatioBilling,
+		})
 		// 价格下界：最坏压力场景下利润率仍不低于硬底线的最低倍率。
 		// 这把“售价不得低于成本”从一句可选校验变成候选域自身的边界——
 		// 低于该值的候选解在搜索空间里根本不存在。历史上价格曾被压到

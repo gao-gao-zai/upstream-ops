@@ -35,6 +35,7 @@ type shadowGroup struct {
 	Input         *shadowPriceInput `json:"input,omitempty"`
 	Preview       shadowQuote       `json:"preview"`
 	Fallback      *shadowFallback   `json:"fallback,omitempty"`
+	Joint         *jointPreview     `json:"joint,omitempty"`
 }
 
 func (g *shadowGroup) add(channel downstream.RemoteChannel, health storage.HealthState, stage string, basis CostBasis) {
@@ -135,8 +136,14 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 	for _, action := range routing {
 		if action.reason == "health_failover" {
 			for _, name := range action.affectedGroups {
-				if g := groups[name]; g != nil && g.Input != nil {
-					g.Input.Incident = true
+				if g := groups[name]; g != nil {
+					if g.Input != nil {
+						g.Input.Incident = true
+					}
+					if g.Joint != nil {
+						g.Joint.useIncidentChoice()
+						g.syncFallback()
+					}
 				}
 			}
 		}
@@ -169,6 +176,8 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 	}
 	payload := map[string]any{"schema": 1, "gateway_routing": "unknown",
 		"assumed_routing": "nominal_weight_plus_10", "scope": "price_preview_only",
+		"joint_routing":        "cache_and_database_if_both_pass_request_filters",
+		"joint_weight_scope":   "current_or_positive_pair_total_10000",
 		"takeover_feasibility": "unknown", "groups": items, "unpriced": unpriced}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -179,8 +188,8 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 		// space on excluded channels. Do not present a partial candidate set.
 		compact := make(map[int]*shadowGroup)
 		for i, g := range items {
-			if g.Input != nil {
-				compact[i] = &shadowGroup{Input: g.Input, Preview: g.Preview, QuoteRevision: g.QuoteRevision, Fallback: g.Fallback}
+			if g.Input != nil || g.Joint != nil {
+				compact[i] = &shadowGroup{Input: g.Input, Preview: g.Preview, QuoteRevision: g.QuoteRevision, Fallback: g.Fallback, Joint: g.Joint}
 			}
 		}
 		delete(payload, "unpriced")
@@ -188,6 +197,31 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 		raw, err = json.Marshal(payload)
 		if err != nil {
 			return base
+		}
+		if len(raw)+len(`,"shadow_v2":`) > budget {
+			// Do not push previously available quotes out of the summary
+			// on large sites just because the joint comparison was added.
+			for i, g := range compact {
+				if g.Input == nil {
+					delete(compact, i)
+					continue
+				}
+				g.Joint = nil
+				if g.Fallback != nil {
+					// A conditional pair without its verified weights would
+					// be ambiguous. Keep only the original gap in this view.
+					f := *g.Fallback
+					f.Channels, f.Ratio, f.Next = nil, 0, "manual_review"
+					g.Fallback = &f
+				}
+			}
+			delete(payload, "joint_routing")
+			delete(payload, "joint_weight_scope")
+			payload["omitted"] = "candidates_skipped_groups_and_joint"
+			raw, err = json.Marshal(payload)
+			if err != nil {
+				return base
+			}
 		}
 	}
 	if len(raw)+len(`,"shadow_v2":`) > budget {
