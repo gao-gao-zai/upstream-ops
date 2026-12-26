@@ -4,8 +4,10 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/eventbus"
 	"github.com/bejix/upstream-ops/backend/externalapi"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -77,6 +79,9 @@ func createExternalClient(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	if !authorizeExternalKeyGrant(c, in.Scopes) {
+		return
+	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
@@ -120,6 +125,9 @@ func updateExternalClient(c *gin.Context, d *Deps) {
 	var in externalClientInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	if !authorizeExternalKeyGrant(c, in.Scopes) {
 		return
 	}
 	enabled := item.Enabled
@@ -176,6 +184,14 @@ func rotateExternalClient(c *gin.Context, d *Deps) {
 		externalClientLookupFailure(c, err)
 		return
 	}
+	permissions, err := externalapi.PermissionsFromRecord(item)
+	if err != nil {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	if !authorizeExternalKeyGrant(c, permissions.Scopes) {
+		return
+	}
 	apiKey, err := d.ExternalAuth.Rotate(item)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
@@ -191,6 +207,22 @@ func rotateExternalClient(c *gin.Context, d *Deps) {
 		Data:          map[string]any{"client_id": id, "name": item.Name, "key_id": item.KeyID},
 	})
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"api_key": apiKey}})
+}
+
+// External credentials have global scope. A scoped WebUI administrator must
+// not use client issuance or rotation to acquire broader key permissions.
+func authorizeExternalKeyGrant(c *gin.Context, scopes []string) bool {
+	for _, scope := range scopes {
+		if strings.TrimSpace(scope) != externalapi.ScopeChannelsKeysManage {
+			continue
+		}
+		p := authz.FromContext(c)
+		if p == nil || !p.Can(authz.PermExternalClientsManage) || !p.Can(authz.PermChannelsCredentialsWrite) || (!p.IsSuperAdmin && !p.AllChannels) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "授予上游密钥管理权限需要全渠道范围和渠道凭据管理权限"})
+			return false
+		}
+	}
+	return true
 }
 
 func externalClientServiceInput(in externalClientInput, enabled bool) externalapi.ClientInput {

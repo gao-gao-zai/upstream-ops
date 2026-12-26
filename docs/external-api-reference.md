@@ -56,7 +56,8 @@ Accept: application/json
 | `channels:manage` | 渠道增删改、启停和清理登录信息 |
 | `channels:operate` | 登录测试、同步、刷新、兑换、充值和订阅操作 |
 | `channels:credentials:read` | 渠道 API Key 元数据和分组读取 |
-| `channels:credentials:write` | 渠道 API Key 创建、修改、删除和一次性揭示 |
+| `channels:keys:manage` | 所有上游账号的密钥预览、管理和操作回执 |
+| `channels:credentials:write` | 与密钥管理权限共同允许一次性揭示明文 |
 | `downstream:read` | 下游实例、汇总、渠道和临时倍率读取 |
 | `downstream:manage` | 下游配置和临时倍率修改 |
 | `bindings:manage` | 上下游绑定、倍率覆写和绑定候选读取 |
@@ -113,12 +114,15 @@ Accept: application/json
 | --- | --- | --- | --- |
 | GET | `/v1/channels/:id/api-keys/groups` | `channels:credentials:read` | Key 分组 |
 | GET | `/v1/channels/:id/api-keys` | `channels:credentials:read` | Key 元数据列表 |
-| POST | `/v1/channels/:id/api-keys` | `channels:credentials:write` | 创建 Key |
-| PUT | `/v1/channels/:id/api-keys/:key_id` | `channels:credentials:write` | 修改 Key |
-| DELETE | `/v1/channels/:id/api-keys/:key_id` | `channels:credentials:write` | 删除 Key |
-| POST | `/v1/channels/:id/api-keys/:key_id/reveal` | `channels:credentials:write` | 一次性揭示明文 |
+| POST | `/v1/channels/:id/api-keys/prepare` | `channels:keys:manage` | 读取上游并生成单次确认，揭示预览还需明文权限 |
+| GET | `/v1/channels/:id/api-keys/operations/:operation_id` | `channels:keys:manage` | 查询本客户端的操作回执 |
+| POST | `/v1/channels/:id/api-keys` | `channels:keys:manage` | 确认创建 Key |
+| PUT | `/v1/channels/:id/api-keys/:key_id` | `channels:keys:manage` | 确认修改未引用的 Key |
+| DELETE | `/v1/channels/:id/api-keys/:key_id` | `channels:keys:manage` | 确认删除未引用的 Key |
+| POST | `/v1/channels/:id/api-keys/:key_id/rotate` | `channels:keys:manage` | 确认创建替代 Key，保留旧 Key |
+| POST | `/v1/channels/:id/api-keys/:key_id/reveal` | `channels:keys:manage` + `channels:credentials:write` | 确认一次性揭示明文 |
 
-明文 API Key 只在创建或 reveal 响应中出现一次；普通列表、事件和错误中均会脱敏。
+旧写权限须重新授权。明文只在首次成功的 reveal 响应中出现，重放返回 409。详见[密钥操作和迁移指南](./external-api-keys.md)。
 
 ### 下游与绑定
 
@@ -230,7 +234,7 @@ Accept: application/json
 
 `GET /v1/settings/config` 只返回脱敏视图：认证密码、Token Secret、数据库、加密主密钥、外部 API 监听配置等不会返回。`PUT /v1/settings/config` 只能修改 `app`、`display`、`scheduler`、`notifications`、`proxy`（代理密码仅在非空时更新）和 `upstream`；提交 `auth`、`security`、`database`、`server`、`externalAPI` 或 `log` 分区会被拒绝。
 
-渠道凭据、Cookie、Token、代理密码、通知凭据以及事件内部审计字段均不会在普通响应中返回。涉及明文的接口只在明确的创建或 reveal 操作中返回一次。
+渠道凭据、Cookie、Token、代理密码、通知凭据以及事件内部审计字段均不会在普通响应中返回。上游密钥只在明确的 reveal 操作中返回一次。
 
 ## WebSocket
 

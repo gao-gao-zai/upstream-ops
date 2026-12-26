@@ -55,10 +55,13 @@ var externalRouteRules = []externalRouteRule{
 	{http.MethodGet, "/v1/channels/:id/subscription-usage", externalapi.ScopeChannelsRead},
 	{http.MethodGet, "/v1/channels/:id/api-keys/groups", externalapi.ScopeChannelsCredentialsRead},
 	{http.MethodGet, "/v1/channels/:id/api-keys", externalapi.ScopeChannelsCredentialsRead},
-	{http.MethodPost, "/v1/channels/:id/api-keys", externalapi.ScopeChannelsCredentialsWrite},
-	{http.MethodPut, "/v1/channels/:id/api-keys/:key_id", externalapi.ScopeChannelsCredentialsWrite},
-	{http.MethodDelete, "/v1/channels/:id/api-keys/:key_id", externalapi.ScopeChannelsCredentialsWrite},
-	{http.MethodPost, "/v1/channels/:id/api-keys/:key_id/reveal", externalapi.ScopeChannelsCredentialsWrite},
+	{http.MethodPost, "/v1/channels/:id/api-keys/prepare", externalapi.ScopeChannelsKeysManage},
+	{http.MethodGet, "/v1/channels/:id/api-keys/operations/:operation_id", externalapi.ScopeChannelsKeysManage},
+	{http.MethodPost, "/v1/channels/:id/api-keys", externalapi.ScopeChannelsKeysManage},
+	{http.MethodPut, "/v1/channels/:id/api-keys/:key_id", externalapi.ScopeChannelsKeysManage},
+	{http.MethodDelete, "/v1/channels/:id/api-keys/:key_id", externalapi.ScopeChannelsKeysManage},
+	{http.MethodPost, "/v1/channels/:id/api-keys/:key_id/rotate", externalapi.ScopeChannelsKeysManage},
+	{http.MethodPost, "/v1/channels/:id/api-keys/:key_id/reveal", externalapi.ScopeChannelsKeysManage},
 	{http.MethodPost, "/v1/channels/:id/sync", externalapi.ScopeChannelsOperate},
 	{http.MethodGet, "/v1/channels/:id/rates", externalapi.ScopeRatesRead},
 	{http.MethodGet, "/v1/channels/:id/balance-history", externalapi.ScopeChannelsRead},
@@ -150,7 +153,7 @@ var externalRouteRules = []externalRouteRule{
 func RegisterExternal(r *gin.Engine, d *Deps) {
 	v1 := r.Group("/v1")
 	v1.Use(externalRequestContextMiddleware(d), externalAuthMiddleware(d), externalRouteGuard(d), externalResponseMiddleware(d))
-	registerChannels(v1, d)
+	registerChannelRoutes(v1, d, true)
 	registerDownstream(v1, d)
 	registerMargins(v1, d)
 	registerStrategy(v1, d)
@@ -242,6 +245,9 @@ func externalRouteGuard(d *Deps) gin.HandlerFunc {
 			externalJSONError(c, http.StatusNotFound, "not_found", "外部 API 路径不存在", nil)
 			return
 		}
+		if strings.Contains(fullPath, "/api-keys") {
+			c.Header("Cache-Control", "no-store")
+		}
 		if c.Request.Method == http.MethodGet &&
 			(fullPath == "/v1/health/settings" || fullPath == "/v1/health/targets") &&
 			strings.EqualFold(strings.TrimSpace(c.Query("sync")), "true") {
@@ -252,6 +258,10 @@ func externalRouteGuard(d *Deps) gin.HandlerFunc {
 		authorized, ok := client.(*externalapi.AuthorizedClient)
 		if !ok || authorized == nil || !externalapi.HasScope(authorized.Permissions, matched.scope) {
 			externalJSONError(c, http.StatusForbidden, "scope_required", "缺少访问该接口所需的 scope", map[string]any{"scope": matched.scope})
+			return
+		}
+		if strings.HasSuffix(fullPath, "/api-keys/:key_id/reveal") && !externalapi.HasScope(authorized.Permissions, externalapi.ScopeChannelsCredentialsWrite) {
+			externalJSONError(c, http.StatusForbidden, "scope_required", "揭示明文还需要凭据权限", gin.H{"scope": externalapi.ScopeChannelsCredentialsWrite})
 			return
 		}
 		if d != nil && d.Events != nil {
@@ -288,6 +298,11 @@ func externalPathMatch(pattern, value string) bool {
 
 func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		keyRoute := strings.Contains(c.FullPath(), "/api-keys")
+		if keyRoute && (d == nil || d.DB == nil || externalClient(c) == nil || externalClient(c).Client == nil) {
+			externalJSONError(c, http.StatusServiceUnavailable, "key_store_unavailable", "密钥审计服务不可用", nil)
+			return
+		}
 		idempotency, replay, proceed := prepareExternalIdempotency(c, d)
 		if !proceed {
 			return
@@ -298,6 +313,14 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 				return
 			}
 			c.Header("X-Idempotent-Replay", "true")
+			if keyRoute {
+				var cached externalKeyReplay
+				if json.Unmarshal([]byte(replay.ResponseBody), &cached) != nil || cached.Version != 1 || len(cached.Result) == 0 {
+					externalJSONError(c, http.StatusConflict, "key_response_unavailable", "密钥响应不可重放，请核对操作回执", nil)
+					return
+				}
+				replay.ResponseBody = string(cached.Result)
+			}
 			c.Data(replay.Status, "application/json; charset=utf-8", []byte(replay.ResponseBody))
 			// The route guard called c.Next() before entering this middleware;
 			// abort here so that the original mutating handler is not invoked
@@ -324,7 +347,15 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 			return
 		}
 		var value any
-		if json.Unmarshal(body, &value) != nil {
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		if keyRoute {
+			decoder.UseNumber()
+		}
+		if decoder.Decode(&value) != nil || decoder.Decode(new(any)) != io.EOF {
+			if keyRoute {
+				externalJSONError(c, http.StatusInternalServerError, "key_response_invalid", "密钥响应不可用，请核对操作回执", nil)
+				return
+			}
 			if idempotency != nil && d != nil && d.DB != nil {
 				idempotency.Status = buffered.statusOr(http.StatusOK)
 				idempotency.ResponseBody = string(body)
@@ -336,10 +367,8 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 			_, _ = original.Write(body)
 			return
 		}
-		value = sanitizeExternalValueForPath(value,
-			c.Request.Method == http.MethodPost && strings.Contains(c.FullPath(), "/api-keys"),
-			c.FullPath(),
-		)
+		reveal := c.FullPath() == "/v1/channels/:id/api-keys/:key_id/reveal" && buffered.statusOr(500) == http.StatusOK
+		value = sanitizeExternalValueForPath(value, reveal, c.FullPath())
 		if object, ok := value.(map[string]any); ok {
 			if errValue, isString := object["error"].(string); isString {
 				object["error"] = map[string]any{"code": externalStatusCode(buffered.statusOr(http.StatusInternalServerError)), "message": errValue}
@@ -354,6 +383,14 @@ func externalResponseMiddleware(d *Deps) gin.HandlerFunc {
 		if idempotency != nil && d != nil && d.DB != nil {
 			idempotency.Status = buffered.statusOr(http.StatusOK)
 			idempotency.ResponseBody = string(encoded)
+			if reveal {
+				idempotency.Status = http.StatusConflict
+				idempotency.ResponseBody = `{"error":{"code":"key_already_revealed","message":"明文仅返回一次，请核对操作回执"}}`
+			}
+			if keyRoute {
+				stored, _ := json.Marshal(externalKeyReplay{Version: 1, Result: json.RawMessage(idempotency.ResponseBody)})
+				idempotency.ResponseBody = string(stored)
+			}
 			if err := storage.UpdateExternalAPIIdempotency(d.DB, idempotency); err != nil && d.Log != nil {
 				d.Log.Warn("update external API idempotency record failed", "err", err)
 			}
@@ -381,7 +418,11 @@ func prepareExternalIdempotency(c *gin.Context, d *Deps) (*storage.ExternalAPIId
 	if client == nil || client.Client == nil || d == nil || d.DB == nil {
 		return nil, nil, true
 	}
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, (1<<20)+1))
+	if len(body) > 1<<20 {
+		externalJSONError(c, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过限制", nil)
+		return nil, nil, false
+	}
 	if err != nil {
 		externalJSONError(c, http.StatusBadRequest, "request_body_unreadable", "无法读取请求体", nil)
 		return nil, nil, false

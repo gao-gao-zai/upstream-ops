@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/nativedata"
@@ -42,7 +43,24 @@ type NativeKeyImpact struct {
 // This is a bounded, read-only observation. It never lists/reveals supplier
 // keys, reconciles associations, or changes gateway/legacy binding records.
 func (s *Service) NativeAPIKeyImpact(ctx context.Context, accountID uint, keyID int64) (*NativeKeyImpact, error) {
-	return s.nativeAPIKeyImpact(ctx, accountID, keyID, time.Now().UTC().Add(5*time.Minute))
+	return s.nativeAPIKeyImpact(ctx, accountID, keyID, time.Now().UTC().Add(5*time.Minute), "")
+}
+
+// LiveAPIKeyInUse compares a freshly fetched supplier key against every
+// gateway slot, including disabled slots, aliases and both NewAPI spellings.
+// A missing inventory candidate must never be interpreted as proof of non-use.
+func (s *Service) LiveAPIKeyInUse(ctx context.Context, accountID uint, keyID int64, key string) (bool, error) {
+	if !nativedata.FullRelayKey(key) {
+		return false, errors.New("密钥身份无法验证")
+	}
+	view, err := s.nativeAPIKeyImpact(ctx, accountID, keyID, time.Now().UTC(), key)
+	if err != nil {
+		return false, err
+	}
+	if view.UnknownChannels != 0 {
+		return false, errors.New("无法排除未知渠道的密钥引用")
+	}
+	return len(view.Channels) > 0, nil
 }
 
 func (s *Service) ValidateNativeAPIKeyImpact(ctx context.Context, accountID uint, keyID int64, confirmation NativeKeyImpactConfirmation) error {
@@ -50,7 +68,7 @@ func (s *Service) ValidateNativeAPIKeyImpact(ctx context.Context, accountID uint
 	if len(confirmation.ExpectedVersion) != 64 || !confirmation.ExpiresAt.After(now) || confirmation.ExpiresAt.After(now.Add(5*time.Minute)) {
 		return errors.New("密钥影响确认已过期，请重新检查")
 	}
-	current, err := s.nativeAPIKeyImpact(ctx, accountID, keyID, confirmation.ExpiresAt)
+	current, err := s.nativeAPIKeyImpact(ctx, accountID, keyID, confirmation.ExpiresAt, "")
 	if err != nil {
 		return err
 	}
@@ -60,7 +78,7 @@ func (s *Service) ValidateNativeAPIKeyImpact(ctx context.Context, accountID uint
 	return nil
 }
 
-func (s *Service) nativeAPIKeyImpact(ctx context.Context, accountID uint, keyID int64, expires time.Time) (*NativeKeyImpact, error) {
+func (s *Service) nativeAPIKeyImpact(ctx context.Context, accountID uint, keyID int64, expires time.Time, liveKey string) (*NativeKeyImpact, error) {
 	if accountID == 0 || keyID <= 0 || s.nativeKeys == nil {
 		return nil, errors.New("本地密钥影响检查不可用")
 	}
@@ -79,6 +97,15 @@ func (s *Service) nativeAPIKeyImpact(ctx context.Context, accountID uint, keyID 
 		return nil, err
 	}
 	material := s.cipher.NativeFingerprintKey()
+	live := map[string]bool{}
+	if liveKey != "" {
+		live[nativedata.Fingerprint(material, liveKey)] = true
+		if account.Type == storage.ChannelTypeNewAPI {
+			bare := strings.TrimPrefix(liveKey, "sk-")
+			live[nativedata.Fingerprint(material, bare)] = true
+			live[nativedata.Fingerprint(material, "sk-"+bare)] = true
+		}
+	}
 	epoch := nativedata.FingerprintEpoch(material)
 	inventory, err := s.nativeKeys.Find(ctx, accountID, keyID, epoch)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -133,11 +160,14 @@ func (s *Service) nativeAPIKeyImpact(ctx context.Context, accountID uint, keyID 
 				}
 				row := byID[match.ChannelID]
 				unknown := match.Reason != "" && match.Reason != "duplicate_key"
+				if liveKey != "" && len(match.Keys) == 0 {
+					unknown = true
+				}
 				for _, key := range match.Keys {
-					if key.Fingerprint == "" {
+					if key.Fingerprint == "" || (liveKey != "" && len(key.Fingerprint) != 64) {
 						unknown = true
 					}
-					if len(candidates) == 1 && key.Fingerprint == candidates[0].Fingerprint && key.CandidateID == candidates[0].ID {
+					if live[key.Fingerprint] || (len(candidates) == 1 && key.Fingerprint == candidates[0].Fingerprint && key.CandidateID == candidates[0].ID) {
 						row.KeySlots++
 						if key.Active {
 							row.ActiveSlots++

@@ -25,6 +25,7 @@ const (
 	ScopeChannelsOperate          = "channels:operate"
 	ScopeChannelsCredentialsRead  = "channels:credentials:read"
 	ScopeChannelsCredentialsWrite = "channels:credentials:write"
+	ScopeChannelsKeysManage       = "channels:keys:manage"
 	ScopeDownstreamRead           = "downstream:read"
 	ScopeDownstreamManage         = "downstream:manage"
 	ScopeBindingsManage           = "bindings:manage"
@@ -58,7 +59,8 @@ var supportedScopes = []ScopeDefinition{
 	{Scope: ScopeChannelsManage, Name: "渠道管理", Description: "创建、修改、删除和启停渠道"},
 	{Scope: ScopeChannelsOperate, Name: "渠道操作", Description: "执行登录测试、同步、刷新、兑换、充值和订阅"},
 	{Scope: ScopeChannelsCredentialsRead, Name: "渠道凭据只读", Description: "读取渠道 API Key 元数据"},
-	{Scope: ScopeChannelsCredentialsWrite, Name: "渠道凭据管理", Description: "创建、修改、删除或一次性揭示渠道 API Key"},
+	{Scope: ScopeChannelsCredentialsWrite, Name: "渠道凭据明文", Description: "配合密钥管理权限一次性揭示明文"},
+	{Scope: ScopeChannelsKeysManage, Name: "上游密钥管理", Description: "预览及确认创建、修改、轮换和删除所有上游账号的密钥，不含明文返回"},
 	{Scope: ScopeDownstreamRead, Name: "下游只读", Description: "读取下游实例和渠道绑定信息"},
 	{Scope: ScopeDownstreamManage, Name: "下游管理", Description: "修改或删除下游配置"},
 	{Scope: ScopeBindingsManage, Name: "绑定管理", Description: "创建、修改和删除上下游渠道绑定"},
