@@ -74,17 +74,17 @@ func (counts *V2AdviceScope) classify(enabled int, ratio float64, configured boo
 }
 
 type V2GroupAdvice struct {
-	Group          string      `json:"group"`
-	CostOnlyChannels []int64   `json:"cost_only_channels,omitempty"`
-	LiveV2         bool        `json:"live_v2,omitempty"`
-	Kind           string      `json:"decision_kind"`
-	Reason         string      `json:"reason_code,omitempty"`
-	Explanation    string      `json:"blocked_reason,omitempty"`
-	CurrentRatio   *float64    `json:"current_ratio,omitempty"`
-	CurrentMargin  *float64    `json:"current_margin,omitempty"`
-	CurrentPrimary []int64     `json:"current_primary,omitempty"`
-	ModelCheck     bool        `json:"model_check"`
-	Proposal       *V2Proposal `json:"proposal,omitempty"`
+	Group            string      `json:"group"`
+	CostOnlyChannels []int64     `json:"cost_only_channels,omitempty"`
+	LiveV2           bool        `json:"live_v2,omitempty"`
+	Kind             string      `json:"decision_kind"`
+	Reason           string      `json:"reason_code,omitempty"`
+	Explanation      string      `json:"blocked_reason,omitempty"`
+	CurrentRatio     *float64    `json:"current_ratio,omitempty"`
+	CurrentMargin    *float64    `json:"current_margin,omitempty"`
+	CurrentPrimary   []int64     `json:"current_primary,omitempty"`
+	ModelCheck       bool        `json:"model_check"`
+	Proposal         *V2Proposal `json:"proposal,omitempty"`
 }
 
 type V2Proposal struct {
