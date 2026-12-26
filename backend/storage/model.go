@@ -353,6 +353,11 @@ type MarginFact struct {
 	CreatedAt             time.Time     `json:"created_at"`
 
 	AuditQuote *MarginAuditQuote `gorm:"type:text;serializer:json" json:"-"`
+
+	// Replacement hints only. An unreadable bill must not erase an earlier
+	// receipt, but a mature review can positively contradict that receipt.
+	CostEvidenceContradicted bool `gorm:"-" json:"-"`
+	CostReviewRequests       int  `gorm:"-" json:"-"`
 }
 
 func (MarginFact) TableName() string { return "margin_facts" }

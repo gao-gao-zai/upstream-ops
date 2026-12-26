@@ -392,10 +392,13 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 			requests.checkHourlyQuote(rows, usage.auditCounts[rows[0].BucketStart], recharges[key])
 		}
 		if version := requests.costAccounts[key]; version != "" {
+			// Missing or unstable supplier pages are not counterevidence.
+			// A local ownership conflict is independent of supplier access.
+			contradicted := ambiguous || version == "conflict" || recharges[key].conflict
 			if version != usage.costAccount {
 				outcome = "cost_account_unverified"
 			}
-			outcome = requests.finishCostOnly(rows, usage.auditCounts[rows[0].BucketStart], outcome)
+			outcome = requests.finishCostOnly(rows, usage.auditCounts[rows[0].BucketStart], outcome, contradicted, backfill)
 		}
 		requests.outcomes[outcome]++
 	}
@@ -414,14 +417,19 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 // Legacy readers know neither this quality nor a price estimate for it.
 // Keep the quote private and require one complete, stable key-hour receipt
 // even for media. A media receipt can report payment but never a token rate.
-func (requests *nativeRequests) finishCostOnly(rows []*storage.MarginFact, billed int, outcome string) string {
+func (requests *nativeRequests) finishCostOnly(rows []*storage.MarginFact, billed int, outcome string, contradicted, backfill bool) string {
 	verified := outcome == string(storage.MarginQualityExact) && billed > 0
+	// A complete, pinned, nonempty receipt is comparable. Even if no
+	// receipt is available, a later cross-hour request can invalidate the
+	// local basis. The repository also requires a full review window.
+	comparable := verified
 	basis := requests.quotes[rows[0]].basis
 	count := 0
 	for _, f := range rows {
 		q := requests.quotes[f]
 		count += q.count
-		verified = verified && !q.incomplete && q.basis == basis && basis != "" && q.count > 0 &&
+		contradicted = contradicted || q.incomplete || q.basis != basis || basis == ""
+		verified = verified && !contradicted && q.count > 0 &&
 			f.SettlementStatus == "settled" && f.Cost > 0 && f.Revenue > 0 &&
 			(f.CalculationVersion == storage.NativeNonRatioCalculation || f.AuditQuote != nil)
 	}
@@ -432,6 +440,10 @@ func (requests *nativeRequests) finishCostOnly(rows []*storage.MarginFact, bille
 			f.Quality = storage.MarginQualityCostOnly
 		} else {
 			f.Cost, f.UpstreamQuota, f.Quality, f.AuditQuote = 0, 0, storage.MarginQualityIncomplete, nil
+			if !backfill {
+				f.CostEvidenceContradicted = contradicted || comparable
+				f.CostReviewRequests = count
+			}
 		}
 	}
 	if verified {
