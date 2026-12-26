@@ -798,6 +798,8 @@ export default function StrategyPage() {
   const executions = useStrategyExecutions()
   const [tab, setTab] = useState("plans")
   const [evaluating, setEvaluating] = useState(false)
+  const [invalidatedObservation, setInvalidatedObservation] = useState<string>()
+  const advice = overview.data?.v2_advice
   const [authorizingAutomation, setAuthorizingAutomation] = useState(false)
   const [authorizingPricingAutomation, setAuthorizingPricingAutomation] = useState(false)
   const [routingNeverExpires, setRoutingNeverExpires] = useState(false)
@@ -844,14 +846,19 @@ export default function StrategyPage() {
 
   async function evaluate() {
     setEvaluating(true)
+    // Refetch keeps the previous GET visible, including when a POST fails.
+    // Never present that observation as the result of the new evaluation.
+    setInvalidatedObservation(advice?.observed_at)
     try {
       const plan = await apiFetch<StrategyPlan>("/strategy/evaluate", { method: "POST" })
       toast.success(plan.status === "no_change" ? "评估完成，无需变更" : "推荐计划已生成")
       setSelected(plan)
-      refreshAll()
+      plans.refetch()
+      executions.refetch()
     } catch (error) {
       toast.error((error as Error).message || "评估失败")
     } finally {
+      overview.refetch()
       setEvaluating(false)
     }
   }
@@ -1102,7 +1109,12 @@ export default function StrategyPage() {
         </TabsContent>
         {!nativePartialScope && (
           <TabsContent value="advice" className="mt-3">
-            <StrategyAdvice advice={overview.data?.v2_advice} policy={policy} labels={v2Labels} error={Boolean(overview.error)} />
+            <StrategyAdvice
+              advice={evaluating || advice?.observed_at === invalidatedObservation ? undefined : advice}
+              policy={policy}
+              labels={v2Labels}
+              error={Boolean(overview.error)}
+            />
           </TabsContent>
         )}
         <TabsContent value="executions" className="mt-3">

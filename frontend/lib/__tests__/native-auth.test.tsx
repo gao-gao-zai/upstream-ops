@@ -83,6 +83,36 @@ function renderNativePage(page: React.ReactNode, me: Record<string, unknown> = n
 const realNow = Date.now.bind(Date)
 let queryCacheEpoch = 0
 
+it('hides the old V2 advice while evaluating and after a failed evaluation', async () => {
+  setNativeAuth(true)
+  let finish!: (res: Response) => void
+  const pending = new Promise<Response>((resolve) => { finish = resolve })
+  const advice = {
+    status: 'ready', policy_version: 37, observed_at: new Date().toISOString(),
+    valid_until: new Date(Date.now() + 60000).toISOString(),
+    groups: [{ group: 'old-route', decision_kind: 'blocked', blocked_reason: '缺少合同' }],
+  }
+  let reads = 0
+  vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+    const path = String(input)
+    if (path.endsWith('/strategy/evaluate')) return pending
+    if (path.endsWith('/strategy/overview')) {
+      reads++
+      return response(200, { data: { policy: { version: 37, enabled: true, mode: 'execute' }, v2_advice: advice } })
+    }
+    return response(200, { data: [] })
+  })
+  renderNativePage(<StrategyPage />)
+  fireEvent.mouseDown(await screen.findByRole('tab', { name: 'V2 建议' }), { button: 0, ctrlKey: false })
+  expect(await screen.findByText('old-route')).toBeVisible()
+  const before = reads
+  fireEvent.click(screen.getByRole('button', { name: '立即评估' }))
+  expect(screen.queryByText('old-route')).toBeNull()
+  await act(async () => { finish(response(502, { error: '评估失败' })) })
+  await waitFor(() => expect(reads).toBeGreaterThan(before))
+  expect(screen.queryByText('old-route')).toBeNull()
+})
+
 it('shows only currently configured groups in the strategy matrix and policy choices while retaining free groups', async () => {
   setNativeAuth(true)
   const policy = {
