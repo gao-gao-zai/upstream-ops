@@ -147,7 +147,9 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 			if completed {
 				return "自动评估结束，未确认路由执行成功"
 			}
-			return ""
+			// Eligibility describes the action, not whether the executor
+			// is enabled. Observe mode also generates eligible actions.
+			return s.automationFailure(*state.OpenedAt)
 		}
 		if d.Blocked || d.Kind == "blocked" || completed {
 			state.PlanID = p.plan.ID
@@ -157,7 +159,17 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 			return "评估完成，没有可执行的故障切换"
 		}
 	}
-	if !s.failedAt.Before(*state.OpenedAt) {
+	if reason := s.automationFailure(*state.OpenedAt); reason != "" {
+		return reason
+	}
+	if !canTrigger {
+		return "分组已故障，暂无可触发切换的渠道健康信号"
+	}
+	return ""
+}
+
+func (s groupStrategy) automationFailure(openedAt time.Time) string {
+	if !s.failedAt.Before(openedAt) {
 		return "健康事件触发的策略评估失败"
 	}
 	if s.policy == nil || !s.policy.Enabled || s.policy.Mode != "execute" || !s.policy.AutoHealthFailover {
@@ -165,9 +177,6 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 	}
 	if !slices.Contains(s.policy.EventTriggers, "channel_health_changed") {
 		return "未启用渠道健康事件触发"
-	}
-	if !canTrigger {
-		return "分组已故障，暂无可触发切换的渠道健康信号"
 	}
 	return ""
 }

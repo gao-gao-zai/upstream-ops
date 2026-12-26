@@ -74,16 +74,16 @@ func groupEvidence(targets []storage.HealthTarget, snapshots []storage.HealthSna
 			// Disabled monitoring cannot establish that all routes are broken.
 			groups[key].members++
 		}
-		if t.Enabled {
-			byID[t.ID] = t
-		}
+		// Passive logs include every live route. A successful retry on an
+		// unmonitored route still completes the same business request.
+		byID[t.ID] = t
 	}
 	for _, row := range rows {
 		t, ok := byID[row.TargetID]
 		if !ok || !healthRelevantObservation(row, t.EffectiveThresholds) {
 			continue
 		}
-		if row.Source == "upstream" && row.MatchConfidence == "active_probe" {
+		if t.Enabled && row.Source == "upstream" && row.MatchConfidence == "active_probe" {
 			if t.ProbePlanID != nil && (row.ProbePlanID == nil || *row.ProbePlanID != *t.ProbePlanID) {
 				continue
 			}
@@ -108,12 +108,15 @@ func groupEvidence(targets []storage.HealthTarget, snapshots []storage.HealthSna
 		}
 		// Passive ingestion commits observations immediately before snapshots.
 		// Give the snapshot writer a tick to publish a possible health trigger.
-		if states[t.ID].EvaluatedAt.Before(row.CollectedAt) && now.Sub(row.CollectedAt) < 10*time.Second {
+		if t.Enabled && states[t.ID].EvaluatedAt.Before(row.CollectedAt) && now.Sub(row.CollectedAt) < 10*time.Second {
 			g.AwaitingSnapshot = true
 		}
 		g.Requests = append(g.Requests, row)
 	}
 	for _, t := range byID {
+		if !t.Enabled {
+			continue
+		}
 		s := states[t.ID]
 		fresh := now.Add(-time.Duration(t.EffectiveThresholds.Unknown.StaleAfterSeconds) * time.Second)
 		if s.ObservedAt == nil || s.ObservedAt.Before(fresh) || s.ObservedAt.After(now) || s.PendingState != "" {
