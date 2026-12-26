@@ -123,6 +123,81 @@ func TestNativeCostOnlyBillsRemainSeparateFromOrdinaryHours(t *testing.T) {
 	}
 }
 
+func TestNativeCostOnlyReviewRetractsDisprovedReceipts(t *testing.T) {
+	for _, scenario := range []string{"extra_charge", "late_request", "cross_hour", "mixed_owner"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newSettlementSnapshot(t, true)
+			account, err := f.svc.channels.FindByID(2)
+			require.NoError(t, err)
+			start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+			end := start.Add(time.Hour)
+			review := end.Add(storage.MarginAuditLag)
+			for i := range f.down.logs {
+				entry := &f.down.logs[i]
+				entry.CreatedAt, entry.NativeAuditBasis = start, "terms"
+				entry.NativeCostAccountVersion = storage.NativeAccountVersion(account)
+			}
+			bill := &connector.MarginUsageResult{AuditReady: true, QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{
+				{CreatedAt: start, Quota: 30}, {CreatedAt: start, Quota: 60},
+			}}
+			f.svc.upstream = &rollingUsage{f.up, func(uint, string, time.Time, time.Time, []int64) (map[int64]*connector.MarginUsageResult, error) {
+				return map[int64]*connector.MarginUsageResult{20: bill}, nil
+			}}
+			check := func(through time.Time, valid bool, revenue float64) {
+				t.Helper()
+				require.NoError(t, f.svc.settle(t.Context(), start, end, false, through))
+				rows, err := f.svc.repo.ListFacts(1, start, end)
+				require.NoError(t, err)
+				require.Len(t, rows, 2)
+				require.Equal(t, revenue, rows[0].Revenue+rows[1].Revenue)
+				require.Nil(t, storage.AggregateMargins(rows).Cost)
+				for _, row := range rows {
+					require.False(t, row.CanCalibrateRate())
+					require.Zero(t, row.ExpectedCost)
+					require.Zero(t, row.ExpectedRevenue)
+					if valid {
+						require.Equal(t, storage.MarginQualityCostOnly, row.Quality)
+						require.NotNil(t, row.AuditQuote)
+						require.Positive(t, row.Cost)
+					} else {
+						require.Equal(t, storage.MarginQualityIncomplete, row.Quality)
+						require.Nil(t, row.AuditQuote)
+						require.Zero(t, row.Cost)
+						require.Zero(t, row.UpstreamQuota)
+					}
+				}
+			}
+			check(review, true, 4)
+			check(review.Add(-time.Second), true, 4)
+			bill.AuditReady = false
+			check(review, true, 4)
+			bill.AuditReady = true
+			revenue := 4.0
+			switch scenario {
+			case "extra_charge":
+				bill.Records = append(bill.Records, connector.MarginUsageRecord{CreatedAt: start, Quota: 15})
+			case "late_request":
+				f.down.logs = append(f.down.logs, f.down.logs[0])
+				bill.AuditReady = false
+				revenue++
+			case "cross_hour":
+				f.down.logs[0].NativeAuditBasis = ""
+				bill.AuditReady = false // local proof alone invalidates the old quote
+			case "mixed_owner":
+				f.down.logs[0].NativeCostAccountVersion = ""
+			}
+			check(review, false, revenue)
+			bill.AuditReady = false
+			check(review, false, revenue)
+			if scenario == "late_request" {
+				bill.AuditReady = true
+				bill.Records = append(bill.Records, connector.MarginUsageRecord{CreatedAt: start, Quota: 15})
+				check(review, true, revenue)
+			}
+		})
+	}
+}
+
 func TestHourlyReviewIsolatedAndIdempotent(t *testing.T) {
 	f := newSettlementSnapshot(t, true)
 	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)

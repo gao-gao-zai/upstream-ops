@@ -280,6 +280,8 @@ func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough t
 		remaining               int
 		oldCost, newCost        float64
 		changed, keep, complete bool
+		revokeCostOnly          bool
+		reviewRequests          int
 	}
 	incoming := make(map[dimension]*MarginFact, len(next))
 	revisions := map[billHour]*revision{}
@@ -292,11 +294,16 @@ func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough t
 		r := revisions[d.bill]
 		r.remaining++
 		r.newCost += next[i].Cost
+		if next[i].Quality == MarginQualityIncomplete && next[i].CostReviewRequests > 0 &&
+			next[i].SettlementStatus == "settled" && !readThrough.Before(next[i].BucketEnd.Add(MarginAuditLag)) {
+			r.revokeCostOnly = r.revokeCostOnly || next[i].CostEvidenceContradicted
+			r.reviewRequests = next[i].CostReviewRequests
+		}
 		q := next[i].AuditQuote
 		r.complete = q != nil && q.Requests == q.Charges
 	}
 	keepHour := map[int64]bool{}
-	for _, old := range previous {
+	for i, old := range previous {
 		d := index(old)
 		k := d.bill
 		r := revisions[k]
@@ -316,6 +323,18 @@ func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough t
 			continue
 		}
 		f := incoming[d]
+		if old.Quality == MarginQualityCostOnly && r != nil &&
+			(r.revokeCostOnly || old.AuditQuote != nil && r.reviewRequests > old.AuditQuote.Requests) {
+			// Revoke every allocation, even if an unrelated key forces
+			// retention of the old revenue dimensions for this hour.
+			old.Quality, old.Cost, old.UpstreamQuota, old.AuditQuote = MarginQualityIncomplete, 0, 0, nil
+			old.ExpectedCost, old.ExpectedRevenue = 0, 0
+			previous[i] = old
+			if f == nil || f.DownstreamQuota < old.DownstreamQuota {
+				keepHour[k.hour] = true
+			}
+			continue
+		}
 		if f == nil || f.DownstreamQuota < old.DownstreamQuota {
 			keepHour[k.hour] = true
 			continue

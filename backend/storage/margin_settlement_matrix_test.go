@@ -39,6 +39,38 @@ func TestMarginSettlementDatabaseMatrix(t *testing.T) {
 				require.False(t, rows[0].CanCalibrateRate())
 			})
 
+			t.Run("contradicted_quote_cannot_survive_hour_retention", func(t *testing.T) {
+				hour := time.Now().UTC().Truncate(time.Hour).Add(-6 * time.Hour)
+				until := hour.Add(time.Hour)
+				f := MarginFact{DownstreamID: 78, DownstreamChannelID: 19, BucketStart: hour, BucketEnd: until,
+					UpstreamChannelID: 9, UpstreamKeyID: 10, SettlementStatus: "settled", Revenue: 10, Cost: 3,
+					CalculationVersion: NativeRatioCalculation, Quality: MarginQualityCostOnly,
+					AuditQuote: &MarginAuditQuote{Basis: "cost", Dimensions: 1, Requests: 1, Charges: 1, Expected: 3}}
+				other := f
+				other.UpstreamKeyID, other.Quality, other.AuditQuote = 11, MarginQualityExact, nil
+				require.NoError(t, repo.UpsertFacts([]MarginFact{f, other}))
+				// The absent ordinary key protects the old revenue dimensions.
+				f.Cost, f.Quality, f.AuditQuote = 0, MarginQualityIncomplete, nil
+				f.CostReviewRequests, f.CostEvidenceContradicted = 1, true
+				require.NoError(t, repo.ReplaceNativeFacts(78, hour, until, until.Add(MarginAuditLag), []MarginFact{f}))
+				rows, err := repo.ListFacts(78, hour, until)
+				require.NoError(t, err)
+				require.Len(t, rows, 2)
+				for _, row := range rows {
+					require.Equal(t, 10.0, row.Revenue)
+					require.Nil(t, row.AuditQuote)
+					require.Zero(t, row.CostReviewRequests)
+					require.False(t, row.CostEvidenceContradicted)
+					if row.UpstreamKeyID == 10 {
+						require.Equal(t, MarginQualityIncomplete, row.Quality)
+						require.Zero(t, row.Cost)
+					} else {
+						require.Equal(t, MarginQualityExact, row.Quality)
+						require.Equal(t, 3.0, row.Cost)
+					}
+				}
+			})
+
 			t.Run("private_audit_can_be_cleared", func(t *testing.T) {
 				f := MarginFact{DownstreamID: 5, DownstreamChannelID: 42, BucketStart: start, BucketEnd: start.Add(time.Hour),
 					CalculationVersion: NativeRatioCalculation, AuditQuote: &MarginAuditQuote{Basis: "sample", Dimensions: 1, Requests: 3, Charges: 4, Expected: .03}}
