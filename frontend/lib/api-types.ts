@@ -709,6 +709,7 @@ export interface HealthDedicatedProbePlanResult {
 }
 
 export interface HealthProbeKey {
+  last_demand_at?: string
   id: number
   operation_id?: string | null
   upstream_channel_id: number
@@ -757,6 +758,8 @@ export interface HealthTarget {
   effective_thresholds: HealthThresholdPolicy
   strategy_healthy_states: HealthState[]
   probe_plan_id?: number | null
+  demand_probe_plan_id?: number | null
+  demand_probe_group?: string
   auto_backfill_enabled: boolean
   backfill_model: string
   backfill_api_format: HealthBackfillAPIFormat | ""
@@ -774,6 +777,7 @@ export interface HealthTarget {
 }
 
 export interface HealthSettings {
+  demand_probe_available?: boolean
   defaults: {
     id: number
     backfill_delay_seconds: number

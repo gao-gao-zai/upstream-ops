@@ -1099,6 +1099,7 @@ function SettingsForm({
           ? {
               ...target,
               probe_plan_id: probePlanID,
+              demand_probe_group: probePlanID ? target.demand_probe_group : '',
               auto_backfill_enabled: false,
             }
           : target
@@ -1561,7 +1562,7 @@ function SettingsForm({
       setDraft((items) =>
         items.map((target) =>
           target.probe_plan_id === plan.id
-            ? { ...target, probe_plan_id: null, auto_backfill_enabled: false }
+            ? { ...target, probe_plan_id: null, demand_probe_group: '', auto_backfill_enabled: false }
             : target
         )
       )
@@ -1858,11 +1859,23 @@ function SettingsForm({
                             } else if (target.probe_plan_id) {
                               planLabel = `#${target.probe_plan_id}`
                             }
+                            const saved = settings.targets.find(
+                              (item) => item.id === target.id
+                            )
                             const assignmentChanged =
-                              (settings.targets.find(
-                                (item) => item.id === target.id
-                              )?.probe_plan_id ?? null) !==
-                              (target.probe_plan_id ?? null)
+                              (saved?.demand_probe_plan_id ?? saved?.probe_plan_id ?? null) !==
+                                (target.probe_plan_id ?? null) ||
+                              (saved?.demand_probe_group || '') !== (target.demand_probe_group || '')
+                            const demandKey = plan && probeKeys.find(
+                              (key) => key.probe_plan_id === plan.id
+                            )
+                            const demandReady = plan?.enabled && plan.probe_only &&
+                              plan.upstream_channel_id === target.upstream_channel_id &&
+                              (plan.max_output_tokens ?? 64) <= 64 &&
+                              demandKey?.source === 'system' && demandKey.state === 'in_use' &&
+                              demandKey.budget > 0 && demandKey.group_name === target.upstream_group &&
+                              target.downstream_groups.length === 1 &&
+                              !draft.some((other) => other.id !== target.id && other.probe_plan_id === plan.id)
                             return (
                               <div
                                 key={target.id}
@@ -1970,6 +1983,29 @@ function SettingsForm({
                                       </SelectGroup>
                                     </SelectContent>
                                   </Select>
+                                  {(settings.demand_probe_available && plan) || target.demand_probe_group ? (
+                                    <div className='space-y-1 text-xs'>
+                                      <Label className='flex items-center gap-2 text-xs'>
+                                        <Switch
+                                          aria-label={`${target.name} 仅按需补测`}
+                                          disabled={!canManage || (!demandReady && !target.demand_probe_group)}
+                                          checked={!!target.demand_probe_group}
+                                          onCheckedChange={(checked) => update(target.id, {
+                                            demand_probe_group: checked ? target.downstream_groups[0] : '',
+                                          })}
+                                        />
+                                        仅按需补测
+                                      </Label>
+                                      <p className='text-muted-foreground break-words'>
+                                        {target.demand_probe_group
+                                          ? `${target.demand_probe_group} · 原生模式下，近 5 分钟其他独立线路有同模型成功请求才补缺。每把 Key 至少间隔 4 分钟。关闭此开关将恢复常规探测。`
+                                          : '当前为常规探测。按需模式限单一分组、独享同账号同组的系统限额专用计划，输出上限 64 Token。'}
+                                      </p>
+                                      {target.demand_probe_group && demandKey?.last_demand_at ? (
+                                        <p>上次按需预留 {new Date(demandKey.last_demand_at).toLocaleString()}</p>
+                                      ) : null}
+                                    </div>
+                                  ) : null}
                                   {plan || assignmentChanged ? (
                                     <div
                                       aria-live='polite'

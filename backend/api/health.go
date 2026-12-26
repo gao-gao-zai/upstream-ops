@@ -40,6 +40,8 @@ type healthSettingsChannelInput struct {
 	ThresholdOverrides    *storage.HealthThresholdPolicy `json:"threshold_overrides"`
 	StrategyHealthyStates []storage.HealthState          `json:"strategy_healthy_states"`
 	ProbePlanID           *uint                          `json:"probe_plan_id"`
+	DemandProbePlanID     *uint                          `json:"demand_probe_plan_id"`
+	DemandProbeGroup      *string                        `json:"demand_probe_group"`
 	AutoBackfillEnabled   bool                           `json:"auto_backfill_enabled"`
 	BackfillModel         string                         `json:"backfill_model"`
 	BackfillAPIFormat     string                         `json:"backfill_api_format"`
@@ -269,6 +271,9 @@ func buildHealthSettingsUpdates(input *healthSettingsInput, targets []storage.He
 		if err := validateHealthBackfill(target, channel); err != nil {
 			return nil, err
 		}
+		if err := storage.ValidateDemandAssignment(target, channel.DemandProbePlanID, channel.DemandProbeGroup, channel.ProbePlanID != nil || channel.AutoBackfillEnabled); err != nil {
+			return nil, err
+		}
 		strategyHealthyStates, err := storage.NormalizeStrategyHealthyStates(channel.StrategyHealthyStates)
 		if err != nil {
 			return nil, fmt.Errorf("渠道 %s: %w", target.Name, err)
@@ -278,6 +283,8 @@ func buildHealthSettingsUpdates(input *healthSettingsInput, targets []storage.He
 			ThresholdOverrides:    thresholdOverrides,
 			StrategyHealthyStates: strategyHealthyStates,
 			ProbePlanID:           channel.ProbePlanID,
+			DemandProbePlanID:     channel.DemandProbePlanID,
+			DemandProbeGroup:      channel.DemandProbeGroup,
 			AutoBackfillEnabled:   channel.AutoBackfillEnabled,
 			BackfillModel:         strings.TrimSpace(channel.BackfillModel),
 			BackfillAPIFormat:     strings.TrimSpace(channel.BackfillAPIFormat),
@@ -1191,6 +1198,10 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 			return
 		}
 		result, err := d.HealthSvc.PreviewSettings(input.Defaults, updates)
+		if errors.Is(err, storage.ErrDemandAssignment) {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)
 			return
@@ -1219,6 +1230,9 @@ func registerHealth(g *gin.RouterGroup, d *Deps) {
 		}
 		if err := d.HealthSvc.UpdateSettings(input.Defaults, updates); err != nil {
 			status := http.StatusInternalServerError
+			if errors.Is(err, storage.ErrDemandAssignment) {
+				status = http.StatusBadRequest
+			}
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				status = http.StatusNotFound
 			}

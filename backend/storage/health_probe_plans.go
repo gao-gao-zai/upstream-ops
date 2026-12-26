@@ -187,9 +187,11 @@ func (r *Health) DeleteProbePlan(id uint) error {
 			return err
 		}
 		if err := tx.Model(&HealthTarget{}).
-			Where("probe_plan_id = ?", id).
+			Where("probe_plan_id = ? OR demand_probe_plan_id = ?", id, id).
 			Updates(map[string]any{
 				"probe_plan_id":         nil,
+				"demand_probe_plan_id":  nil,
+				"demand_probe_group":    "",
 				"auto_backfill_enabled": false,
 			}).Error; err != nil {
 			return err

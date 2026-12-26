@@ -84,7 +84,11 @@ func groupEvidence(targets []storage.HealthTarget, snapshots []storage.HealthSna
 			continue
 		}
 		if t.Enabled && row.Source == "upstream" && row.MatchConfidence == "active_probe" {
-			if t.ProbePlanID != nil && (row.ProbePlanID == nil || *row.ProbePlanID != *t.ProbePlanID) {
+			planID := t.ProbePlanID
+			if planID == nil {
+				planID = t.DemandProbePlanID
+			}
+			if planID != nil && (row.ProbePlanID == nil || *row.ProbePlanID != *planID) {
 				continue
 			}
 			if healthEvidenceTime(row).After(healthEvidenceTime(probes[t.ID])) {

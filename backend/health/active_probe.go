@@ -29,7 +29,10 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 	if err != nil || len(dueTargets) == 0 {
 		return err
 	}
+	return s.dispatchProbes(ctx, dueTargets, settings)
+}
 
+func (s *Service) dispatchProbes(ctx context.Context, dueTargets []storage.HealthTarget, settings storage.HealthSettings) error {
 	// A persistence error stops dispatch and further refreshes. Drain the
 	// completed attempts so other groups do not lose their usage records.
 	dispatchCtx, cancel := context.WithCancel(ctx)
@@ -49,6 +52,12 @@ func (s *Service) backfillStaleTargets(ctx context.Context, targets []storage.He
 		}
 		if len(outcome.probes) == 0 {
 			continue
+		}
+		if target := outcome.targets[0]; target.DemandProbePlanID != nil && !outcome.interrupted {
+			// A revoked assignment may still have incurred a charge while the
+			// supplier was responding. Preserve usage without a health verdict.
+			ok, err := s.repo.WithContext(ctx).DemandProbeUsable(target.UpstreamChannelID, target.UpstreamKeyID, probeKey(target).request, s.now())
+			outcome.interrupted = err != nil || !ok
 		}
 		rows := s.probeObservations(outcome)
 		if _, err := s.repo.UpsertObservations(rows); err != nil {
@@ -123,6 +132,9 @@ func (s *Service) applyProbePlans(targets []storage.HealthTarget) ([]storage.Hea
 	}
 	out := make([]storage.HealthTarget, 0, len(targets))
 	for _, target := range targets {
+		if target.DemandProbePlanID != nil || target.DemandProbeGroup != "" {
+			continue
+		}
 		if target.ProbePlanID == nil {
 			out = append(out, target)
 			continue
@@ -315,7 +327,7 @@ func (s *Service) probeAttempts(ctx context.Context, target storage.HealthTarget
 			result.ErrorMessage = connector.SanitizeHealthProbeError(err.Error())
 		}
 		attempts = append(attempts, backfillProbeAttempt{requestID: requestID, result: result})
-		if err != nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
+		if request.SingleAttempt || err != nil || result.Success || !retryableProbeFailure(result) || attempt == probeMaxAttempts-1 {
 			return attempts, err
 		}
 		if onRetry != nil {

@@ -472,6 +472,7 @@ type HealthProbeKey struct {
 	Budget            float64    `gorm:"not null" json:"budget"`
 	QuotaPerUnit      float64    `gorm:"not null" json:"quota_per_unit"`
 	ProbePlanID       *uint      `gorm:"index" json:"probe_plan_id,omitempty"`
+	LastDemandAt      *time.Time `json:"last_demand_at,omitempty"`
 	ReleasedAt        *time.Time `json:"released_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
@@ -521,6 +522,9 @@ type HealthTarget struct {
 	StrategyHealthyStatesJSON    string                 `gorm:"type:text;not null" json:"-"`
 	StrategyHealthyStates        []HealthState          `gorm:"-" json:"strategy_healthy_states"`
 	ProbePlanID                  *uint                  `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
+	// Keep opt-in assignments invisible to older continuous-probe workers.
+	DemandProbePlanID            *uint                  `gorm:"default:null;index" json:"demand_probe_plan_id,omitempty"`
+	DemandProbeGroup             string                 `gorm:"size:256;not null;default:''" json:"demand_probe_group,omitempty"`
 	AutoBackfillEnabled          bool                   `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
 	BackfillModel                string                 `gorm:"size:256;not null;default:''" json:"backfill_model"`
 	BackfillAPIFormat            string                 `gorm:"size:32;not null;default:''" json:"backfill_api_format"`

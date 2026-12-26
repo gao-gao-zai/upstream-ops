@@ -481,6 +481,10 @@ func ValidHealthProbeAPIFormat(value string) bool {
 }
 
 type HealthProbeRequest struct {
+	SingleAttempt   bool // No scheduler retry, redirect replay or auth retry.
+	DemandTargetID  uint
+	DemandPlanID    uint
+	DemandGroup     string
 	MaxOutputTokens int
 	ReasoningEffort string
 	Model           string

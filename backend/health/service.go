@@ -93,25 +93,34 @@ func (s *Service) publish(ctx context.Context, event eventbus.Event) {
 	}
 }
 
+func (s *Service) nativeDataEnabled() bool {
+	source, ok := s.downstream.(interface{ NativeDataEnabled() bool })
+	return ok && source.NativeDataEnabled()
+}
+
 func (s *Service) SyncTargets(ctx context.Context) error {
+	_, err := s.syncTargets(ctx)
+	return err
+}
+
+// Only the live collection that read this inventory may use it for demand
+// probes. The persisted target intentionally lacks native ownership proofs.
+func (s *Service) syncTargets(ctx context.Context) ([]downstream.RemoteChannel, error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	item, err := s.downstream.Get()
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	channels, err := s.downstream.ListChannels(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	now := s.now()
-	native := false
-	if source, ok := s.downstream.(interface{ NativeDataEnabled() bool }); ok {
-		native = source.NativeDataEnabled()
-	}
+	native := s.nativeDataEnabled()
 	targets := make([]storage.HealthTarget, 0, len(channels))
 	for _, channel := range channels {
 		groups := channel.Groups
@@ -133,7 +142,10 @@ func (s *Service) SyncTargets(ctx context.Context) error {
 		}
 		targets = append(targets, target)
 	}
-	return s.repo.SyncTargets(item.ID, targets, now)
+	if !native {
+		channels = nil
+	}
+	return channels, s.repo.SyncTargets(item.ID, targets, now)
 }
 
 func classifyError(status int, message string) string {
