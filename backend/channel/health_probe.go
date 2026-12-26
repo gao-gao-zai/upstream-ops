@@ -17,6 +17,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/egress"
+	"github.com/bejix/upstream-ops/backend/storage"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -44,8 +45,10 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 	lifecycle := s.Channels.ProbeKeyLifecycle().WithContext(ctx)
 	var usable bool
 	var lifecycleErr error
+	var demandKey *storage.HealthProbeKey
 	if request.SingleAttempt {
-		usable, lifecycleErr = lifecycle.DemandProbeUsable(channelID, keyID, request, time.Now())
+		demandKey, lifecycleErr = lifecycle.DemandProbeCredential(channelID, keyID, request, time.Now())
+		usable = demandKey != nil
 	} else {
 		usable, lifecycleErr = lifecycle.ProbeKeyUsable(channelID, keyID)
 	}
@@ -56,10 +59,11 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 	if err != nil {
 		return nil, fmt.Errorf("%w: 上游账号不可用", connector.ErrHealthProbeUnavailable)
 	}
-	if metadata := s.NativeAPIKeyMetadata(channel, keyID); metadata != nil {
-		if request.SingleAttempt && (metadata.UnlimitedQuota || metadata.Quota <= 0 || metadata.CrossGroupRetry) {
-			return nil, fmt.Errorf("%w: 专用密钥额度或分组策略不符合按需补测要求", connector.ErrHealthProbeUnavailable)
+	if request.SingleAttempt {
+		if !s.demandCredentialMatches(channel, demandKey) {
+			return nil, fmt.Errorf("%w: 专用密钥状态、分组或额度缺少有效证明", connector.ErrHealthProbeUnavailable)
 		}
+	} else if metadata := s.NativeAPIKeyMetadata(channel, keyID); metadata != nil {
 		if (metadata.ExpiredTime > 0 && metadata.ExpiredTime <= time.Now().Unix()) || (metadata.ExpiresAt != nil && !metadata.ExpiresAt.After(time.Now())) {
 			return nil, fmt.Errorf("%w: 探测密钥已过期", connector.ErrHealthProbeUnavailable)
 		}
@@ -78,7 +82,12 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 	}
 	if request.SingleAttempt {
 		// Revealing an uncached key may have waited on a supplier session.
-		if ok, err := lifecycle.DemandProbeUsable(channelID, keyID, request, time.Now()); err != nil || !ok {
+		current, err := lifecycle.DemandProbeCredential(channelID, keyID, request, time.Now())
+		if err != nil || current == nil || current.ID != demandKey.ID {
+			return nil, connector.ErrHealthProbeUnavailable
+		}
+		fresh, err := s.Channels.FindByID(channelID)
+		if err != nil || storage.NativeAccountVersion(fresh) != storage.NativeAccountVersion(channel) || !s.demandCredentialMatches(fresh, current) {
 			return nil, connector.ErrHealthProbeUnavailable
 		}
 	}
@@ -189,7 +198,10 @@ func runHealthProbe(
 		return result, nil
 	}
 
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+	stream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if request.SingleAttempt {
+		err = consumeDemandProbe(resp.Body, stream, request.APIFormat, startedAt, result, apiKey)
+	} else if stream {
 		err = consumeHealthProbeStream(resp.Body, request.APIFormat, startedAt, result, apiKey)
 	} else {
 		var data []byte
@@ -399,6 +411,10 @@ func consumeHealthProbeEvent(data []byte, format string, startedAt time.Time, re
 	if json.Unmarshal(data, &event) != nil {
 		return
 	}
+	consumeHealthProbeObject(event, format, startedAt, result, secrets...)
+}
+
+func consumeHealthProbeObject(event map[string]any, format string, startedAt time.Time, result *connector.HealthProbeResult, secrets ...string) {
 	if message := nestedString(event, "error", "message"); message != "" {
 		result.ErrorMessage = connector.SanitizeHealthProbeError(message, secrets...)
 	}

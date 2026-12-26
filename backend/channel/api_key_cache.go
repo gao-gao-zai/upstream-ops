@@ -233,6 +233,7 @@ func (s *Service) InvalidateAPIKey(channelID uint, keyID int64) error {
 	}
 	s.apiKeyCache.Delete(cacheID)
 	s.nativeKeyMetadata.Delete(cacheID)
+	s.demandKeyMetadata.Delete(cacheID)
 	s.nativeKeyMu.Unlock()
 	lock.Unlock()
 	return err
@@ -255,6 +256,12 @@ func (s *Service) InvalidateAPIKeyCache(channelID uint) {
 	s.nativeKeyMetadata.Range(func(rawID, _ any) bool {
 		if cacheID, ok := rawID.(apiKeyCacheID); ok && cacheID.ChannelID == channelID {
 			s.nativeKeyMetadata.Delete(cacheID)
+		}
+		return true
+	})
+	s.demandKeyMetadata.Range(func(rawID, _ any) bool {
+		if cacheID, ok := rawID.(apiKeyCacheID); ok && cacheID.ChannelID == channelID {
+			s.demandKeyMetadata.Delete(cacheID)
 		}
 		return true
 	})

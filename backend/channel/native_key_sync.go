@@ -100,6 +100,7 @@ func (s *Service) syncNativeAccountKeys(ctx context.Context, account *storage.Ch
 		return err
 	}
 	seen := map[int64]bool{}
+	demandKeys := s.demandKeyIDs(ctx, c)
 	for page := 1; page <= 5; page++ {
 		result, err := conn.ListAPIKeys(ctx, resolved, session, connector.APIKeyQuery{Page: page, PageSize: 100})
 		if err != nil {
@@ -114,6 +115,9 @@ func (s *Service) syncNativeAccountKeys(ctx context.Context, account *storage.Ch
 				continue
 			}
 			seen[metadata.ID] = true
+			if demandKeys[metadata.ID] {
+				s.cacheDemandMetadata(c, metadata.ID, *metadata)
+			}
 			wanted := endpointKeys
 			if len(boundKeys[metadata.ID]) > 0 {
 				wanted = make(map[string]bool, len(endpointKeys)+len(boundKeys[metadata.ID]))
@@ -194,6 +198,11 @@ func (s *Service) syncNativeAccountKeys(ctx context.Context, account *storage.Ch
 			complete = complete || page >= result.Pages
 		}
 		if complete {
+			for id := range demandKeys {
+				if !seen[id] {
+					s.cacheDemandMetadata(c, id, connector.APIKey{})
+				}
+			}
 			// A completed list is also evidence of deletion. Partial/failed
 			// lists must never revoke keys that may be on an unfetched page.
 			inventory, err := s.NativeKeys.Candidates(ctx, nativedata.FingerprintEpoch(material))

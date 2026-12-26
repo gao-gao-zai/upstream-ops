@@ -26,6 +26,7 @@ func (s *Service) RefreshNativeKeyMetadata(ctx context.Context, account *storage
 		}
 		byID[key.ID] = key
 	}
+	s.refreshDemandMetadata(ctx, account, byID)
 	material := s.Cipher.NativeFingerprintKey()
 	inventory, err := s.NativeKeys.Candidates(ctx, nativedata.FingerprintEpoch(material))
 	if err != nil {
@@ -159,6 +160,7 @@ func (s *Service) nativeMetadataObservation(c *storage.Channel, metadata *connec
 
 func (s *Service) storeNativeMetadata(id apiKeyCacheID, entry *nativeKeyMetadata) {
 	s.nativeKeyMetadata.Store(id, entry)
+	s.demandKeyMetadata.Delete(id)
 	time.AfterFunc(time.Until(entry.ExpiresAt), func() { s.nativeKeyMetadata.CompareAndDelete(id, entry) })
 }
 

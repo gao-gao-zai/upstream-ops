@@ -132,37 +132,58 @@ func (r *Health) ClaimDemandProbe(key HealthProbeKey, target HealthTarget, signa
 // Revalidate the exact assignment under the channel's key-use lock. Ordinary
 // probes permit keys without a lifecycle row; demand probes never do.
 func (r *Health) DemandProbeUsable(accountID uint, keyID int64, req connector.HealthProbeRequest, now time.Time) (bool, error) {
+	k, err := r.DemandProbeCredential(accountID, keyID, req, now)
+	return k != nil, err
+}
+
+// Return the same checked lifecycle record for comparison with the provider's
+// observed group and quota. A changed plan cannot supply either value.
+func (r *Health) DemandProbeCredential(accountID uint, keyID int64, req connector.HealthProbeRequest, now time.Time) (*HealthProbeKey, error) {
 	if req.DemandTargetID == 0 || req.DemandPlanID == 0 || req.DemandGroup == "" || !req.SingleAttempt {
-		return false, nil
+		return nil, nil
 	}
 	var owners []HealthTarget
 	if err := r.db.Where("probe_plan_id = ? OR demand_probe_plan_id = ?", req.DemandPlanID, req.DemandPlanID).Limit(2).Find(&owners).Error; err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(owners) != 1 {
-		return false, nil
+		return nil, nil
 	}
 	t := owners[0]
-	if t.ID != req.DemandTargetID || t.ProbePlanID != nil || t.AutoBackfillEnabled || !t.Enabled || t.RemoteStatus != 1 || t.RetiredAt != nil ||
+	if t.ID != req.DemandTargetID || t.UpstreamKeyID <= 0 || t.ProbePlanID != nil || t.AutoBackfillEnabled || !t.Enabled || t.RemoteStatus != 1 || t.RetiredAt != nil ||
 		t.DemandProbeGroup != req.DemandGroup || !slices.Equal(HealthTargetGroups(t), []string{req.DemandGroup}) {
-		return false, nil
+		return nil, nil
 	}
 	var plan HealthProbePlan
 	if err := r.db.First(&plan, req.DemandPlanID).Error; err != nil {
-		return false, err
+		return nil, err
 	}
 	if plan.UpstreamChannelID != accountID || plan.UpstreamKeyID != keyID || plan.Model != req.Model ||
 		plan.APIFormat != req.APIFormat || plan.MaxOutputTokens != req.MaxOutputTokens || plan.ReasoningEffort != req.ReasoningEffort {
-		return false, nil
+		return nil, nil
 	}
 	var k HealthProbeKey
 	if err := r.db.Where("upstream_channel_id = ? AND upstream_key_id = ?", accountID, keyID).First(&k).Error; err != nil {
-		return false, err
+		return nil, err
 	}
 	if _, ok := DemandProbeKey(t, plan, []HealthProbeKey{k}); !ok || k.LastDemandAt == nil || now.Sub(*k.LastDemandAt) > 2*time.Minute || k.LastDemandAt.After(now) {
-		return false, nil
+		return nil, nil
 	}
-	return r.ProbeKeyAccountMatches(k)
+	if ok, err := r.ProbeKeyAccountMatches(k); err != nil || !ok {
+		return nil, err
+	}
+	return &k, nil
+}
+
+// Only retain provider metadata for currently assigned, system-created keys.
+func (r *Health) DemandProbeKeyIDs(account *Channel) ([]int64, error) {
+	plans := r.db.Model(&HealthTarget{}).Select("demand_probe_plan_id").
+		Where("upstream_channel_id = ? AND demand_probe_plan_id IS NOT NULL AND retired_at IS NULL", account.ID)
+	var ids []int64
+	err := r.db.Model(&HealthProbeKey{}).
+		Where("upstream_channel_id = ? AND account_version = ? AND state = ? AND source = ?", account.ID, ProbeAccountVersion(account), "in_use", "system").
+		Where("probe_plan_id IN (?) AND upstream_key_id > 0", plans).Pluck("upstream_key_id", &ids).Error
+	return ids, err
 }
 
 // A truncated window is insufficient evidence of either quietness or demand.
