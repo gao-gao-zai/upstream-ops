@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/authz"
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -138,6 +140,16 @@ func nativeChannelRecords(ctx context.Context, value downstream.NativeChannelCon
 func nativeVisibleDownstreamChannel(item downstream.RemoteChannel, p *authz.Principal) downstream.RemoteChannel {
 	if p == nil || p.NativeProvider != "newapi" || p.IsSuperAdmin || p.AllChannels {
 		return item
+	}
+	// A visible gateway channel does not confer access to the supplier
+	// inventory. Avoid revealing a hidden match through its status alone.
+	if strings.HasPrefix(item.NativeAssociationStatus, "cost_") {
+		rows := item.NativeCostAssociations
+		if item.NativeAssociationStatus != nativedata.CostOnly || len(rows) != 1 || rows[0].Reason != nativedata.CostOnly ||
+			rows[0].UpstreamChannelID == 0 || !p.CanSeeChannel(rows[0].UpstreamChannelID) {
+			item.NativeAssociationStatus = "restricted"
+		}
+		item.NativeCostAssociations = nil
 	}
 	if item.Binding != nil && !p.CanSeeChannel(item.Binding.UpstreamChannelID) {
 		item.Binding = nil
