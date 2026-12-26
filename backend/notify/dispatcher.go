@@ -108,6 +108,10 @@ func (d *Dispatcher) Send(ctx context.Context, ch *storage.NotificationChannel, 
 // 去抖：balance_low 同渠道在 BalanceLowCooldown 内不重复推送，状态在数据库里持久化。
 // 失败：按 SendMaxAttempts 进行指数退避重试。
 func (d *Dispatcher) Dispatch(ctx context.Context, msg Message) error {
+	// Group delivery uses a per-destination outbox, never the legacy wildcard.
+	if msg.Event == storage.EventGroupFault || msg.Event == storage.EventGroupRecovered {
+		return nil
+	}
 	if !d.shouldDeliverLocally(msg) {
 		return nil
 	}
@@ -135,7 +139,14 @@ func (d *Dispatcher) sendOne(ctx context.Context, ch *storage.NotificationChanne
 		d.logResult(ch.ID, msg, err)
 		return fmt.Errorf("proxy %s: %w", ch.Name, err)
 	}
-	sendErr := d.sendWithRetry(ctx, ch.Name, n, msg)
+	var sendErr error
+	if msg.Event == storage.EventGroupFault || msg.Event == storage.EventGroupRecovered {
+		// Group retries are already persisted per recipient. Never multiply
+		// them by the process-local retry loop.
+		sendErr = n.Send(ctx, msg)
+	} else {
+		sendErr = d.sendWithRetry(ctx, ch.Name, n, msg)
+	}
 	d.logResult(ch.ID, msg, sendErr)
 	if sendErr != nil {
 		return fmt.Errorf("send via %s: %w", ch.Name, sendErr)
@@ -242,6 +253,10 @@ func (d *Dispatcher) logResult(channelID uint, msg Message, sendErr error) {
 	}
 	if sendErr != nil {
 		log.ErrorMessage = sendErr.Error()
+		if msg.Event == storage.EventGroupFault || msg.Event == storage.EventGroupRecovered {
+			// Provider errors can include a complete webhook URL.
+			log.ErrorMessage = "分组通知投递失败，请检查通知渠道配置和网络"
+		}
 	}
 	if err := d.repo.AppendLog(log); err != nil && d.log != nil {
 		d.log.Warn("append notification log", "err", err)

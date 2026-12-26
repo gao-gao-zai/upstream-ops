@@ -90,6 +90,10 @@ interface FormState {
   type: NotificationChannelType
   enabled: boolean
   proxy_enabled: boolean
+  groupEnabled: boolean
+  groupOnly: boolean
+  groupAll: boolean
+  groupNames: string
   cfg: ConfigState
   subs: SubRow[]
 }
@@ -154,6 +158,20 @@ function hasRateEvents(row: SubRow) {
   return row.event_mode === "all" || row.events.some((event) => rateEventSet.has(event))
 }
 
+export function readGroupAlerts(raw?: string) {
+  try {
+    const value = JSON.parse(raw || "{}")
+    return {
+      groupEnabled: value.enabled === true,
+      groupOnly: value.only === true,
+      groupAll: value.all === true,
+      groupNames: Array.isArray(value.groups) ? value.groups.join(", ") : "",
+    }
+  } catch {
+    return { groupEnabled: false, groupOnly: false, groupAll: false, groupNames: "" }
+  }
+}
+
 function initialState(c?: NotificationChannel | null): FormState {
   let subs: SubRow[] = []
   if (c?.subscriptions) {
@@ -184,6 +202,7 @@ function initialState(c?: NotificationChannel | null): FormState {
     type: c?.type ?? "telegram",
     enabled: c?.enabled ?? true,
     proxy_enabled: c?.proxy_enabled ?? false,
+    ...readGroupAlerts(c?.group_alerts),
     cfg: emptyConfig(),
     subs,
   }
@@ -338,11 +357,18 @@ export function NotificationFormDialog({
         }),
       )
 
+      const groups = form.groupNames.split(",").map((name) => name.trim()).filter(Boolean)
+      if (form.groupEnabled && !form.groupAll && groups.length === 0) {
+        throw new Error("请填写 NewAPI 下游分组名，或选择全部下游分组")
+      }
       const body: Record<string, unknown> = {
         name: form.name,
         type: form.type,
         enabled: form.enabled,
         proxy_enabled: form.proxy_enabled,
+        group_alerts: form.groupEnabled
+          ? JSON.stringify({ enabled: true, only: form.groupOnly, all: form.groupAll, groups: form.groupAll ? [] : groups })
+          : "",
         subscriptions,
       }
       if (configJSON) body.config = configJSON
@@ -370,11 +396,11 @@ export function NotificationFormDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "编辑通知渠道" : "新增通知渠道"}</DialogTitle>
           <DialogDescription>
-            订阅留空表示接收所有上游的所有事件（向后兼容）。配置好订阅后只会收到关心的事件。
+            上游渠道订阅和 NewAPI 下游分组通知可分别设置。
           </DialogDescription>
         </DialogHeader>
 
@@ -451,9 +477,38 @@ export function NotificationFormDialog({
           </div>
 
           <div className="space-y-2 rounded-lg border border-border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="notify-group-enabled">下游分组故障通知</Label>
+              <Switch id="notify-group-enabled" checked={form.groupEnabled} disabled={submitting}
+                onCheckedChange={(v) => setForm({ ...form, groupEnabled: v })} />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              按 NewAPI 分组汇总。优先等待自动切换，无法处理、执行失败、仍有故障或验证超时会告警。实际请求确认恢复后通知一次。
+            </p>
+            {form.groupEnabled && (
+              <>
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox disabled={submitting} checked={form.groupAll}
+                    onCheckedChange={(v) => setForm({ ...form, groupAll: v === true })} />
+                  全部下游分组（含后续新增）
+                </label>
+                {!form.groupAll && (
+                  <Input aria-label="NewAPI 下游分组名" value={form.groupNames}
+                    placeholder="精确分组名，多个用英文逗号分隔" disabled={submitting}
+                    onChange={(e) => setForm({ ...form, groupNames: e.target.value })} />
+                )}
+                <label className="flex items-center gap-2 text-sm">
+                  <Checkbox disabled={submitting} checked={form.groupOnly}
+                    onCheckedChange={(v) => setForm({ ...form, groupOnly: v === true })} />
+                  仅接收分组通知，暂停此目的地的上游渠道订阅
+                </label>
+              </>
+            )}
+          </div>
+          {!(form.groupEnabled && form.groupOnly) && <div className="space-y-2 rounded-lg border border-border p-3">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm font-medium">订阅规则</p>
+                <p className="text-sm font-medium">上游渠道订阅规则</p>
                 <p className="text-[11px] text-muted-foreground">
                   留空 = 收到所有上游的所有事件；添加规则后只收命中的
                 </p>
@@ -473,7 +528,7 @@ export function NotificationFormDialog({
 
             {form.subs.length === 0 ? (
               <p className="rounded border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-                暂无订阅，所有事件都会收到
+                暂无订阅，接收全部上游渠道事件
               </p>
             ) : (
               <div className="space-y-2">
@@ -491,7 +546,7 @@ export function NotificationFormDialog({
                 ))}
               </div>
             )}
-          </div>
+          </div>}
 
           {error ? (
             <p className="text-sm text-destructive" role="alert">

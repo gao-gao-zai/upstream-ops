@@ -40,7 +40,7 @@ import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, dateTime, decimal, money, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { CaptchaFormDialog } from "@/components/monitor/captcha-form-dialog"
-import { NotificationFormDialog } from "@/components/monitor/notification-form-dialog"
+import { NotificationFormDialog, readGroupAlerts } from "@/components/monitor/notification-form-dialog"
 import type { LucideIcon } from "lucide-react"
 import type {
   CaptchaConfig,
@@ -62,6 +62,8 @@ const eventMeta: Record<NotificationEvent, { icon: LucideIcon; cls: string }> = 
   rate_removed: { icon: Trash2, cls: "text-warning" },
   announcement: { icon: Bell, cls: "text-brand" },
   monitor_failed: { icon: ShieldX, cls: "text-danger" },
+  downstream_group_fault: { icon: AlertTriangle, cls: "text-danger" },
+  downstream_group_recovered: { icon: Bell, cls: "text-success" },
   subscription_daily_remaining_low: { icon: AlertTriangle, cls: "text-warning" },
   subscription_weekly_remaining_low: { icon: AlertTriangle, cls: "text-warning" },
   subscription_monthly_remaining_low: { icon: AlertTriangle, cls: "text-warning" },
@@ -796,6 +798,7 @@ export function NotificationStatus() {
             {data.map((c) => {
               const Icon = notifyTypeIcon[c.type] ?? Send
               const subCount = parseSubCount(c.subscriptions)
+              const groups = readGroupAlerts(c.group_alerts)
               return (
                 <li key={c.id} className="flex items-center justify-between gap-2 px-3 py-2">
                   <div className="flex min-w-0 items-center gap-2.5">
@@ -805,7 +808,9 @@ export function NotificationStatus() {
                       <p className="text-[11px] text-muted-foreground">
                         {c.type}
                         {" · "}
-                        {subCount === 0 ? "订阅全部" : `${subCount} 条订阅`}
+                        {groups.groupEnabled && groups.groupOnly ? "仅分组通知" :
+                          subCount === 0 ? "全部上游" : `${subCount} 条上游订阅`}
+                        {groups.groupEnabled ? (groups.groupAll ? " · 全部下游分组" : ` · 下游分组 ${groups.groupNames}`) : ""}
                         {!c.enabled ? " · 已禁用" : ""}
                       </p>
                     </div>

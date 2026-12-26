@@ -105,6 +105,9 @@ func (d *Dispatcher) fanout(ctx context.Context, route func([]Subscription, func
 	var errs []error
 	for i := range channels {
 		ch := &channels[i]
+		if groupSubscription(ch.GroupAlerts).Only {
+			continue
+		}
 		// 兼容旧配置，空订阅及解析失败都沿用订阅全部的行为。
 		subs, _ := ParseSubscriptions(ch.Subscriptions)
 		route(subs, func(msg Message) {
