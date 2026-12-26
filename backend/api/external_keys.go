@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/channel"
@@ -198,6 +199,11 @@ func runExternalKeyCommand(ctx context.Context, d *Deps, id uint, cmd externalKe
 		if !ok || after[result.ID] == nil || after[result.ID].Name != cmd.Create.Name || (cmd.Action == "rotate" && after[cmd.KeyID] == nil) {
 			return 0, "", false
 		}
+		for keyID, key := range after {
+			if keyID != result.ID && strings.TrimSpace(key.Name) == cmd.Create.Name {
+				return 0, "", false
+			}
+		}
 		return result.ID, "", true
 	case "delete":
 		if d.ChannelSvc.DeleteAPIKey(ctx, id, cmd.KeyID) != nil {
@@ -207,7 +213,11 @@ func runExternalKeyCommand(ctx context.Context, d *Deps, id uint, cmd externalKe
 		return cmd.KeyID, "", ok && after[cmd.KeyID] == nil
 	case "update":
 		result, err := d.ChannelSvc.UpdateAPIKey(ctx, id, cmd.KeyID, *cmd.Update)
-		return cmd.KeyID, "", err == nil && result != nil && result.ID == cmd.KeyID
+		if err != nil || result == nil || result.ID != cmd.KeyID {
+			return 0, "", false
+		}
+		after, ok := externalKeyList(ctx, d, id)
+		return cmd.KeyID, "", ok && matchesKeyEdit(cmd.Update, before.target, after[cmd.KeyID])
 	case "reveal":
 		key, err := d.ChannelSvc.RevealAPIKey(ctx, id, cmd.KeyID)
 		return cmd.KeyID, key, err == nil && nativedata.FullRelayKey(key)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +40,7 @@ func validExternalKeyCommand(cmd externalKeyCommand, provider storage.ChannelTyp
 		}
 		if provider == storage.ChannelTypeNewAPI {
 			return in.GroupID == nil && in.Quota == nil && in.ExpiresAt == nil && in.IPWhitelist == nil && in.IPBlacklist == nil && in.RateLimit5h == nil && in.RateLimit1d == nil && in.RateLimit7d == nil && in.ResetQuota == nil && in.ResetRateLimitUsage == nil &&
-				(in.RemainQuota == nil || *in.RemainQuota >= 0) && (in.Name != nil || in.Group != nil || in.Status != nil || in.RemainQuota != nil || in.UnlimitedQuota != nil || in.ExpiredTime != nil || in.ModelLimitsEnabled != nil || in.ModelLimits != nil || in.AllowIPs != nil || in.CrossGroupRetry != nil)
+				validNewAPIEdit(in)
 		}
 		// The Sub2API connector always sends both lists, even for a partial PUT.
 		// Require both explicitly so an omitted field cannot silently clear ACLs.
@@ -52,6 +53,57 @@ func validExternalKeyCommand(cmd externalKeyCommand, provider storage.ChannelTyp
 			in.IPWhitelist != nil && in.IPBlacklist != nil && (in.GroupID == nil || *in.GroupID > 0) && (in.Quota == nil || *in.Quota >= 0) && nonnegativeLimits(in.RateLimit5h, in.RateLimit1d, in.RateLimit7d)
 	}
 	return false
+}
+
+// NewAPI's ordinary PUT replaces every field. Never silently fill a stale
+// remaining balance, remove an ACL, or mix a status change with a replacement.
+func validNewAPIEdit(in *connector.APIKeyUpdateRequest) bool {
+	if in.Status != nil {
+		return in.Name == nil && in.Group == nil && in.RemainQuota == nil && in.UnlimitedQuota == nil &&
+			in.ExpiredTime == nil && in.ModelLimitsEnabled == nil && in.ModelLimits == nil && in.AllowIPs == nil && in.CrossGroupRetry == nil
+	}
+	return in.Name != nil && len(*in.Name) <= 50 && in.Group != nil && strings.TrimSpace(*in.Group) == *in.Group &&
+		in.RemainQuota != nil && *in.RemainQuota >= 0 && in.UnlimitedQuota != nil &&
+		in.ExpiredTime != nil && (*in.ExpiredTime == -1 || *in.ExpiredTime > 0) &&
+		in.ModelLimitsEnabled != nil && in.ModelLimits != nil && (!*in.ModelLimitsEnabled || strings.TrimSpace(*in.ModelLimits) != "") &&
+		in.AllowIPs != nil && in.CrossGroupRetry != nil && (!*in.CrossGroupRetry || *in.Group == "auto")
+}
+
+func matchesKeyEdit(req *connector.APIKeyUpdateRequest, before, got *connector.APIKey) bool {
+	if before == nil || got == nil || got.ID != before.ID || (req.Name != nil && got.Name != *req.Name) ||
+		(req.Status != nil && got.Status != *req.Status) {
+		return false
+	}
+	// The two ACLs are mandatory for Sub2API and forbidden for NewAPI.
+	if req.IPWhitelist == nil {
+		if req.Status != nil {
+			return got.Name == before.Name && got.Group == before.Group && got.Quota == before.Quota &&
+				got.UnlimitedQuota == before.UnlimitedQuota && got.ExpiredTime == before.ExpiredTime &&
+				got.ModelLimitsEnabled == before.ModelLimitsEnabled && got.ModelLimits == before.ModelLimits &&
+				got.AllowIPs == before.AllowIPs && got.CrossGroupRetry == before.CrossGroupRetry
+		}
+		return validNewAPIEdit(req) && got.Group == *req.Group && got.Quota == float64(*req.RemainQuota) &&
+			got.UnlimitedQuota == *req.UnlimitedQuota && got.ExpiredTime == *req.ExpiredTime &&
+			got.ModelLimitsEnabled == *req.ModelLimitsEnabled && got.ModelLimits == *req.ModelLimits &&
+			got.AllowIPs == *req.AllowIPs && got.CrossGroupRetry == *req.CrossGroupRetry
+	}
+	if req.ExpiresAt != nil {
+		if *req.ExpiresAt == "" {
+			if got.ExpiresAt != nil {
+				return false
+			}
+		} else if at, err := time.Parse(time.RFC3339, *req.ExpiresAt); err != nil || got.ExpiresAt == nil || !at.Equal(*got.ExpiresAt) {
+			return false
+		}
+	}
+	return slices.Equal(req.IPWhitelist, got.IPWhitelist) && slices.Equal(req.IPBlacklist, got.IPBlacklist) &&
+		(req.GroupID == nil || (got.GroupID != nil && *got.GroupID == *req.GroupID)) &&
+		(req.Quota == nil || got.Quota == *req.Quota) &&
+		(req.RateLimit5h == nil || got.RateLimit5h == *req.RateLimit5h) &&
+		(req.RateLimit1d == nil || got.RateLimit1d == *req.RateLimit1d) &&
+		(req.RateLimit7d == nil || got.RateLimit7d == *req.RateLimit7d) &&
+		(req.ResetQuota == nil || !*req.ResetQuota || got.QuotaUsed == 0) &&
+		(req.ResetRateLimitUsage == nil || !*req.ResetRateLimitUsage || (got.Usage5h == 0 && got.Usage1d == 0 && got.Usage7d == 0))
 }
 
 func nonnegativeLimits(values ...*float64) bool {

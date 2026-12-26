@@ -533,6 +533,8 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 			if body["id"] != float64(9) || body["status"] != float64(2) {
 				t.Fatalf("update body = %#v", body)
 			}
+			assert.Equal(t, "true", r.URL.Query().Get("status_only"))
+			assert.Len(t, body, 2)
 			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"id":9,"status":2,"name":"main disabled"}}`))
 		default:
 			t.Fatalf("unexpected method %s", r.Method)
@@ -546,6 +548,7 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	})
 	mux.HandleFunc("/api/token/search", func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "main", r.URL.Query().Get("keyword"))
+		assert.False(t, r.URL.Query().Has("token"), "the server ANDs token and keyword")
 		_, _ = w.Write([]byte(`{"success":true,"data":{"items":[{"id":9,"name":"main","status":1,"key":"sk-must-not-return"}],"total":1,"pages":1}}`))
 	})
 	mux.HandleFunc("/api/token/9/key", func(w http.ResponseWriter, r *http.Request) {
@@ -610,6 +613,7 @@ func TestCreateAPIKeyRequiresCertainIdentityWithoutRetryingCreation(t *testing.T
 					_, _ = w.Write([]byte(test.response))
 				case "/api/token/search":
 					assert.Equal(t, "健康探测 · 001", r.URL.Query().Get("keyword"))
+					assert.False(t, r.URL.Query().Has("token"))
 					_, _ = w.Write([]byte(`{"success":true,"data":{"items":` + test.items + `,"total":2,"pages":1}}`))
 				default:
 					http.NotFound(w, r)

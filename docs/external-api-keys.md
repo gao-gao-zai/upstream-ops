@@ -52,7 +52,8 @@
 
 - NewAPI 使用正整数 `remain_quota`（站点原始额度单位）或明确的 `unlimited_quota: true`。可指定 `group`、`expired_time`（Unix 秒，-1 表示不设到期时间）、`allow_ips`、`model_limits_enabled`、`model_limits` 和 `cross_group_retry`。
 - Sub2API 使用 `quota`（非负数，0 的含义须先核对站点）。可指定正整数 `group_id`、`expires_in_days`、`ip_whitelist`、`ip_blacklist`、`rate_limit_5h`、`rate_limit_1d` 和 `rate_limit_7d`。
-- 更新遵循原站点编辑字段。状态只接受 `active` 和 `disabled`。Sub2API 更新必须显式提供两个 IP 列表，空数组表示清空。有效期使用 `expires_at`，支持 RFC3339 时间。请完整核对站点编辑行为后再提交。
+- 状态只接受 `active` 和 `disabled`。NewAPI 的状态变更单独提交，例如 `"update":{"status":"disabled"}`。普通编辑是整份替换，必须同时提交 `name`、`group`、`remain_quota`、`unlimited_quota`、`expired_time`、`model_limits_enabled`、`model_limits`、`allow_ips`、`cross_group_retry`。只传名称或把状态和其他字段混用都会被拒绝。核对剩余额度时须留意站点并发消费。
+- Sub2API 更新必须显式提供两个 IP 列表，空数组表示清空。有效期使用 `expires_at`，支持 RFC3339 时间。更新会回读列表核对结果。上游忽略了写入、返回值尚未同步或无法核对时，记录为 `unknown`，请先核实，勿自动重试。
 - 修改和删除会检查手工绑定、探测计划和专用密钥、原生关联、待恢复的换钥命令，以及原生网关所有可核对的密钥槽位。命中引用或无法排除引用时拒绝执行。独立部署已配置远端下游且无法核实实时槽位时也会拒绝。系统无法发现外部应用私下使用的密钥。
 - 明文只在首次成功的 `reveal` 响应中出现，交给受控凭据存储直接处理。同一幂等键重放返回 `409 key_already_revealed`。不要把此响应交给模型或写入日志。
 

@@ -42,6 +42,7 @@ type externalKeySupplier struct {
 	items                            map[int64]connector.APIKey
 	creates, deletes, reveals, reads int
 	uncertain                        bool
+	updates                          int
 }
 
 func (s *externalKeySupplier) ListAPIKeys(context.Context, uint, connector.APIKeyQuery) (*connector.APIKeyPage, error) {
@@ -60,6 +61,15 @@ func (s *externalKeySupplier) CreateAPIKey(_ context.Context, _ uint, req connec
 	key := connector.APIKey{ID: int64(20 + s.creates), Name: req.Name, Status: "active", Key: syntheticKey}
 	s.items[key.ID] = key
 	return &key, nil
+}
+func (s *externalKeySupplier) UpdateAPIKey(_ context.Context, _ uint, id int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error) {
+	s.updates++
+	item := s.items[id]
+	item.Status = *req.Status
+	if !s.uncertain {
+		s.items[id] = item
+	}
+	return &item, nil
 }
 func (s *externalKeySupplier) DeleteAPIKey(_ context.Context, _ uint, keyID int64) error {
 	s.deletes++
@@ -153,6 +163,20 @@ func TestExternalKeyOperations(t *testing.T) {
 	require.Contains(t, call(privileged, "POST", "/9/reveal", show, "show", 200), syntheticKey)
 	require.Contains(t, call(privileged, "POST", "/9/reveal", show, "show", 409), "key_already_revealed")
 	require.Equal(t, 1, supplier.reveals)
+	call(manager, "POST", "/prepare", `{"action":"update","key_id":9,"update":{"name":"partial"}}`, "partial-update", 400)
+	call(manager, "POST", "/prepare", `{"action":"update","key_id":9,"update":{"name":"mixed","status":"disabled"}}`, "mixed-update", 400)
+	const disable = `{"action":"update","key_id":9,"update":{"status":"disabled"}}`
+	supplier.uncertain = true
+	lostID, ignored := prepare(manager, disable, "prepare-ignored")
+	call(manager, "PUT", "/9", ignored, "ignored", 502)
+	call(manager, "PUT", "/9", ignored, "ignored", 502)
+	require.Equal(t, 1, supplier.updates)
+	require.Contains(t, call(manager, "GET", "/operations/"+lostID, "", "", 200), `"state":"unknown"`)
+	supplier.uncertain = false
+	_, checked := prepare(manager, disable, "prepare-disable")
+	call(manager, "PUT", "/9", checked, "disabled", 200)
+	require.Equal(t, "disabled", supplier.items[9].Status)
+	require.Equal(t, 2, supplier.updates)
 	_, removeBody := prepare(manager, remove, "prepare-delete")
 	binding := storage.DownstreamKeyBinding{DownstreamID: 1, DownstreamChannelID: 3, UpstreamChannelID: 7, UpstreamKeyID: 9}
 	require.NoError(t, db.Create(&binding).Error)
@@ -201,4 +225,23 @@ func TestExternalKeyOperations(t *testing.T) {
 	require.Contains(t, call(privileged, "POST", "/9/reveal", show, "show", 409), "legacy_key_response_removed")
 	require.Equal(t, first, call(manager, "POST", "/9/rotate", body, "rotate", 200))
 	require.Equal(t, 1, supplier.reveals)
+}
+
+func TestExternalKeyEditVerifiesSettings(t *testing.T) {
+	var cmd externalKeyCommand
+	require.NoError(t, json.Unmarshal([]byte(`{"action":"update","key_id":9,"update":{"name":"renamed","group":"paid","remain_quota":7,"unlimited_quota":false,"expired_time":-1,"model_limits_enabled":true,"model_limits":"text","allow_ips":"127.0.0.1","cross_group_retry":false}}`), &cmd))
+	require.True(t, validExternalKeyCommand(cmd, storage.ChannelTypeNewAPI))
+	original := connector.APIKey{ID: 9, Name: "old"}
+	got := connector.APIKey{ID: 9, Name: "renamed", Group: "paid", Quota: 7, ExpiredTime: -1, ModelLimitsEnabled: true, ModelLimits: "text", AllowIPs: "127.0.0.1"}
+	require.True(t, matchesKeyEdit(cmd.Update, &original, &got))
+	got.AllowIPs = ""
+	require.False(t, matchesKeyEdit(cmd.Update, &original, &got))
+	cmd.Update = &connector.APIKeyUpdateRequest{IPWhitelist: []string{}, IPBlacklist: []string{}}
+	require.True(t, validExternalKeyCommand(cmd, storage.ChannelTypeSub2API))
+	preview, err := json.Marshal(cmd)
+	require.NoError(t, err)
+	require.Contains(t, string(preview), `"ip_whitelist":[]`)
+	require.Contains(t, string(preview), `"ip_blacklist":[]`)
+	got.IPWhitelist = []string{"127.0.0.1"}
+	require.False(t, matchesKeyEdit(cmd.Update, &original, &got))
 }

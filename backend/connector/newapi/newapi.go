@@ -788,6 +788,10 @@ func (c *Client) GetSubscriptionUsage(ctx context.Context, ch *connector.Channel
 }
 
 func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.APIKeyQuery) (*connector.APIKeyPage, error) {
+	return c.listAPIKeys(ctx, ch, session, query, false)
+}
+
+func (c *Client) listAPIKeys(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.APIKeyQuery, byName bool) (*connector.APIKeyPage, error) {
 	query = apikeylist.NormalizeQuery(query)
 	site := strings.TrimRight(ch.SiteURL, "/")
 	params := url.Values{}
@@ -797,7 +801,10 @@ func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session
 	if query.Search != "" {
 		path = "/api/token/search"
 		params.Set("keyword", query.Search)
-		params.Set("token", query.Search)
+		// NewAPI ANDs the token and name filters. A creation receipt has only a name.
+		if !byName {
+			params.Set("token", query.Search)
+		}
 	}
 	body, err := c.getJSON(ctx, site+path+"?"+params.Encode(), session)
 	if err != nil {
@@ -876,7 +883,7 @@ func (c *Client) CreateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	var found *connector.APIKey
 	const pageSize = 100
 	for page := 1; page <= 100; page++ {
-		keys, listErr := c.ListAPIKeys(ctx, ch, session, connector.APIKeyQuery{Page: page, PageSize: pageSize, Search: strings.TrimSpace(req.Name)})
+		keys, listErr := c.listAPIKeys(ctx, ch, session, connector.APIKeyQuery{Page: page, PageSize: pageSize, Search: strings.TrimSpace(req.Name)}, true)
 		if listErr != nil || keys == nil {
 			return nil, fmt.Errorf("%w: 无法读取创建后的密钥身份", connector.ErrAPIKeyCreateUncertain)
 		}
@@ -925,12 +932,17 @@ func (c *Client) UpdateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		return nil, errors.New("密钥 ID 无效")
 	}
 	body := buildNewAPIUpdateToken(id, req)
+	path := "/api/token/"
+	if req.Status != nil && len(body) == 2 {
+		// The ordinary PUT replaces the configuration and ignores status.
+		path += "?status_only=true"
+	}
 	restyReq := c.http.R().
 		SetContext(ctx).
 		SetHeader("Content-Type", "application/json").
 		SetBody(body)
 	applyNewAPIAuth(restyReq, session)
-	resp, err := restyReq.Put(strings.TrimRight(ch.SiteURL, "/") + "/api/token/")
+	resp, err := restyReq.Put(strings.TrimRight(ch.SiteURL, "/") + path)
 	if err != nil {
 		return nil, fmt.Errorf("newapi update api key http: %w", err)
 	}

@@ -387,20 +387,21 @@ type APIKeyCreateRequest struct {
 }
 
 type APIKeyUpdateRequest struct {
-	Name                *string  `json:"name,omitempty"`
-	Group               *string  `json:"group,omitempty"`
-	GroupID             *int64   `json:"group_id,omitempty"`
-	Status              *string  `json:"status,omitempty"`
-	RemainQuota         *int     `json:"remain_quota,omitempty"`
-	Quota               *float64 `json:"quota,omitempty"`
-	UnlimitedQuota      *bool    `json:"unlimited_quota,omitempty"`
-	ExpiredTime         *int64   `json:"expired_time,omitempty"`
-	ExpiresAt           *string  `json:"expires_at,omitempty"`
-	ModelLimitsEnabled  *bool    `json:"model_limits_enabled,omitempty"`
-	ModelLimits         *string  `json:"model_limits,omitempty"`
-	AllowIPs            *string  `json:"allow_ips,omitempty"`
-	IPWhitelist         []string `json:"ip_whitelist,omitempty"`
-	IPBlacklist         []string `json:"ip_blacklist,omitempty"`
+	Name               *string  `json:"name,omitempty"`
+	Group              *string  `json:"group,omitempty"`
+	GroupID            *int64   `json:"group_id,omitempty"`
+	Status             *string  `json:"status,omitempty"`
+	RemainQuota        *int     `json:"remain_quota,omitempty"`
+	Quota              *float64 `json:"quota,omitempty"`
+	UnlimitedQuota     *bool    `json:"unlimited_quota,omitempty"`
+	ExpiredTime        *int64   `json:"expired_time,omitempty"`
+	ExpiresAt          *string  `json:"expires_at,omitempty"`
+	ModelLimitsEnabled *bool    `json:"model_limits_enabled,omitempty"`
+	ModelLimits        *string  `json:"model_limits,omitempty"`
+	AllowIPs           *string  `json:"allow_ips,omitempty"`
+	// An explicit empty list clears the ACL and must remain visible in the preview.
+	IPWhitelist         []string `json:"ip_whitelist,omitzero"`
+	IPBlacklist         []string `json:"ip_blacklist,omitzero"`
 	CrossGroupRetry     *bool    `json:"cross_group_retry,omitempty"`
 	RateLimit5h         *float64 `json:"rate_limit_5h,omitempty"`
 	RateLimit1d         *float64 `json:"rate_limit_1d,omitempty"`
