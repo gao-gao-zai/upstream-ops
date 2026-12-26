@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DownstreamPage from '../downstream-page'
 
-const fixture = vi.hoisted(() => ({ native: true, abnormal: false, pricingEdge: false, orphans: false, cleanupError: false, calls: [] as string[], writes: [] as string[], confirm: vi.fn() }))
+const fixture = vi.hoisted(() => ({ native: true, abnormal: false, associationStatus: '', pricingEdge: false, orphans: false, cleanupError: false, calls: [] as string[], writes: [] as string[], confirm: vi.fn() }))
 vi.mock('react-router-dom', () => ({ useSearchParams: () => [new URLSearchParams('tab=bindings'), vi.fn()] }))
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ nativePartialScope: false, status: 'authenticated' }) }))
 vi.mock('@/components/ui/confirm-dialog', () => ({ useConfirm: () => ({ confirm: fixture.confirm, dialog: null }) }))
@@ -18,13 +18,13 @@ vi.mock('@/lib/api', () => ({ apiFetch: vi.fn(async (path: string, options?: Req
     if (fixture.cleanupError) throw new Error('Binding changed; refresh before cleanup')
     return { deleted: true, orphan_cleanup: true }
   }
-  if (path === '/downstream') return { id: 1, enabled: true, name: 'NewAPI', native_data_enabled: fixture.native, local_writes_ready: !fixture.native, excluded_user_ids: [] }
+  if (path === '/downstream') return { id: 1, enabled: true, name: 'NewAPI', native_data_enabled: fixture.native, native_association_confirmation_allowed: fixture.native, native_key_control_allowed: fixture.native, local_writes_ready: !fixture.native, excluded_user_ids: [] }
   if (path === '/downstream/temporary-group-ratios') return []
   if (path === '/downstream/key-options') return { items: [], errors: {} }
   if (path.startsWith('/downstream/channels')) {
     return { items: [{
       id: 107, name: 'AI886-CCMAX', status: 1, models: '', group: 'default', groups: fixture.pricingEdge ? ['free', 'Removed group'] : ['default'], downstream_group_ratios: fixture.pricingEdge ? { free: 0 } : { default: 1 }, priority: 0, weight: 1,
-      native_association_status: fixture.abnormal ? 'pending' : 'matched',
+      native_association_status: fixture.associationStatus || (fixture.abnormal ? 'pending' : 'matched'),
       binding: fixture.abnormal ? null : { upstream_channel_id: 8, upstream_key_id: 230, upstream_channel_name: 'ai886', upstream_key_name: 'observed key', upstream_key_group: 'ccmax', upstream_group_description: 'Observed group description', upstream_key_status: 'active', upstream_ratio: 0.6 },
       native_key_diagnostics: fixture.abnormal ? [{ upstream_channel_id: 8, upstream_channel_name: 'ai886', upstream_key_name: 'observed key', upstream_key_status: 'expired', group_name: 'ccmax', group_description: 'Observed group description' }] : [],
     }], orphan_bindings: fixture.orphans ? [{ id: 3, downstream_id: 1, downstream_channel_id: 99, downstream_channel_name: 'Deleted channel', upstream_channel_id: 8, upstream_channel_name: 'ai886', upstream_key_id: 231, upstream_key_name: 'Retained supplier key', cleanup_version: 'expected-binding-version' }] : [] }
@@ -32,7 +32,7 @@ vi.mock('@/lib/api', () => ({ apiFetch: vi.fn(async (path: string, options?: Req
   throw new Error(`Unexpected read: ${path}`)
 }) }))
 
-beforeEach(() => { fixture.native = true; fixture.abnormal = false; fixture.pricingEdge = false; fixture.orphans = false; fixture.cleanupError = false; fixture.calls = []; fixture.writes = []; fixture.confirm.mockReset().mockResolvedValue(true) })
+beforeEach(() => { fixture.native = true; fixture.abnormal = false; fixture.associationStatus = ''; fixture.pricingEdge = false; fixture.orphans = false; fixture.cleanupError = false; fixture.calls = []; fixture.writes = []; fixture.confirm.mockReset().mockResolvedValue(true) })
 afterEach(cleanup)
 
 function openPage() {
@@ -55,6 +55,33 @@ it('shows the specific unavailable key status even when no eligible binding exis
   expect(within(row).getByText('已过期')).toBeInTheDocument()
   expect(within(row).getByText('Observed group description')).toBeInTheDocument()
   expect(within(row).getByText(/ai886 · observed key/)).toBeInTheDocument()
+  expect(within(row).getByRole('button', { name: '确认归属' })).toBeVisible()
+  expect(within(row).getByRole('button', { name: '替换 Key' })).toBeVisible()
+})
+
+it.each([
+  ['cost_only_v1', '仅用于成本核对'],
+  ['cost_inventory_missing', '授权库存中没有与转发地址和凭据一致的账单来源'],
+  ['cost_candidate_conflict', '有多个可能的账单来源，无法确定归属'],
+])('shows %s without offering key control or exposing key details', async (status, message) => {
+  fixture.abnormal = true
+  fixture.associationStatus = status
+  openPage()
+  const row = within(await screen.findByRole('row', { name: /AI886-CCMAX/ }))
+  expect(row.getByText(message)).toBeVisible()
+  expect(row.queryByText(/observed key/)).toBeNull()
+  expect(row.queryByText('已过期')).toBeNull()
+  expect(row.queryByRole('button', { name: '确认归属' })).toBeNull()
+  expect(row.queryByRole('button', { name: '替换 Key' })).toBeNull()
+  expect(fixture.writes).toEqual([])
+})
+
+it('retains the operator binding alongside a conflict with the cost evidence', async () => {
+  fixture.associationStatus = 'cost_binding_conflict'
+  openPage()
+  const row = within(await screen.findByRole('row', { name: /AI886-CCMAX/ }))
+  expect(row.getByText('已有绑定或倍率覆写与成本证据冲突')).toBeVisible()
+  expect(row.getByText('observed key')).toBeVisible()
 })
 
 it('keeps the supported ratio override entry for standalone installations', async () => {

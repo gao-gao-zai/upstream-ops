@@ -124,6 +124,14 @@ function nativeAssociationLabel(reason: string) {
     candidate_conflict: "上游归属候选冲突",
     masked_or_structured_key: "密钥遮盖或凭据格式未支持",
     unsupported_provider: "渠道类型暂不支持自动关联",
+    cost_only_v1: "仅用于成本核对",
+    cost_inventory_missing: "授权库存中没有与转发地址和凭据一致的账单来源",
+    cost_candidate_conflict: "有多个可能的账单来源，无法确定归属",
+    cost_endpoint_unverified: "无法核实实际转发地址",
+    cost_credential_unverified: "无法确认唯一的转发凭据",
+    cost_custom_headers: "自定义请求头影响凭据核对",
+    cost_channel_inactive: "渠道未启用，暂停成本匹配",
+    cost_binding_conflict: "已有绑定或倍率覆写与成本证据冲突",
     unknown_endpoint: "上游端点身份不明",
     credential_limit: "密钥数量或长度超出比对上限",
   }
@@ -994,8 +1002,10 @@ function ConfiguredDownstreamPage() {
                         </div>
                       </TableCell>
                     </TableRow>
-                    {group.channels.map((channel) => (
-                      <TableRow key={channel.id}>
+                    {group.channels.map((channel) => {
+                      const costStatus = channel.native_association_status?.startsWith("cost_") ? channel.native_association_status : undefined
+                      const diagnostics = costStatus ? undefined : channel.native_key_diagnostics
+                      return <TableRow key={channel.id}>
                         <TableCell>
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
@@ -1028,10 +1038,17 @@ function ConfiguredDownstreamPage() {
                           ) : (
                             !channel.native_association_status && <Badge variant="outline" className="bg-muted text-muted-foreground">未绑定</Badge>
                           )}
-                          {!channel.binding && channel.native_association_status && (
+                          {costStatus ? (
+                            <div className="max-w-72 space-y-1 whitespace-normal">
+                              <p className="text-xs font-medium">{nativeAssociationLabel(costStatus)}</p>
+                              {costStatus === "cost_only_v1" && (
+                                <p className="text-xs text-muted-foreground">已匹配账单来源，仍需逐笔核实请求并对账。此匹配不授权探测或换钥。</p>
+                              )}
+                            </div>
+                          ) : !channel.binding && channel.native_association_status && (
                             <div className="space-y-1">
                               <Badge variant="outline">{nativeAssociationLabel(channel.native_association_status)}</Badge>
-                              {[...new Map((channel.native_key_diagnostics ?? []).map(diagnostic => [
+                              {[...new Map((diagnostics ?? []).map(diagnostic => [
                                 JSON.stringify([diagnostic.upstream_channel_id, diagnostic.upstream_key_name, diagnostic.group_name ?? "", diagnostic.upstream_key_status, diagnostic.group_description ?? ""]),
                                 diagnostic,
                               ] as const))].map(([diagnosticID, diagnostic]) => (
@@ -1075,21 +1092,23 @@ function ConfiguredDownstreamPage() {
                               {keyStatusLabel(channel.binding.upstream_key_status)}
                             </Badge>
                           )}
-                          {!channel.binding && Boolean(channel.native_key_diagnostics?.length) && (
+                          {!channel.binding && Boolean(diagnostics?.length) && (
                             <div className="flex flex-wrap gap-1">
-                              {[...new Set(channel.native_key_diagnostics?.map(diagnostic => diagnostic.upstream_key_status))].map(status => (
+                              {[...new Set(diagnostics?.map(diagnostic => diagnostic.upstream_key_status))].map(status => (
                                 <Badge key={status} variant="outline" className={cn("h-6", keyStatusClass(status))}>{keyStatusLabel(status)}</Badge>
                               ))}
                             </div>
                           )}
-                          {!channel.binding && !channel.native_key_diagnostics?.length && (
+                          {!channel.binding && !diagnostics?.length && (
                             <span className="text-xs text-muted-foreground">—</span>
                           )}
                         </TableCell>
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-2">
-                            {item?.native_association_confirmation_allowed && !channel.binding && <Button type="button" variant="outline" size="sm" onClick={() => setAssociationChannel(channel)}>确认归属</Button>}
-                            {item?.native_key_control_allowed && <Button type="button" variant="outline" size="sm" onClick={() => setRelayKeyChannel(channel)}>替换 Key</Button>}
+                            {!costStatus && <>
+                              {item?.native_association_confirmation_allowed && !channel.binding && <Button type="button" variant="outline" size="sm" onClick={() => setAssociationChannel(channel)}>确认归属</Button>}
+                              {item?.native_key_control_allowed && <Button type="button" variant="outline" size="sm" onClick={() => setRelayKeyChannel(channel)}>替换 Key</Button>}
+                            </>}
                             {item?.native_data_enabled && <Button type="button" variant="outline" size="sm" onClick={() => openNativeChannelEditor(channel.id)}>编辑 NewAPI 渠道</Button>}
                             {item?.channel_controls_ready && <Button type="button" variant="outline" size="sm" disabled={channel.status !== 1} onClick={() => setControlChannel(channel)}>
                               <SlidersHorizontal className="size-3.5" aria-hidden="true" />调度设置
@@ -1107,7 +1126,7 @@ function ConfiguredDownstreamPage() {
                           </div>
                         </TableCell>
                       </TableRow>
-                    ))}
+                    })}
                   </Fragment>
                 ))}
               </TableBody>

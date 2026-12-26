@@ -982,7 +982,7 @@ export interface HealthStateTransition {
   changed_at: string
 }
 
-export type MarginQuality = "exact" | "estimated" | "backfilled_estimate" | "incomplete" | "unavailable"
+export type MarginQuality = "exact" | "cost_only_exact" | "estimated" | "backfilled_estimate" | "incomplete" | "unavailable"
 
 export interface MarginAggregate {
   revenue: number
@@ -1307,6 +1307,7 @@ export interface NativeAutomation {
 export interface V2GroupAdvice {
   group: string
   live_v2?: boolean
+  cost_only_channels?: number[]
   decision_kind: string
   reason_code?: string
   blocked_reason?: string

@@ -21,6 +21,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/nativeauth"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,6 +216,36 @@ func TestAgentBalancePrivateCommandDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, http.StatusNotFound, agentRequest(t, f, "balance-receipt", map[string]string{"command_id": unknown.CommandID}).Code)
 		})
 	}
+}
+
+func TestAgentCannotOperateFromCostEvidence(t *testing.T) {
+	// Simulate losing a previously controllable association after preparing a
+	// command. The same account and credential now have accounting proof only.
+	supplier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("a cost-only association must not authorize a supplier request")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer supplier.Close()
+	f := openAgentFixture(t, "sqlite", supplier.URL)
+	prepared := agentRequest(t, f, "balance-prepare", map[string]any{})
+	require.Equal(t, http.StatusOK, prepared.Code)
+	var target agentwire.AgentBalanceTarget
+	require.NoError(t, json.Unmarshal(prepared.Body.Bytes(), &target))
+	f.source.rows[0].Reason = nativedata.CostOnly
+
+	response := agentRequest(t, f, "context", map[string]any{})
+	require.Equal(t, http.StatusOK, response.Code)
+	var view agentwire.AgentChannelContext
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &view))
+	require.Nil(t, view.Account)
+	require.Nil(t, view.Balance)
+	require.Empty(t, view.RelationVersion)
+	require.Equal(t, http.StatusConflict, agentRequest(t, f, "balance-prepare", map[string]any{}).Code)
+	command := agentwire.AgentBalanceCommand{CommandID: "synthetic-cost-only-command", ChannelID: 10, Target: target}
+	require.Equal(t, http.StatusConflict, agentRequest(t, f, "balance-refresh", command).Code)
+	var count int64
+	require.NoError(t, f.db.Model(&storage.AgentBalanceJournal{}).Count(&count).Error)
+	require.Zero(t, count)
 }
 
 func TestAgentHealthHistoryUsesHistoricalOwnershipAndSafeRows(t *testing.T) {
