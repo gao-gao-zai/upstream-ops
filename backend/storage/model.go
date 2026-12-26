@@ -528,22 +528,22 @@ type HealthTarget struct {
 	StrategyHealthyStates        []HealthState          `gorm:"-" json:"strategy_healthy_states"`
 	ProbePlanID                  *uint                  `gorm:"default:null;index" json:"probe_plan_id,omitempty"`
 	// Keep opt-in assignments invisible to older continuous-probe workers.
-	DemandProbePlanID            *uint                  `gorm:"default:null;index" json:"demand_probe_plan_id,omitempty"`
-	DemandProbeGroup             string                 `gorm:"size:256;not null;default:''" json:"demand_probe_group,omitempty"`
-	AutoBackfillEnabled          bool                   `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
-	BackfillModel                string                 `gorm:"size:256;not null;default:''" json:"backfill_model"`
-	BackfillAPIFormat            string                 `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
-	BackfillProbeGroup           string                 `gorm:"size:128;not null;default:'';index" json:"backfill_probe_group"`
-	UpstreamChannelID            uint                   `gorm:"not null;default:0;index" json:"upstream_channel_id"`
-	UpstreamChannelName          string                 `gorm:"size:128" json:"upstream_channel_name,omitempty"`
-	UpstreamKeyID                int64                  `gorm:"not null;default:0;index" json:"upstream_key_id"`
-	UpstreamKeyName              string                 `gorm:"size:256" json:"upstream_key_name,omitempty"`
-	UpstreamGroup                string                 `gorm:"size:256" json:"upstream_group,omitempty"`
-	LastSeenAt                   time.Time              `gorm:"not null;index" json:"last_seen_at"`
-	LastCollectedAt              *time.Time             `gorm:"index" json:"last_collected_at,omitempty"`
-	RetiredAt                    *time.Time             `gorm:"index" json:"retired_at,omitempty"`
-	CreatedAt                    time.Time              `json:"created_at"`
-	UpdatedAt                    time.Time              `json:"updated_at"`
+	DemandProbePlanID   *uint      `gorm:"default:null;index" json:"demand_probe_plan_id,omitempty"`
+	DemandProbeGroup    string     `gorm:"size:256;not null;default:''" json:"demand_probe_group,omitempty"`
+	AutoBackfillEnabled bool       `gorm:"not null;default:false;index" json:"auto_backfill_enabled"`
+	BackfillModel       string     `gorm:"size:256;not null;default:''" json:"backfill_model"`
+	BackfillAPIFormat   string     `gorm:"size:32;not null;default:''" json:"backfill_api_format"`
+	BackfillProbeGroup  string     `gorm:"size:128;not null;default:'';index" json:"backfill_probe_group"`
+	UpstreamChannelID   uint       `gorm:"not null;default:0;index" json:"upstream_channel_id"`
+	UpstreamChannelName string     `gorm:"size:128" json:"upstream_channel_name,omitempty"`
+	UpstreamKeyID       int64      `gorm:"not null;default:0;index" json:"upstream_key_id"`
+	UpstreamKeyName     string     `gorm:"size:256" json:"upstream_key_name,omitempty"`
+	UpstreamGroup       string     `gorm:"size:256" json:"upstream_group,omitempty"`
+	LastSeenAt          time.Time  `gorm:"not null;index" json:"last_seen_at"`
+	LastCollectedAt     *time.Time `gorm:"index" json:"last_collected_at,omitempty"`
+	RetiredAt           *time.Time `gorm:"index" json:"retired_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 func (HealthTarget) TableName() string { return "health_targets" }

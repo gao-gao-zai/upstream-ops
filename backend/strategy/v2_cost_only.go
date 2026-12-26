@@ -76,10 +76,12 @@ func (in *adviceInputs) prepareCostOnlyAdvice(channels []downstream.RemoteChanne
 			continue
 		}
 		audit := audits[ch.ID]
-		if audit == nil || audit.currentChecked == 0 || audit.Unknown > 0 || audit.CountMismatch > 0 || audit.Review != "" {
+		// Checked includes historical terms. Only a verified sample for
+		// today's binding sets contract, and intervening terms clear it.
+		if audit == nil || audit.Checked == 0 || !(audit.contract > 0) || audit.Unknown > 0 || audit.CountMismatch > 0 || audit.Review != "" {
 			continue
 		}
-		_, cost := auditBinding(ch, now)
+		cost := audit.contract
 		if existing, recorded := in.contracts[ch.ID]; recorded && existing != cost && (existing != 0 || in.channels[i].Binding != nil) {
 			continue
 		}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/nativedata"
@@ -152,7 +153,7 @@ func TestNativeKeySync(t *testing.T) {
 				AccountVersion: storage.ProbeAccountVersion(&account), GroupName: "CCMAX", GroupKey: "id:3", ProbePlanID: &planID, Budget: 1, QuotaPerUnit: 1}
 			require.NoError(t, db.Create(&demandKey).Error)
 			require.NoError(t, db.Create(&storage.HealthTarget{DownstreamID: 1, DownstreamChannelID: 1,
-				UpstreamChannelID: account.ID, DemandProbePlanID: &planID, Enabled: true}).Error)
+				UpstreamChannelID: account.ID, DemandProbePlanID: &planID, Enabled: true, LastSeenAt: time.Now().UTC()}).Error)
 			other := account
 			other.ID, other.Name, other.SiteURL = 0, "different deployment", server.URL+"/v1"
 			require.NoError(t, svc.Channels.Create(&other))

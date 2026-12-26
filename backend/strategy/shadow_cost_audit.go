@@ -29,7 +29,6 @@ type costAudit struct {
 	Review         string  `json:"current_review,omitempty"`
 	Factor         float64 `json:"stress_factor,omitempty"`
 	contract       float64
-	currentChecked int
 	streak         []auditSample
 }
 
@@ -140,7 +139,6 @@ func auditCosts(facts []storage.MarginFact, channels map[int64]downstream.Remote
 			a.Excess += max(delta, 0)
 			a.Shortfall += max(-delta, 0)
 			if current {
-				a.currentChecked++
 				a.contract = contract
 				a.observe(sample)
 			}

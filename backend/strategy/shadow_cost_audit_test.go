@@ -164,6 +164,7 @@ func TestAuditUnknownIsNotFreeAndRevertedTermsDoNotResurrectRisk(t *testing.T) {
 	require.Empty(t, a.Review)
 	require.Zero(t, a.Factor)
 	require.Equal(t, 5, a.Checked)
+	require.Zero(t, a.contract, "bills checked under superseded terms cannot confirm the current price")
 	f[4].AuditQuote = nil
 	raw, err := json.Marshal(auditCosts(f[4:], ch, now))
 	require.NoError(t, err)

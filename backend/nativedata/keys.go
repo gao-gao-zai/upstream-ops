@@ -25,10 +25,10 @@ type KeyCandidate struct {
 }
 type KeyMatchRequest struct {
 	CostEvidenceV1 bool           `json:"cost_evidence_v1,omitempty"`
-	ChannelIDs []int64        `json:"channel_ids"`
-	Epoch      string         `json:"epoch"`
-	Material   string         `json:"material"`
-	Candidates []KeyCandidate `json:"candidates"`
+	ChannelIDs     []int64        `json:"channel_ids"`
+	Epoch          string         `json:"epoch"`
+	Material       string         `json:"material"`
+	Candidates     []KeyCandidate `json:"candidates"`
 }
 type KeyMatch struct {
 	Fingerprint  string `json:"fingerprint"`

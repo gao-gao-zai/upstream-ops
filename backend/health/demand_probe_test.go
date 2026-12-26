@@ -38,23 +38,25 @@ func TestDemandRouteRequiresIndependentCurrentProof(t *testing.T) {
 	channel.NativeAssociations, channel.NativeCostAssociations = channel.NativeCostAssociations, nil
 	require.NotEmpty(t, demandRoute(target, channel, "group", "model", now))
 	for name, change := range map[string]func(*downstream.RemoteChannel){
-		"missing proof": func(c *downstream.RemoteChannel) { c.NativeCostAssociations = nil },
-		"cost only": func(c *downstream.RemoteChannel) { c.NativeAssociationStatus = "cost_only_v1" },
+		"missing proof":                     func(c *downstream.RemoteChannel) { c.NativeCostAssociations = nil },
+		"cost only":                         func(c *downstream.RemoteChannel) { c.NativeAssociationStatus = "cost_only_v1" },
 		"cost row hidden by manual binding": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].Reason = "cost_only_v1" },
-		"disabled": func(c *downstream.RemoteChannel) { c.Status = 2 },
-		"shared": func(c *downstream.RemoteChannel) { c.Groups = append(c.Groups, "other") },
-		"unpriced": func(c *downstream.RemoteChannel) { c.DownstreamGroupRatios = nil },
-		"alias": func(c *downstream.RemoteChannel) { c.Models = "model-123" },
-		"key inactive": func(c *downstream.RemoteChannel) { c.Binding.UpstreamKeyStatus = "disabled" },
-		"multiple": func(c *downstream.RemoteChannel) { c.NativeCostAssociations = append(c.NativeCostAssociations, c.NativeCostAssociations[0]) },
-		"expired": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].ValidUntil = &now },
-		"retired": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].RetiredAt = &now },
+		"disabled":                          func(c *downstream.RemoteChannel) { c.Status = 2 },
+		"shared":                            func(c *downstream.RemoteChannel) { c.Groups = append(c.Groups, "other") },
+		"unpriced":                          func(c *downstream.RemoteChannel) { c.DownstreamGroupRatios = nil },
+		"alias":                             func(c *downstream.RemoteChannel) { c.Models = "model-123" },
+		"key inactive":                      func(c *downstream.RemoteChannel) { c.Binding.UpstreamKeyStatus = "disabled" },
+		"multiple": func(c *downstream.RemoteChannel) {
+			c.NativeCostAssociations = append(c.NativeCostAssociations, c.NativeCostAssociations[0])
+		},
+		"expired":     func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].ValidUntil = &now },
+		"retired":     func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].RetiredAt = &now },
 		"unsupported": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].Reason = "unsupported_provider" },
 		"wrong owner": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].UpstreamChannelID++ },
-		"wrong key": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].UpstreamKeyID++ },
+		"wrong key":   func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].UpstreamKeyID++ },
 		"wrong group": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].GroupName = "wrong" },
 		"wrong price": func(c *downstream.RemoteChannel) { c.NativeCostAssociations[0].Ratio++ },
-		"override": func(c *downstream.RemoteChannel) { c.Binding.UpstreamRatioOverride = &c.Binding.UpstreamRatio },
+		"override":    func(c *downstream.RemoteChannel) { c.Binding.UpstreamRatioOverride = &c.Binding.UpstreamRatio },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := demandChannel(11, 7, now)
@@ -166,7 +168,7 @@ func TestDemandProbeRowsFailClosedOnTruncation(t *testing.T) {
 	repo := openBackfillTestRepo(t)
 	now := time.Now()
 	_, err := repo.UpsertObservations([]storage.HealthObservation{
-		{TargetID: 1, Source: "downstream", SourceRecordID: "failure", StartedAt: now.Add(-2*time.Second), StatusCode: 503},
+		{TargetID: 1, Source: "downstream", SourceRecordID: "failure", StartedAt: now.Add(-2 * time.Second), StatusCode: 503},
 		{TargetID: 2, Source: "downstream", SourceRecordID: "peer", StartedAt: now.Add(-time.Second), Success: true},
 	})
 	require.NoError(t, err)
