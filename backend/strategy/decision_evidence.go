@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -36,7 +37,9 @@ func evidenceChannelsFor(channels []downstream.RemoteChannel, downstreamID uint,
 			ch.NativeAssociations = ch.NativeCostAssociations
 		}
 		ch.NativeBinding = true // require auditBinding even when matching failed
-		if ch.NativeAssociationStatus == "unavailable" || ch.Binding.DownstreamChannelID != ch.ID ||
+		if ch.NativeAssociationStatus == "unavailable" || ch.NativeAssociationStatus == nativedata.CostOnly ||
+			slices.ContainsFunc(ch.NativeAssociations, func(a storage.NativeKeyAssociation) bool { return a.Reason == nativedata.CostOnly }) ||
+			ch.Binding.DownstreamChannelID != ch.ID ||
 			(downstreamID != 0 && ch.Binding.DownstreamID != downstreamID) {
 			ch.NativeAssociations = nil
 		}

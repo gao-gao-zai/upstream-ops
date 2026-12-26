@@ -117,7 +117,7 @@ func (s *NativeLogs) AttachRequestEvidence(ctx context.Context, id uint, logs []
 		batch := logs[from:min(from+128, len(logs))]
 		ids := make([]int64, 0, len(batch))
 		for _, log := range batch {
-			if log.RelayKeyIdentity == nil {
+			if log.RelayKeyIdentity == nil && log.CostIdentity == nil && log.ExclusionIdentity == nil {
 				ids = append(ids, log.ID)
 			}
 		}
@@ -141,10 +141,14 @@ func (s *NativeLogs) AttachRequestEvidence(ctx context.Context, id uint, logs []
 		for i := range batch {
 			log := &batch[i]
 			old, ok := evidence[log.ID]
-			if ok && log.RelayKeyIdentity == nil && old.RelayKeyIdentity != nil &&
+			if ok && log.RelayKeyIdentity == nil && log.CostIdentity == nil && log.ExclusionIdentity == nil &&
 				old.ChannelID == log.ChannelID && old.CreatedAt == log.CreatedAt &&
-				old.RequestID == log.RequestID && old.Type == log.Type && old.RelayKeyIdentity.ChannelID == log.ChannelID {
-				log.RelayKeyIdentity = old.RelayKeyIdentity
+				old.RequestID == log.RequestID && old.Type == log.Type && old.ExclusionIdentity == nil {
+				if old.CostIdentity != nil && nativeRequestKeyEvidence(old) != nil {
+					log.CostIdentity = old.CostIdentity
+				} else if old.CostIdentity == nil && old.RelayKeyIdentity != nil && old.RelayKeyIdentity.ChannelID == log.ChannelID {
+					log.RelayKeyIdentity = old.RelayKeyIdentity
+				}
 			}
 		}
 	}

@@ -18,7 +18,7 @@ func TestNativeAPIKeyStatusFreshnessAndIdentity(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&storage.NativeKeyInventory{}))
+	require.NoError(t, db.AutoMigrate(&storage.NativeKeyInventory{}, &storage.NativeKeyAssociation{}))
 	cipher, err := crypto.NewCipher("synthetic-status-cache-master")
 	require.NoError(t, err)
 	svc := &Service{Cipher: cipher, NativeKeys: storage.NewNativeKeys(db)}

@@ -17,6 +17,7 @@ export function consumptionProfit(data?: Coverage | null, consumption = data?.re
 export function reportedCost(fact: Pick<MarginFact, "quality" | "cost">) {
   switch (fact.quality) {
     case "exact":
+    case "cost_only_exact":
     case "estimated":
     case "backfilled_estimate":
       return fact.cost

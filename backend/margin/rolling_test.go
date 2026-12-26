@@ -40,6 +40,89 @@ func (u *rollingUsage) GetMarginUsageByKey(_ context.Context, id uint, version s
 	return u.scan(id, version, start, end, keys)
 }
 
+func TestNativeCostOnlyBillsRemainSeparateFromOrdinaryHours(t *testing.T) {
+	for _, scenario := range []string{"verified", "media", "mixed_owner", "untrusted_count", "partial_bill", "rotated_account", "no_basis", "early"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newSettlementSnapshot(t, true)
+			account, err := f.svc.channels.FindByID(2)
+			require.NoError(t, err)
+			start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+			end := start.Add(2 * time.Hour)
+			readThrough := end.Add(storage.MarginAuditLag)
+			ordinary, cost := f.down.logs[0], f.down.logs[1]
+			ordinary.CreatedAt, ordinary.NativeAuditBasis = start, "standard"
+			b := *cost.NativeBinding
+			b.DownstreamChannelID = 11
+			cost.ChannelID, cost.NativeBinding = 11, &b
+			cost.CreatedAt, cost.NativeAuditBasis = start.Add(time.Hour), "verified"
+			cost.NativeCostAccountVersion = storage.NativeAccountVersion(account)
+			switch scenario {
+			case "media":
+				cost.NativeBillingBasis = "media_or_mixed"
+			case "rotated_account":
+				cost.NativeCostAccountVersion = "different"
+			case "no_basis":
+				cost.NativeAuditBasis = ""
+			case "early":
+				readThrough = readThrough.Add(-time.Second)
+			}
+			f.down.logs = []downstream.MarginLog{ordinary, cost}
+			f.svc.upstream = &rollingUsage{f.up, func(id uint, version string, from, until time.Time, keys []int64) (map[int64]*connector.MarginUsageResult, error) {
+				require.Equal(t, storage.ProbeAccountVersion(account), version)
+				require.Equal(t, []int64{20}, keys)
+				result := &connector.MarginUsageResult{AuditReady: scenario != "partial_bill", QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{
+					{CreatedAt: start, Quota: 30}, {CreatedAt: start.Add(time.Hour), Quota: 60},
+				}}
+				if scenario == "untrusted_count" || scenario == "mixed_owner" {
+					result.Records = append(result.Records, result.Records[1])
+				}
+				return map[int64]*connector.MarginUsageResult{20: result}, nil
+			}}
+			if scenario == "mixed_owner" {
+				other := ordinary
+				other.CreatedAt = cost.CreatedAt
+				f.down.logs = append(f.down.logs, other)
+			}
+			require.NoError(t, f.svc.settle(t.Context(), start, end, false, readThrough))
+			rows, err := f.svc.Detail("channel", "10", start, end)
+			require.NoError(t, err)
+			require.NotEmpty(t, rows)
+			require.Equal(t, storage.MarginQualityExact, rows[0].Quality)
+			require.InDelta(t, .1, rows[0].Cost, 1e-9)
+			require.Positive(t, rows[0].ExpectedCost)
+			observations, err := f.svc.Detail("channel", "11", start, end)
+			require.NoError(t, err)
+			require.Len(t, observations, 1)
+			row := observations[0]
+			require.Equal(t, 3.0, row.Revenue)
+			require.Zero(t, row.ExpectedCost)
+			require.Zero(t, row.ExpectedRevenue)
+			require.False(t, row.CanCalibrateRate())
+			require.Nil(t, storage.AggregateMargins(observations).Cost)
+			summary, err := f.svc.Summary(t.Context(), start, end)
+			require.NoError(t, err)
+			require.NotNil(t, summary.Cost)
+			if scenario != "verified" && scenario != "media" {
+				require.Equal(t, storage.MarginQualityIncomplete, row.Quality)
+				require.Zero(t, row.Cost)
+				require.Nil(t, row.AuditQuote)
+				require.InDelta(t, .1, *summary.Cost, 1e-9)
+				return
+			}
+			require.Equal(t, storage.MarginQualityCostOnly, row.Quality)
+			require.InDelta(t, .2, row.Cost, 1e-9)
+			require.InDelta(t, .3, *summary.Cost, 1e-9)
+			if scenario == "media" {
+				require.Equal(t, storage.NativeNonRatioCalculation, row.CalculationVersion)
+				require.Nil(t, row.AuditQuote)
+			} else {
+				require.NotNil(t, row.AuditQuote)
+				require.Equal(t, "verified", row.AuditQuote.Basis)
+			}
+		})
+	}
+}
+
 func TestHourlyReviewIsolatedAndIdempotent(t *testing.T) {
 	f := newSettlementSnapshot(t, true)
 	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)

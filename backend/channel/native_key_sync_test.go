@@ -59,7 +59,7 @@ func TestNativeKeySync(t *testing.T) {
 				require.NoError(t, db.Raw(query).Scan(&name).Error)
 				require.Equal(t, "native_sync_test", name)
 			}
-			for _, model := range []any{&storage.Channel{}, &storage.AuthSession{}, &storage.NativeKeyInventory{}} {
+			for _, model := range []any{&storage.Channel{}, &storage.AuthSession{}, &storage.NativeKeyInventory{}, &storage.NativeKeyAssociation{}} {
 				require.False(t, db.Migrator().HasTable(model))
 				require.NoError(t, db.AutoMigrate(model))
 				if engine != "sqlite" {

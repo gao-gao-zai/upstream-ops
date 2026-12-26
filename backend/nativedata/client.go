@@ -84,6 +84,7 @@ type Log struct {
 	BilledGroupRatio  *float64          `json:"billed_group_ratio,omitempty"`
 	RelayKeyIdentity  *RelayKeyIdentity `json:"relay_key_identity,omitempty"`
 	ExclusionIdentity *RelayKeyIdentity `json:"exclusion_identity,omitempty"`
+	CostIdentity      *RelayKeyIdentity `json:"cost_identity_v1,omitempty"`
 	ID                int64             `json:"id"`
 	UserID            int64             `json:"user_id"`
 	CreatedAt         int64             `json:"created_at"`

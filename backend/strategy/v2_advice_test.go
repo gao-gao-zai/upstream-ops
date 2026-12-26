@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -106,6 +107,92 @@ func TestV2AdviceLeavesAutomaticPlanAndGrantsIntact(t *testing.T) {
 			for i, ch := range view["channels"].([]any) {
 				require.Equal(t, float64(row.Proposal.Channels[i]), ch.(map[string]any)["id"])
 				require.Equal(t, float64(row.Proposal.Weights[i]), ch.(map[string]any)["weight"])
+			}
+		})
+	}
+}
+
+func TestV2CostOnlyRequiresCurrentAuditedBillAndNeverAuthorizes(t *testing.T) {
+	for _, scenario := range []string{"verified", "no_bill", "other_terms", "mismatch", "shared", "media", "same_account", "expired", "overcharge", "partial", "wrong_provider", "legacy_override", "old_worker"} {
+		t.Run(scenario, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			p, state, signals := v2Fixture(now, .12, .15)
+			v2NativeBindings(state, 1, now)
+			ch := &state.Channels[0]
+			ch.NativeAssociationStatus, ch.Type, ch.Binding = nativedata.CostOnly, 17, nil
+			a := &ch.NativeCostAssociations[0]
+			a.Epoch, a.SourceVersion, a.CredentialVersion, a.Reason = digest("epoch"), digest("account"), digest("gateway"), nativedata.CostOnly
+			expiry := now.Add(time.Minute)
+			a.ValidUntil = &expiry
+			if scenario == "same_account" {
+				a.UpstreamChannelID = 2
+			}
+			start := now.Truncate(time.Hour).Add(-4 * time.Hour)
+			f := storage.MarginFact{
+				DownstreamID: 1, DownstreamChannelID: ch.ID, UpstreamChannelID: a.UpstreamChannelID, UpstreamKeyID: a.UpstreamKeyID,
+				DownstreamGroup: "g", ModelName: "model", CalculationVersion: storage.NativeRatioCalculation,
+				Quality: storage.MarginQualityCostOnly, BucketStart: start, BucketEnd: start.Add(time.Hour),
+				UpdatedAt: now.Add(-time.Minute), SettlementStatus: "settled", Revenue: 1, Cost: .6,
+				AuditQuote: &storage.MarginAuditQuote{Basis: a.AuditBasis(), Dimensions: 1, Requests: 1, Charges: 1, Expected: .6},
+			}
+			require.NotEmpty(t, f.AuditQuote.Basis)
+			switch scenario {
+			case "no_bill":
+				f.AuditQuote = nil
+			case "other_terms":
+				a.SourceVersion = digest("changed")
+			case "mismatch":
+				f.AuditQuote.Charges++
+			case "shared":
+				ch.Groups = []string{"g", "other"}
+			case "media":
+				f.CalculationVersion = storage.NativeNonRatioCalculation
+			case "expired":
+				a.ValidUntil = &now
+			case "overcharge":
+				f.Cost = 2
+			case "partial":
+				f.AuditQuote.Dimensions++
+			case "wrong_provider":
+				ch.Type = 1
+			case "legacy_override":
+				override := .12
+				ch.Binding = &storage.DownstreamKeyBinding{DownstreamID: 1, DownstreamChannelID: ch.ID, UpstreamKeyID: a.UpstreamKeyID,
+					UpstreamChannelID: a.UpstreamChannelID, UpstreamKeyGroup: a.GroupName, UpstreamRatio: a.Ratio, UpstreamRatioOverride: &override}
+			case "old_worker":
+				ch.NativeAssociationStatus = "unsupported_provider"
+			}
+			svc := &Service{}
+			input := adviceInputs{policy: p, signals: signals, contracts: observedContracts{2: .15}, native: true, facts: []storage.MarginFact{f}}
+			input.capture(state, nil)
+			health := healthSummary{downstreamID: 1, used: true}
+			before, actions, scenarios, err := svc.buildPlan(p, state, input.facts, nil, signals, health, "scheduler", now)
+			require.NoError(t, err)
+			result := V2Advice{ObservedAt: now, DownstreamID: 1, ValidUntil: now.Add(5 * time.Minute)}
+			input.solve(&result)
+			after, next, checks, err := svc.buildPlan(p, state, input.facts, nil, signals, health, "scheduler", now)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			require.Equal(t, actions, next)
+			require.Equal(t, scenarios, checks)
+			require.Equal(t, storage.MarginQualityCostOnly, input.facts[0].Quality)
+			require.Equal(t, observedContracts{2: .15}, input.contracts)
+			require.False(t, ch.NativeBinding)
+			if scenario != "legacy_override" {
+				require.Nil(t, ch.Binding)
+			}
+			require.Len(t, result.Groups, 1)
+			row := result.Groups[0]
+			if scenario == "verified" {
+				require.NotNil(t, row.Proposal, row.Explanation)
+				require.Equal(t, []int64{1}, row.CostOnlyChannels)
+				require.Equal(t, expiry, result.ValidUntil)
+				for _, action := range next {
+					require.Equal(t, "notify_only", action.ActionType)
+				}
+			} else {
+				require.Nil(t, row.Proposal)
+				require.Equal(t, "blocked", row.Kind)
 			}
 		})
 	}

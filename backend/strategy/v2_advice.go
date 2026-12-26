@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/nativedata"
 	"github.com/bejix/upstream-ops/backend/optimizer"
 	"github.com/bejix/upstream-ops/backend/simulator"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -74,6 +75,7 @@ func (counts *V2AdviceScope) classify(enabled int, ratio float64, configured boo
 
 type V2GroupAdvice struct {
 	Group          string      `json:"group"`
+	CostOnlyChannels []int64   `json:"cost_only_channels,omitempty"`
 	LiveV2         bool        `json:"live_v2,omitempty"`
 	Kind           string      `json:"decision_kind"`
 	Reason         string      `json:"reason_code,omitempty"`
@@ -137,6 +139,9 @@ const (
 
 func (in adviceInputs) solve(result *V2Advice) {
 	channels := evidenceChannelsFor(in.channels, result.DownstreamID, in.native, func(string) bool { return true })
+	if in.native {
+		in.prepareCostOnlyAdvice(channels, result)
+	}
 	byID := make(map[int64]downstream.RemoteChannel, len(channels))
 	byGroup := map[string][]downstream.RemoteChannel{}
 	memberships := make(map[int64]int, len(channels))
@@ -243,6 +248,9 @@ func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.R
 		if ch.Status != 1 {
 			continue
 		}
+		if ch.NativeAssociationStatus == nativedata.CostOnly {
+			row.CostOnlyChannels = append(row.CostOnlyChannels, ch.ID)
+		}
 		if len(row.CurrentPrimary) == 0 || ch.Priority > priority {
 			priority = ch.Priority
 			row.CurrentPrimary = row.CurrentPrimary[:0]
@@ -259,6 +267,9 @@ func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.R
 	}
 	for _, id := range row.CurrentPrimary {
 		if byID[id].Binding == nil {
+			if byID[id].NativeAssociationStatus == nativedata.CostOnly {
+				return block("cost_only_unverified", "主路仅有成本归属，需独用渠道、有效合同及与当前凭据一致的完整按量账单")
+			}
 			return block("no_primary_contract", "实际主路存在未绑定渠道，无法核对合同价")
 		}
 	}

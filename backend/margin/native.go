@@ -102,6 +102,7 @@ type nativeRequests struct {
 	facts           map[nativeFactKey]*storage.MarginFact
 	quotes          map[*storage.MarginFact]nativeHourlyQuote
 	keyChannels     map[usageKey]map[int64]bool
+	costAccounts    map[nativeCostBucket]string
 	unknownHours    map[int64]bool
 	unknownCount    int
 	missingIdentity int
@@ -117,10 +118,12 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		facts:        map[nativeFactKey]*storage.MarginFact{},
 		quotes:       map[*storage.MarginFact]nativeHourlyQuote{},
 		keyChannels:  map[usageKey]map[int64]bool{},
+		costAccounts: map[nativeCostBucket]string{},
 		unknownHours: map[int64]bool{},
 		unproven:     map[nativeCostBucket]bool{},
 	}
 	partial := false
+	ordinary := map[nativeCostBucket]bool{}
 	for _, entry := range logs {
 		if entry.CreatedAt.Before(start) || !entry.CreatedAt.Before(end) {
 			continue
@@ -134,13 +137,25 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 		// Only request-time bindings can establish historical usage.
 		if binding != nil && binding.DownstreamID == downstreamID && binding.DownstreamChannelID == entry.ChannelID && binding.UpstreamChannelID != 0 && binding.UpstreamKeyID > 0 {
 			key.usageKey = usageKey{binding.UpstreamChannelID, binding.UpstreamKeyID}
+			bucket := nativeCostBucket{key.usageKey, key.bucket.Unix()}
 			if !entry.NativeCostIsolated {
-				requests.unproven[nativeCostBucket{key.usageKey, key.bucket.Unix()}] = true
+				requests.unproven[bucket] = true
 			}
 			if requests.keyChannels[key.usageKey] == nil {
 				requests.keyChannels[key.usageKey] = map[int64]bool{}
 			}
-			requests.keyChannels[key.usageKey][entry.ChannelID] = true
+			if version := entry.NativeCostAccountVersion; version != "" {
+				if old := requests.costAccounts[bucket]; ordinary[bucket] || old != "" && old != version {
+					version = "conflict"
+				}
+				requests.costAccounts[bucket] = version
+			} else {
+				ordinary[bucket] = true
+				requests.keyChannels[key.usageKey][entry.ChannelID] = true
+				if requests.costAccounts[bucket] != "" {
+					requests.costAccounts[bucket] = "conflict"
+				}
+			}
 		} else {
 			binding = nil
 			requests.unknownHours[key.bucket.Unix()] = true
@@ -192,10 +207,23 @@ type accountUsageSource interface {
 	GetMarginUsageByKey(context.Context, uint, string, time.Time, time.Time, []int64) (map[int64]*connector.MarginUsageResult, error)
 }
 
+// Sub2API's existing single-key bill reader pins the supplier identity
+// before and after authentication, like the NewAPI batch path.
+type versionedUsageSource interface {
+	GetProbeUsageForKey(context.Context, uint, string, connector.MarginUsageQuery) (*connector.MarginUsageResult, error)
+}
+
 func (s *Service) nativeUsage(ctx context.Context, requests *nativeRequests, start, end time.Time) (map[usageKey]bindingUsage, map[string]int, error) {
 	usage := make(map[usageKey]bindingUsage, len(requests.keyChannels))
 	sources := map[string]int{}
 	accounts := map[uint][]int64{}
+	costVersions := map[usageKey]map[string]bool{}
+	for bucket, version := range requests.costAccounts {
+		if costVersions[bucket.usageKey] == nil {
+			costVersions[bucket.usageKey] = map[string]bool{}
+		}
+		costVersions[bucket.usageKey][version] = true
+	}
 	for key, channels := range requests.keyChannels {
 		if len(channels) > 1 {
 			sources["shared_key"]++
@@ -218,6 +246,23 @@ func (s *Service) nativeUsage(ctx context.Context, requests *nativeRequests, sta
 			continue
 		}
 		grouped := canBatch && account.Type == storage.ChannelTypeNewAPI
+		pinned, canPin := s.upstream.(versionedUsageSource)
+		version := storage.NativeAccountVersion(account)
+		canVerify := account.MonitorEnabled && (grouped || canPin && account.Type == storage.ChannelTypeSub2API)
+		valid := keys[:0]
+		for _, key := range keys {
+			k := usageKey{id, key}
+			if len(requests.keyChannels[k]) == 0 && !(canVerify && costVersions[k][version]) {
+				sources["cost_account_unverified"]++
+				usage[k] = bindingUsage{quality: storage.MarginQualityIncomplete}
+				continue
+			}
+			valid = append(valid, key)
+		}
+		keys = valid
+		if len(keys) == 0 {
+			continue
+		}
 		var results map[int64]*connector.MarginUsageResult
 		if grouped {
 			results, err = batch.GetMarginUsageByKey(ctx, id, storage.ProbeAccountVersion(account), start, end, keys)
@@ -227,17 +272,32 @@ func (s *Service) nativeUsage(ctx context.Context, requests *nativeRequests, sta
 			}
 		}
 		for _, key := range keys {
+			k := usageKey{id, key}
+			costRead := canVerify && costVersions[k][version]
 			result := results[key]
 			if !grouped {
-				result, err = s.upstream.GetMarginUsage(ctx, id, connector.MarginUsageQuery{Start: start, End: end, KeyID: key})
+				query := connector.MarginUsageQuery{Start: start, End: end, KeyID: key}
+				if costRead {
+					result, err = pinned.GetProbeUsageForKey(ctx, id, storage.ProbeAccountVersion(account), query)
+				} else {
+					result, err = s.upstream.GetMarginUsage(ctx, id, query)
+				}
 				if err != nil {
 					result = nil
 				}
 			}
-			k := usageKey{id, key}
+			receipt := costRead && result != nil && result.AuditReady && result.CumulativeUsage == nil && !result.UnstableRecords
+			if len(requests.keyChannels[k]) == 0 && !receipt {
+				sources["cost_receipt_unverified"]++
+				usage[k] = bindingUsage{quality: storage.MarginQualityIncomplete}
+				continue
+			}
 			value, source, err := s.nativeUsageResult(k, result, start, end)
 			if err != nil {
 				return nil, nil, err
+			}
+			if receipt {
+				value.costAccount = version
 			}
 			usage[k] = value
 			sources[source]++
@@ -331,6 +391,12 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 		if outcome == string(storage.MarginQualityExact) {
 			requests.checkHourlyQuote(rows, usage.auditCounts[rows[0].BucketStart], recharges[key])
 		}
+		if version := requests.costAccounts[key]; version != "" {
+			if version != usage.costAccount {
+				outcome = "cost_account_unverified"
+			}
+			outcome = requests.finishCostOnly(rows, usage.auditCounts[rows[0].BucketStart], outcome)
+		}
 		requests.outcomes[outcome]++
 	}
 
@@ -343,6 +409,35 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 	}
 	storage.SortMarginFactsForStableOutput(out)
 	return out, nil
+}
+
+// Legacy readers know neither this quality nor a price estimate for it.
+// Keep the quote private and require one complete, stable key-hour receipt
+// even for media. A media receipt can report payment but never a token rate.
+func (requests *nativeRequests) finishCostOnly(rows []*storage.MarginFact, billed int, outcome string) string {
+	verified := outcome == string(storage.MarginQualityExact) && billed > 0
+	basis := requests.quotes[rows[0]].basis
+	count := 0
+	for _, f := range rows {
+		q := requests.quotes[f]
+		count += q.count
+		verified = verified && !q.incomplete && q.basis == basis && basis != "" && q.count > 0 &&
+			f.SettlementStatus == "settled" && f.Cost > 0 && f.Revenue > 0 &&
+			(f.CalculationVersion == storage.NativeNonRatioCalculation || f.AuditQuote != nil)
+	}
+	verified = verified && count == billed
+	for _, f := range rows {
+		f.ExpectedCost, f.ExpectedRevenue = 0, 0
+		if verified {
+			f.Quality = storage.MarginQualityCostOnly
+		} else {
+			f.Cost, f.UpstreamQuota, f.Quality, f.AuditQuote = 0, 0, storage.MarginQualityIncomplete, nil
+		}
+	}
+	if verified {
+		return string(storage.MarginQualityCostOnly)
+	}
+	return "cost_receipt_unverified"
 }
 
 type nativeHourlyQuote struct {

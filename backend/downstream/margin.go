@@ -13,6 +13,7 @@ import (
 )
 
 type MarginLog struct {
+	NativeCostAccountVersion string                        `json:"-"` // Required for cost-only supplier reads.
 	NativeBinding            *storage.DownstreamKeyBinding `json:"-"`
 	NativeCostIsolated       bool                          `json:"-"`
 	NativeIdentityMissing    bool                          `json:"-"`

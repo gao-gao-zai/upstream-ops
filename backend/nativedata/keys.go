@@ -24,6 +24,7 @@ type KeyCandidate struct {
 	Fingerprint    string   `json:"fingerprint"`
 }
 type KeyMatchRequest struct {
+	CostEvidenceV1 bool           `json:"cost_evidence_v1,omitempty"`
 	ChannelIDs []int64        `json:"channel_ids"`
 	Epoch      string         `json:"epoch"`
 	Material   string         `json:"material"`
@@ -37,6 +38,8 @@ type KeyMatch struct {
 	Reason       string `json:"reason"`
 }
 type ChannelKeyMatches struct {
+	CostCandidateID        uint       `json:"cost_candidate_id_v1,omitempty"`
+	CostChannelType        int        `json:"cost_channel_type_v1,omitempty"`
 	Endpoint               string     `json:"endpoint,omitempty"`
 	CredentialVersion      string     `json:"credential_version,omitempty"`
 	ChannelID              int64      `json:"channel_id"`
@@ -46,6 +49,9 @@ type ChannelKeyMatches struct {
 	SingleKey              bool       `json:"single_key"`
 	CompatibleCandidateIDs []uint     `json:"compatible_candidate_ids,omitempty"`
 }
+
+// CostOnly is an accounting observation, never a routing/key-control grant.
+const CostOnly = "cost_only_v1"
 
 type RelayKeyIdentity struct {
 	AliasFingerprint  string    `json:"alias_fingerprint_v1,omitempty"`

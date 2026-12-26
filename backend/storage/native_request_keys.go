@@ -17,7 +17,12 @@ type nativeRequestKey struct {
 
 func nativeRequestKeyEvidence(log nativedata.Log) *nativedata.RelayKeyIdentity {
 	identity := log.RelayKeyIdentity
-	if log.ExclusionIdentity != nil {
+	if log.CostIdentity != nil {
+		if identity != nil || log.ExclusionIdentity != nil || log.CostIdentity.Scope != nativedata.CostOnly || log.Type != 2 {
+			return nil
+		}
+		identity = log.CostIdentity
+	} else if log.ExclusionIdentity != nil {
 		if identity != nil || log.ExclusionIdentity.Scope != "exclude_only" {
 			return nil
 		}
@@ -41,6 +46,7 @@ type nativeRequestEvidence struct {
 	logID      int64
 	key        nativeRequestKey
 	selectedAt time.Time
+	costOnly   bool
 }
 
 type nativeRequestBatch struct {
@@ -55,13 +61,14 @@ func prepareNativeRequests(logs []nativedata.Log) nativeRequestBatch {
 	seen := map[int64]bool{}
 	for _, log := range logs {
 		identity := nativeRequestKeyEvidence(log)
-		if identity == nil || identity.Scope != "" {
+		if identity == nil || identity.Scope == "exclude_only" {
 			continue
 		}
 		batch.requests = append(batch.requests, nativeRequestEvidence{
 			logID:      log.ID,
 			key:        nativeRequestKey{log.ChannelID, identity.Epoch, identity.Fingerprint, identity.CredentialVersion},
 			selectedAt: identity.SelectedAt,
+			costOnly:   identity.Scope == nativedata.CostOnly,
 		})
 		if !seen[log.ChannelID] {
 			seen[log.ChannelID] = true
@@ -110,7 +117,7 @@ func (r *NativeKeys) loadRequestIntervals(ctx context.Context, downstreamID uint
 
 func (row *NativeKeyAssociation) usableAt(at time.Time) bool {
 	return row.Active && row.UpstreamChannelID != 0 && row.UpstreamKeyID > 0 &&
-		(row.Reason == "matched" || row.Reason == "manual_matched") &&
+		(row.Reason == "matched" || row.Reason == "manual_matched" || row.Reason == nativedata.CostOnly) &&
 		!row.ValidFrom.After(at) && row.ValidUntil != nil && row.ValidUntil.After(at) &&
 		(row.RetiredAt == nil || row.RetiredAt.After(at))
 }
@@ -121,7 +128,8 @@ func (intervals nativeRequestIntervals) uniqueMatch(request nativeRequestEvidenc
 		if !row.usableAt(request.selectedAt) {
 			continue
 		}
-		if chosen != nil {
+		if chosen != nil || request.costOnly != (row.Reason == nativedata.CostOnly) ||
+			request.costOnly && !validAlias(row.SourceVersion) {
 			return nil // Overlapping observations cannot establish a unique owner.
 		}
 		chosen = row

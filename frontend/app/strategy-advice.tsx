@@ -100,6 +100,11 @@ export function StrategyAdvice({ advice, policy, labels, error }: {
                         <p className="font-medium">{row.group}</p>
                         <p className="text-xs text-muted-foreground">{row.current_primary?.map((id) => `#${id}`).join(" · ") || "无启用主路"}</p>
                         {row.live_v2 && <Badge variant="outline">已由 V2 接管</Badge>}
+                        {Boolean(row.cost_only_channels?.length) && (
+                          <p className="text-xs text-warning">
+                            {row.cost_only_channels?.map((id) => `#${id}`).join(" · ")} 的成本归属仅供参考，不用于自动调价或切换。
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell>
                         <p className={proposal ? "font-medium" : "text-warning"}>{proposal ? labels[row.decision_kind] ?? row.decision_kind : "暂不建议调整"}</p>

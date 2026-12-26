@@ -70,12 +70,19 @@ func (NativeKeyAssociation) TableName() string { return "native_key_associations
 // Inventory expiry is refreshed every 30 minutes. Bind comparisons to
 // the credential and terms, not the lifespan or ID of a cache entry.
 func (a NativeKeyAssociation) AuditBasis() string {
-	if !a.Active || (a.Reason != "matched" && a.Reason != "manual_matched") || a.Epoch == "" || a.Fingerprint == "" ||
+	if !a.Active || (a.Reason != "matched" && a.Reason != "manual_matched" && a.Reason != nativedata.CostOnly) || a.Epoch == "" || a.Fingerprint == "" ||
 		a.DownstreamID == 0 || a.ChannelID <= 0 || a.UpstreamChannelID == 0 || a.UpstreamKeyID <= 0 || a.GroupName == "" || a.Ratio <= 0 {
 		return ""
 	}
-	raw, err := json.Marshal([]any{a.DownstreamID, a.ChannelID, a.UpstreamChannelID, a.UpstreamKeyID, a.Epoch,
-		a.Fingerprint, a.CredentialVersion, a.GroupName, a.Ratio, a.RechargeMode, a.RechargeMultiplier})
+	terms := []any{a.DownstreamID, a.ChannelID, a.UpstreamChannelID, a.UpstreamKeyID, a.Epoch,
+		a.Fingerprint, a.CredentialVersion, a.GroupName, a.Ratio, a.RechargeMode, a.RechargeMultiplier}
+	if a.Reason == nativedata.CostOnly {
+		if !validAlias(a.SourceVersion) || !validAlias(a.CredentialVersion) || !validAlias(a.Epoch) || !validAlias(a.Fingerprint) {
+			return ""
+		}
+		terms = append(terms, a.Reason, a.SourceVersion)
+	}
+	raw, err := json.Marshal(terms)
 	if err != nil {
 		return ""
 	}
@@ -145,11 +152,20 @@ func (r *NativeKeys) Find(ctx context.Context, channelID uint, keyID int64, epoc
 	return &out, err
 }
 func (r *NativeKeys) Invalidate(channelID uint, keyID int64) error {
-	query := r.db.Model(&NativeKeyInventory{}).Where("channel_id = ?", channelID)
-	if keyID > 0 {
-		query = query.Where("key_id = ?", keyID)
-	}
-	return query.Update("valid_until", time.Now().UTC()).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		inventory := tx.Model(&NativeKeyInventory{}).Where("channel_id = ?", channelID)
+		intervals := tx.Model(&NativeKeyAssociation{}).Where("upstream_channel_id = ? AND retired_at IS NULL AND reason = ?", channelID, nativedata.CostOnly)
+		if keyID > 0 {
+			inventory = inventory.Where("key_id = ?", keyID)
+			intervals = intervals.Where("upstream_key_id = ?", keyID)
+		}
+		if err := inventory.Update("valid_until", now).Error; err != nil {
+			return err
+		}
+		// Do not leave a revoked observation usable until the next poll.
+		return intervals.Update("retired_at", now).Error
+	})
 }
 func (r *NativeKeys) Candidates(ctx context.Context, epoch string) ([]NativeKeyInventory, error) {
 	var out []NativeKeyInventory
@@ -168,6 +184,25 @@ func (r *NativeKeys) Replace(ctx context.Context, downstreamID uint, channelID i
 		var parent Downstream
 		if err := query.First(&parent, downstreamID).Error; err != nil {
 			return err
+		}
+		// A key may have been revoked or changed during the socket call.
+		// Serialize this verification with Invalidate before opening an interval.
+		for _, row := range rows {
+			if row.Reason != nativedata.CostOnly {
+				continue
+			}
+			var fresh NativeKeyInventory
+			check := tx.Where("channel_id = ? AND key_id = ? AND epoch = ?", row.UpstreamChannelID, row.UpstreamKeyID, row.Epoch)
+			if tx.Dialector.Name() != "sqlite" {
+				check = check.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := check.First(&fresh).Error; err != nil {
+				return err
+			}
+			if !fresh.MetadataReady || !fresh.ValidUntil.After(time.Now()) || row.ValidUntil == nil || fresh.ValidUntil.Before(*row.ValidUntil) ||
+				fresh.Fingerprint != row.Fingerprint || fresh.AccountVersion != row.SourceVersion || fresh.GroupName != row.GroupName || fresh.Ratio != row.Ratio {
+				return errors.New("cost inventory changed during matching")
+			}
 		}
 		var current []NativeKeyAssociation
 		if err := tx.Where("downstream_id = ? AND channel_id = ? AND retired_at IS NULL", downstreamID, channelID).Order("id ASC").Find(&current).Error; err != nil {

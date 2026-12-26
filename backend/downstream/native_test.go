@@ -276,6 +276,118 @@ func (f *nativeMatcherFixture) MatchKeys(_ context.Context, input nativedata.Key
 	return &f.page, nil
 }
 
+func TestNativeCostOnlyInventoryAndRequestLifetime(t *testing.T) {
+	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "cost-only.db")})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&storage.Channel{}, &storage.Downstream{}, &storage.NativeKeyInventory{}, &storage.NativeKeyAssociation{}))
+	cipher, err := crypto.NewCipher("synthetic-observation-key")
+	require.NoError(t, err)
+	repo := storage.NewNativeKeys(db)
+	svc := NewService(storage.NewDownstreams(db), cipher)
+	svc.SetNativeKeyRepository(repo)
+	reader := &nativeMatcherFixture{nativeReaderFixture: nativeReaderFixture{site: "https://gateway.example.test"}}
+	attached, err := svc.AttachNative(t.Context(), reader)
+	require.NoError(t, err)
+	require.True(t, attached)
+	relay := "https://relay.example.test/tenant"
+	account := storage.Channel{Name: "one", Type: storage.ChannelTypeNewAPI, SiteURL: "https://management.example.test", RelayURLs: []string{relay}}
+	require.NoError(t, db.Create(&account).Error)
+	now := time.Now().UTC()
+	item := storage.NativeKeyInventory{ChannelID: account.ID, KeyID: 18, Fingerprint: strings.Repeat("b", 64),
+		Epoch: nativedata.FingerprintEpoch(cipher.NativeFingerprintKey()), AccountVersion: storage.NativeAccountVersion(&account),
+		GroupName: "up", Ratio: .25, MetadataReady: true, ObservedAt: now.Add(-time.Minute), ValidUntil: now.Add(10 * time.Minute)}
+	require.NoError(t, repo.Observe(t.Context(), &item))
+	channels := []RemoteChannel{{ID: 10, Status: 1, Type: 24, Groups: []string{"g"}}}
+	match := nativedata.ChannelKeyMatches{ChannelID: 10, Endpoint: relay, Reason: nativedata.CostOnly, CostCandidateID: item.ID,
+		CostChannelType: 24, SourceVersion: strings.Repeat("c", 64), CredentialVersion: strings.Repeat("d", 64)}
+	reader.matchRequest = func(input nativedata.KeyMatchRequest) (*nativedata.KeyMatchPage, error) {
+		require.True(t, input.CostEvidenceV1)
+		return &nativedata.KeyMatchPage{Channels: []nativedata.ChannelKeyMatches{match}}, nil
+	}
+	before := controlStateHash(channels, nil)
+	require.NoError(t, svc.reconcileNativeKeys(t.Context(), channels))
+	ch := &channels[0]
+	require.Equal(t, before, controlStateHash(channels, nil))
+	require.Nil(t, ch.Binding)
+	require.False(t, ch.NativeBinding)
+	require.Empty(t, ch.NativeAssociations)
+	require.Equal(t, nativedata.CostOnly, ch.NativeAssociationStatus)
+	require.Len(t, ch.NativeCostAssociations, 1)
+	row := ch.NativeCostAssociations[0]
+	require.Equal(t, item.AccountVersion, row.SourceVersion)
+	require.NotEmpty(t, row.AuditBasis())
+	public, err := json.Marshal(ch)
+	require.NoError(t, err)
+	require.NotContains(t, string(public), item.Fingerprint)
+	require.NotContains(t, string(public), "upstream_key_id")
+	selected := row.ValidFrom.Add(time.Second)
+	evidence := nativedata.RelayKeyIdentity{Scope: nativedata.CostOnly, ChannelID: ch.ID, Epoch: row.Epoch, SelectedAt: selected,
+		Fingerprint: row.Fingerprint, CredentialVersion: row.CredentialVersion, AliasFingerprint: strings.Repeat("a", 64)}
+	request := nativedata.Log{ID: 1, Type: 2, ChannelID: ch.ID, CreatedAt: selected.Unix(), CostIdentity: &evidence}
+	reader.logRows = []nativedata.Log{request}
+	logs, err := svc.MarginLogs(t.Context(), selected.Add(-time.Second), selected.Add(time.Second))
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.NotNil(t, logs[0].NativeBinding)
+	require.Equal(t, item.KeyID, logs[0].NativeBinding.UpstreamKeyID)
+	require.Equal(t, row.AuditBasis(), logs[0].NativeAuditBasis)
+	require.Equal(t, item.AccountVersion, logs[0].NativeCostAccountVersion)
+	for _, scenario := range []string{"wrong_scope", "retired", "expired", "other_key", "not_selected", "exclude", "old_wire", "two_identities"} {
+		id, log := evidence, request
+		log.CostIdentity = &id
+		switch scenario {
+		case "wrong_scope":
+			id.Scope = ""
+		case "retired":
+			id.CredentialVersion = strings.Repeat("a", 64)
+		case "expired":
+			id.SelectedAt = *row.ValidUntil
+			log.CreatedAt = id.SelectedAt.Unix()
+		case "other_key":
+			id.Fingerprint = strings.Repeat("d", 64)
+		case "not_selected":
+			id.SelectedAt = row.ValidFrom.Add(-time.Second)
+		case "exclude":
+			id.Scope = "exclude_only"
+			log.ExclusionIdentity, log.CostIdentity = &id, nil
+		case "old_wire":
+			id.Scope = ""
+			log.RelayKeyIdentity, log.CostIdentity = &id, nil
+		case "two_identities":
+			log.RelayKeyIdentity = &id
+		}
+		owners, err := repo.RequestAssociations(t.Context(), svc.nativeID, []nativedata.Log{log})
+		require.NoError(t, err)
+		require.Empty(t, owners, scenario)
+	}
+	require.NoError(t, repo.Invalidate(item.ChannelID, item.KeyID))
+	active, err := repo.Current(t.Context(), svc.nativeID, ch.ID)
+	require.NoError(t, err)
+	require.Empty(t, active)
+	_, err = repo.Replace(t.Context(), svc.nativeID, ch.ID, []storage.NativeKeyAssociation{row})
+	require.Error(t, err, "a stale private match must not resurrect a revoked interval")
+	require.NoError(t, repo.Observe(t.Context(), &item))
+	match.Endpoint += "/v1"
+	require.NoError(t, svc.reconcileNativeKeys(t.Context(), channels))
+	require.Equal(t, "cost_endpoint_unverified", ch.NativeAssociationStatus)
+	require.Empty(t, ch.NativeCostAssociations)
+	match.Endpoint = relay
+	override := .2
+	ch.Binding = &storage.DownstreamKeyBinding{DownstreamChannelID: ch.ID, UpstreamChannelID: item.ChannelID, UpstreamKeyID: item.KeyID, UpstreamKeyGroup: "up", UpstreamRatio: .25, UpstreamRatioOverride: &override}
+	require.NoError(t, svc.reconcileNativeKeys(t.Context(), channels))
+	require.Equal(t, "cost_binding_conflict", ch.NativeAssociationStatus)
+	require.Empty(t, ch.NativeCostAssociations)
+	require.Equal(t, &override, ch.Binding.UpstreamRatioOverride)
+	ch.Binding = nil
+	match.Reason, match.CostCandidateID = "unsupported_provider", 0
+	require.NoError(t, svc.reconcileNativeKeys(t.Context(), channels))
+	require.Equal(t, "unsupported_provider", ch.NativeAssociationStatus)
+	require.Nil(t, ch.Binding)
+}
+
 func TestNativeBoundRelayInventory(t *testing.T) {
 	db, err := storage.Open(storage.DBConfig{Path: filepath.Join(t.TempDir(), "bound-relay.db")})
 	require.NoError(t, err)

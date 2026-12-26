@@ -14,6 +14,7 @@ it("keeps the margin on its billed revenue and never projects partial coverage",
 
 it("distinguishes a real zero charge from a missing amount", () => {
   expect(reportedCost({ quality: "exact", cost: 0 })).toBe(0)
+  expect(reportedCost({ quality: "cost_only_exact", cost: 3 })).toBe(3)
   expect(reportedCost({ quality: "estimated", cost: 10 })).toBe(10)
   expect(reportedCost({ quality: "backfilled_estimate", cost: 2 })).toBe(2)
   expect(reportedCost({ quality: "incomplete", cost: 0 })).toBeNull()

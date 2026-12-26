@@ -17,6 +17,10 @@ import (
 const (
 	NativeRatioCalculation    = 2
 	NativeNonRatioCalculation = 3
+
+	// Only the reporting queries below include this quality. Keep the
+	// execution/temporary-price whitelist in AggregateMargins unchanged.
+	MarginQualityCostOnly MarginQuality = "cost_only_exact"
 )
 
 // Never confirm a declared rate against its own backfill or a prorated
@@ -302,7 +306,8 @@ func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough t
 		if old.SettlementStatus != "settled" {
 			continue
 		}
-		covered := old.Quality == MarginQualityExact || old.Quality == MarginQualityEstimated || old.Quality == MarginQualityBackfilledEstimate
+		exact := old.Quality == MarginQualityExact || old.Quality == MarginQualityCostOnly
+		covered := exact || old.Quality == MarginQualityEstimated || old.Quality == MarginQualityBackfilledEstimate
 		if old.CalculationVersion == 1 || covered && old.BucketEnd.Before(retainedFrom) {
 			keepHour[k.hour] = true
 			continue
@@ -318,11 +323,12 @@ func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough t
 		if f.DownstreamQuota != old.DownstreamQuota || f.Revenue != old.Revenue {
 			r.changed = true
 		}
-		if old.Quality == MarginQualityExact {
+		if exact {
 			r.oldCost += old.Cost
 		}
 		if f.SettlementStatus != "settled" || worstMarginQuality([]MarginQuality{old.Quality, f.Quality}) != old.Quality ||
-			old.Quality == MarginQualityExact && old.Cost > 0 && f.Cost == 0 ||
+			exact && old.Cost > 0 && f.Cost == 0 ||
+			old.Quality == MarginQualityCostOnly && f.Quality != MarginQualityCostOnly ||
 			old.AuditQuote != nil && (f.AuditQuote == nil && readThrough.Before(old.BucketEnd.Add(MarginAuditLag)) ||
 				f.AuditQuote != nil && f.AuditQuote.Charges < old.AuditQuote.Charges) {
 			r.keep = true
@@ -401,9 +407,9 @@ func marginAggregateMetricsSelect(db *gorm.DB) string {
 	return fmt.Sprintf(`COALESCE(SUM(revenue), 0) AS revenue,
 		COALESCE(SUM(expected_revenue), 0) AS expected_revenue,
 		COALESCE(SUM(expected_cost), 0) AS expected_cost,
-		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN revenue ELSE 0 END), 0) AS covered_revenue,
-		COALESCE(SUM(CASE WHEN quality IN ('exact', 'estimated', 'backfilled_estimate') THEN cost ELSE 0 END), 0) AS covered_cost,
-		COALESCE(MAX(CASE quality WHEN 'exact' THEN 0 WHEN 'estimated' THEN 1 WHEN 'backfilled_estimate' THEN 2 WHEN 'incomplete' THEN 3 ELSE 4 END), 4) AS quality_rank,
+		COALESCE(SUM(CASE WHEN quality IN ('exact', 'cost_only_exact', 'estimated', 'backfilled_estimate') THEN revenue ELSE 0 END), 0) AS covered_revenue,
+		COALESCE(SUM(CASE WHEN quality IN ('exact', 'cost_only_exact', 'estimated', 'backfilled_estimate') THEN cost ELSE 0 END), 0) AS covered_cost,
+		COALESCE(MAX(CASE quality WHEN 'exact' THEN 0 WHEN 'cost_only_exact' THEN 0 WHEN 'estimated' THEN 1 WHEN 'backfilled_estimate' THEN 2 WHEN 'incomplete' THEN 3 ELSE 4 END), 4) AS quality_rank,
 		COALESCE(MAX(CASE WHEN settlement_status <> 'settled' THEN 1 ELSE 0 END), 0) AS pending,
 		CAST(MAX(updated_at) AS %s) AS updated_at`, cast)
 }
@@ -647,7 +653,11 @@ func AggregateMargins(facts []MarginFact) MarginAggregate {
 				bucketExpected[bucket] += fact.ExpectedCost
 			}
 		}
-		qualities = append(qualities, fact.Quality)
+		if fact.Quality == MarginQualityCostOnly {
+			qualities = append(qualities, MarginQualityIncomplete)
+		} else {
+			qualities = append(qualities, fact.Quality)
+		}
 		if fact.SettlementStatus != "settled" {
 			result.SettlementStatus = fact.SettlementStatus
 		}

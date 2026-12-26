@@ -242,6 +242,13 @@ func (s *Service) observeNativeKey(ctx context.Context, c *storage.Channel, meta
 			item.ValidUntil = minTime(item.ValidUntil, metadata.ExpiresAt.UTC())
 		}
 	}
+	if err == nil && previous.ValidUntil.After(now) && (previous.Fingerprint != item.Fingerprint ||
+		previous.AccountVersion != item.AccountVersion || previous.GroupName != item.GroupName || previous.Ratio != item.Ratio ||
+		!item.MetadataReady || item.ValidUntil.Before(previous.ValidUntil)) {
+		if s.NativeKeys.Invalidate(c.ID, metadata.ID) != nil {
+			return false
+		}
+	}
 	return s.NativeKeys.Observe(ctx, &item) == nil
 }
 

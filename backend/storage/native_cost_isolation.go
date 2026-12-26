@@ -105,7 +105,7 @@ func (r *NativeKeys) IsolatedRequestCosts(ctx context.Context, downstreamID uint
 	for _, log := range logs {
 		hour := time.Unix(log.CreatedAt, 0).Truncate(time.Hour).Unix()
 		if owner, ok := owners[log.ID]; ok {
-			evidence[log.ID] = log.RelayKeyIdentity
+			evidence[log.ID] = nativeRequestKeyEvidence(log)
 			if known[hour] == nil {
 				known[hour] = map[billingKey][]int64{}
 			}

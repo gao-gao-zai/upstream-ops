@@ -22,6 +22,23 @@ func TestMarginSettlementDatabaseMatrix(t *testing.T) {
 			start := time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
 			end := start.Add(2 * time.Hour)
 
+			t.Run("cost_only_reports_without_price_authority", func(t *testing.T) {
+				f := MarginFact{DownstreamID: 77, DownstreamChannelID: 19, BucketStart: start, BucketEnd: start.Add(time.Hour),
+					UpstreamChannelID: 9, UpstreamKeyID: 10, DownstreamGroup: "cost", SettlementStatus: "settled",
+					CalculationVersion: NativeRatioCalculation, Revenue: 10, Cost: 3, Quality: MarginQualityCostOnly}
+				require.NoError(t, repo.UpsertFacts([]MarginFact{f}))
+				report, err := repo.AggregateFacts(77, start, end)
+				require.NoError(t, err)
+				require.Equal(t, 3.0, report.CoveredCost)
+				require.Equal(t, 10.0, report.CoveredRevenue)
+				require.Zero(t, report.ExpectedCost)
+				rows, err := repo.ListFacts(77, start, end)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				require.Nil(t, AggregateMargins(rows).GrossMarginRate)
+				require.False(t, rows[0].CanCalibrateRate())
+			})
+
 			t.Run("private_audit_can_be_cleared", func(t *testing.T) {
 				f := MarginFact{DownstreamID: 5, DownstreamChannelID: 42, BucketStart: start, BucketEnd: start.Add(time.Hour),
 					CalculationVersion: NativeRatioCalculation, AuditQuote: &MarginAuditQuote{Basis: "sample", Dimensions: 1, Requests: 3, Charges: 4, Expected: .03}}

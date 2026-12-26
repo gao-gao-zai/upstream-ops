@@ -187,6 +187,7 @@ func (s *Service) nativeState(ctx context.Context, requireEnabled bool) (*Contro
 				state.Channels[i].Binding, state.Channels[i].NativeBinding = nil, false
 			}
 			state.Channels[i].NativeAssociations = nil
+			state.Channels[i].NativeCostAssociations = nil
 			state.Channels[i].NativeKeyDiagnostics = nil
 			state.Channels[i].NativeAssociationStatus = "unavailable"
 		}
@@ -328,6 +329,9 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 		selected := hour
 		id := row.RelayKeyIdentity
 		if id == nil {
+			id = row.CostIdentity
+		}
+		if id == nil {
 			id = row.ExclusionIdentity
 		}
 		if id != nil && !id.SelectedAt.IsZero() {
@@ -356,10 +360,10 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 		}
 		log := MarginLog{ID: row.ID, UserID: userID, CreatedAt: time.Unix(row.CreatedAt, 0), ChannelID: row.ChannelID, GroupName: row.Group, ModelName: row.ModelName, Quota: float64(row.Quota), PromptTokens: row.PromptTokens, CompletionTokens: row.CompletionTokens, CacheTokens: row.CacheTokens, NativeGroupRatio: row.BilledGroupRatio, NativeCoverageComplete: complete}
 		log.NativeBillingBasis = row.BillingBasis
-		log.NativeIdentityMissing = row.RelayKeyIdentity == nil && row.ExclusionIdentity == nil
+		log.NativeIdentityMissing = row.RelayKeyIdentity == nil && row.ExclusionIdentity == nil && row.CostIdentity == nil
 		if association, ok := associations[row.ID]; ok {
 			hour := row.CreatedAt / 3600
-			if row.RelayKeyIdentity != nil && !uncertain[billHour{hour: hour}] &&
+			if (row.RelayKeyIdentity != nil || row.CostIdentity != nil) && !uncertain[billHour{hour: hour}] &&
 				!uncertain[billHour{hour, association.UpstreamChannelID, association.UpstreamKeyID}] && association.ID != 0 {
 				basis, cached := bases[association.ID]
 				if !cached {
@@ -369,6 +373,9 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 				log.NativeAuditBasis = basis
 			}
 			log.NativeCostIsolated = isolated[row.ID]
+			if association.Reason == nativedata.CostOnly {
+				log.NativeCostAccountVersion = association.SourceVersion
+			}
 			log.NativeRechargeMultiplier = association.RechargeMultiplier
 			log.NativeRechargeMode = association.RechargeMode
 			log.NativeBinding = &storage.DownstreamKeyBinding{DownstreamID: s.nativeID, DownstreamChannelID: row.ChannelID, UpstreamChannelID: association.UpstreamChannelID, UpstreamChannelName: association.UpstreamChannelName, UpstreamKeyID: association.UpstreamKeyID, UpstreamKeyName: association.UpstreamKeyName, UpstreamKeyGroup: association.GroupName, UpstreamRatio: association.Ratio}

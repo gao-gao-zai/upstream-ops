@@ -16,7 +16,7 @@ function sample(): V2Advice {
     execution_since_observation: true, omitted_groups: 2,
     groups: [
       {
-        group: "Group A", decision_kind: "rebalance", model_check: false,
+        group: "Group A", decision_kind: "rebalance", model_check: false, cost_only_channels: [2],
         current_primary: [1, 2], current_ratio: 0.139, current_margin: 0.11,
         proposal: {
           channels: [1, 2], weights: [6000, 4000], first_share_range: [0.5999, 0.6],
@@ -40,6 +40,7 @@ it("compares the two routes locally without offering a command or a fallback for
   expect(screen.getByText("#1 W6000 · #2 W4000")).toBeVisible()
   expect(screen.getByText(/已检查 32 对.*未穷尽/)).toBeVisible()
   expect(screen.getByText(/未验证逐模型覆盖/)).toBeVisible()
+  expect(screen.getByText(/#2 的成本归属仅供参考，不用于自动调价或切换/)).toBeVisible()
   expect(screen.getByText(/执行前的推演/)).toBeVisible()
   expect(screen.getByText(/另有 2 个分组/)).toBeVisible()
   expect(screen.queryByRole("button")).toBeNull()

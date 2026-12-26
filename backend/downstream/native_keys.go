@@ -80,7 +80,7 @@ func (s *Service) resolveNativeKeysLocked(ctx context.Context, channels []Remote
 		for i := range batch {
 			ids = append(ids, batch[i].ID)
 		}
-		page, err := matcher.MatchKeys(ctx, nativedata.KeyMatchRequest{ChannelIDs: ids, Epoch: epoch, Material: nativedata.MatchMaterial(material), Candidates: candidates})
+		page, err := matcher.MatchKeys(ctx, nativedata.KeyMatchRequest{ChannelIDs: ids, Epoch: epoch, Material: nativedata.MatchMaterial(material), Candidates: candidates, CostEvidenceV1: true})
 		if err != nil {
 			return err
 		}
@@ -108,7 +108,14 @@ func (s *Service) resolveNativeKeysLocked(ctx context.Context, channels []Remote
 			if err != nil {
 				return err
 			}
-			decision := inventory.resolve(match, epoch, channel.Binding, current)
+			var decision nativeKeyDecision
+			if channel.Type == 17 || channel.Type == 24 {
+				decision = inventory.resolveCostOnly(match, epoch, channel, time.Now())
+			} else if match.CostCandidateID != 0 || match.Reason == nativedata.CostOnly {
+				return errors.New("native cost provider changed during matching")
+			} else {
+				decision = inventory.resolve(match, epoch, channel.Binding, current)
+			}
 			stored := decision.rows
 			if persist {
 				// Compare against the exact snapshot used to honor manual selections.
@@ -118,6 +125,13 @@ func (s *Service) resolveNativeKeysLocked(ctx context.Context, channels []Remote
 				}
 			}
 			channel.NativeAssociationStatus = decision.status
+			if channel.Type == 17 || channel.Type == 24 {
+				channel.NativeAssociations, channel.NativeCostAssociations = nil, nil
+				if decision.status == nativedata.CostOnly {
+					channel.NativeCostAssociations = stored
+				}
+				continue
+			}
 			channel.NativeAssociations, channel.NativeCostAssociations = nativeAssociationViews(decision.status, stored)
 			if channel.Binding != nil {
 				continue
