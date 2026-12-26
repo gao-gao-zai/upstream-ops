@@ -1,9 +1,21 @@
 // Package authz 是权限目录与授权判定的单一事实来源。
 //
 // 它同时服务两个消费者：管理端 WebUI（/api/*，人）与外部 API（/v1/*，机器凭据）。
-// 权限字符串与 externalapi 的 scope 完全一致，新增权限只加在这里，
-// externalapi 的常量逐步指向本包，避免两套词汇漂移。
+// 共享权限与 externalapi 使用相同字符串。仅供机器使用的 scope 通过
+// ExternalScopePermission 对应到管理端权限，不改变原生会话权限协议。
 package authz
+
+// ExternalScopePermission maps a machine scope to the corresponding human
+// capability. This is a one-way mapping for the issuer, never a grant to a client.
+func ExternalScopePermission(scope string) string {
+	if scope == "channels:keys:manage" {
+		return PermChannelsCredentialsWrite
+	}
+	if IsValidPermission(scope) {
+		return scope
+	}
+	return ""
+}
 
 // 权限常量。字符串一旦发布即冻结，不可改名。
 const (

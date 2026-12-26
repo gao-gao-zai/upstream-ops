@@ -217,7 +217,8 @@ func authorizeExternalKeyGrant(c *gin.Context, scopes []string) bool {
 			continue
 		}
 		p := authz.FromContext(c)
-		if p == nil || !p.Can(authz.PermExternalClientsManage) || !p.Can(authz.PermChannelsCredentialsWrite) || (!p.IsSuperAdmin && !p.AllChannels) {
+		required := authz.ExternalScopePermission(externalapi.ScopeChannelsKeysManage)
+		if required == "" || p == nil || !p.Can(authz.PermExternalClientsManage) || !p.Can(required) || (!p.IsSuperAdmin && !p.AllChannels) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "授予上游密钥管理权限需要全渠道范围和渠道凭据管理权限"})
 			return false
 		}

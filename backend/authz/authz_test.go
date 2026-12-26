@@ -10,7 +10,7 @@ import (
 func TestExpandIncludesImplications(t *testing.T) {
 	got := Expand([]string{PermChannelsManage})
 	assertContains(t, got, PermChannelsManage)
-	assertContains(t, got, PermChannelsRead) // manage ⇒ read
+	assertContains(t, got, PermChannelsRead)               // manage ⇒ read
 	assertNotContains(t, got, PermChannelsCredentialsRead) // manage 不蕴含凭据权限
 
 	got = Expand([]string{PermCaptchaManage})
@@ -96,13 +96,21 @@ func TestCatalogMatchesAllPermissions(t *testing.T) {
 	}
 }
 
-// TestExternalScopesCoveredByAuthz 防止两套词汇漂移：外部 API 的每个 scope
-// 必须存在于 authz 目录（反向不要求：authz 有管理端专用权限）。
+// Every external scope must map to a real capability on the native role wire.
 func TestExternalScopesCoveredByAuthz(t *testing.T) {
 	for _, scope := range externalapi.SupportedScopes() {
-		if !IsValidPermission(scope) {
+		if !IsValidPermission(ExternalScopePermission(scope)) {
 			t.Errorf("外部 API scope %q 不在 authz 目录中；请对齐词汇", scope)
 		}
+	}
+	machine := externalapi.ScopeChannelsKeysManage
+	if ExternalScopePermission(machine) != PermChannelsCredentialsWrite || IsValidPermission(machine) {
+		t.Fatal("外部密钥管理必须由管理端凭据权限约束，并与原生角色权限分开")
+	}
+	assertNotContains(t, Expand([]string{PermChannelsCredentialsWrite, PermExternalClientsManage}), machine)
+	assertNotContains(t, externalapi.DefaultScopes(), machine)
+	if ExternalScopePermission("unknown") != "" {
+		t.Fatal("未知 scope 不得映射到有效权限")
 	}
 }
 
