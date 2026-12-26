@@ -41,7 +41,14 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
 	useLock.RLock()
 	defer useLock.RUnlock()
-	usable, lifecycleErr := s.Channels.ProbeKeyLifecycle().ProbeKeyUsable(channelID, keyID)
+	lifecycle := s.Channels.ProbeKeyLifecycle().WithContext(ctx)
+	var usable bool
+	var lifecycleErr error
+	if request.SingleAttempt {
+		usable, lifecycleErr = lifecycle.DemandProbeUsable(channelID, keyID, request, time.Now())
+	} else {
+		usable, lifecycleErr = lifecycle.ProbeKeyUsable(channelID, keyID)
+	}
 	if lifecycleErr != nil || !usable {
 		return nil, fmt.Errorf("%w: 探测密钥尚未分配或需要人工核对", connector.ErrHealthProbeUnavailable)
 	}
@@ -50,6 +57,9 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 		return nil, fmt.Errorf("%w: 上游账号不可用", connector.ErrHealthProbeUnavailable)
 	}
 	if metadata := s.NativeAPIKeyMetadata(channel, keyID); metadata != nil {
+		if request.SingleAttempt && (metadata.UnlimitedQuota || metadata.Quota <= 0 || metadata.CrossGroupRetry) {
+			return nil, fmt.Errorf("%w: 专用密钥额度或分组策略不符合按需补测要求", connector.ErrHealthProbeUnavailable)
+		}
 		if (metadata.ExpiredTime > 0 && metadata.ExpiredTime <= time.Now().Unix()) || (metadata.ExpiresAt != nil && !metadata.ExpiresAt.After(time.Now())) {
 			return nil, fmt.Errorf("%w: 探测密钥已过期", connector.ErrHealthProbeUnavailable)
 		}
@@ -66,6 +76,12 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 	if err != nil {
 		return nil, err
 	}
+	if request.SingleAttempt {
+		// Revealing an uncached key may have waited on a supplier session.
+		if ok, err := lifecycle.DemandProbeUsable(channelID, keyID, request, time.Now()); err != nil || !ok {
+			return nil, connector.ErrHealthProbeUnavailable
+		}
+	}
 	result, err := runHealthProbe(ctx, resolved.SiteURL, resolved.ProxyURL, key, request, s.upstreamConfig())
 	if err != nil {
 		return nil, fmt.Errorf("%w: 探测请求配置无效", connector.ErrHealthProbeUnavailable)
@@ -74,6 +90,10 @@ func (s *Service) ProbeAPIKey(ctx context.Context, channelID uint, keyID int64, 
 		return result, err
 	}
 	result.FailureOrigin = "probe_key_invalid"
+	if request.SingleAttempt {
+		s.cooldownAPIKey(apiKeyCacheID{ChannelID: channelID, KeyID: keyID}, version)
+		return result, nil
+	}
 
 	refreshedKey, refreshErr := s.refreshAPIKeyAfterAuthFailure(ctx, channel, resolved, keyID, version)
 	if refreshErr != nil {
@@ -146,6 +166,9 @@ func runHealthProbe(
 		req.Header.Set("User-Agent", userAgent)
 	}
 
+	if request.SingleAttempt {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		setProbeLatency(result, startedAt)

@@ -74,8 +74,12 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 	ctx, cancel := context.WithTimeout(ctx, s.activeCollectTimeout(*settings))
 	defer cancel()
 
-	if err := s.SyncTargets(ctx); err != nil {
+	inventory, err := s.syncTargets(ctx)
+	if err != nil {
 		return fmt.Errorf("同步健康监控渠道: %w", err)
+	}
+	if force {
+		inventory = nil // demand runs only on a scheduled collection
 	}
 	item, err := s.downstream.Get()
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -104,7 +108,7 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 		collectTargets = selectDueTargets(targets, *settings, now)
 	}
 	if len(collectTargets) == 0 {
-		return s.finishCollection(ctx, activeTargets, now, *settings)
+		return s.finishCollection(ctx, activeTargets, now, *settings, inventory)
 	}
 	targetByChannel := make(map[int64]storage.HealthTarget, len(collectTargets))
 	for _, target := range collectTargets {
@@ -141,7 +145,10 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 			return err
 		}
 	}
-	if err := s.finishCollection(ctx, activeTargets, now, *settings); err != nil {
+	if !complete || readErr != nil {
+		inventory = nil
+	}
+	if err := s.finishCollection(ctx, activeTargets, now, *settings, inventory); err != nil {
 		return err
 	}
 	s.publish(ctx, eventbus.Event{
@@ -157,7 +164,7 @@ func (s *Service) collect(ctx context.Context, force bool) error {
 
 // Reconciliation and probes run even when no passive poll is due. Their
 // failures are best effort; snapshot refresh determines collection success.
-func (s *Service) finishCollection(ctx context.Context, targets []storage.HealthTarget, now time.Time, settings storage.HealthSettings) error {
+func (s *Service) finishCollection(ctx context.Context, targets []storage.HealthTarget, now time.Time, settings storage.HealthSettings, inventory []downstream.RemoteChannel) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -173,8 +180,14 @@ func (s *Service) finishCollection(ctx context.Context, targets []storage.Health
 	if err := s.reconcilePending(optional, targets, now); err != nil && s.log != nil {
 		s.log.Warn("health upstream reconciliation failed", "err", err)
 	}
-	if err := s.backfillStaleTargets(optional, targets, s.now(), settings); err != nil && s.log != nil {
-		s.log.Warn("health stale target backfill failed", "err", err)
+	if err := s.backfillStaleTargets(optional, targets, s.now(), settings); err != nil {
+		if s.log != nil {
+			s.log.Warn("health stale target backfill failed", "err", err)
+		}
+	} else if len(inventory) != 0 && s.now().Sub(now) < time.Minute {
+		if err := s.backfillDemand(optional, targets, inventory, settings); err != nil && s.log != nil {
+			s.log.Warn("health demand probe deferred", "error_type", fmt.Sprintf("%T", err))
+		}
 	}
 	return s.refreshSnapshots(ctx, s.now())
 }

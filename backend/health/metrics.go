@@ -220,10 +220,11 @@ type GroupOverview struct {
 }
 
 type SettingsView struct {
-	Defaults   storage.HealthSettings    `json:"defaults"`
-	Targets    []SettingsTarget          `json:"targets"`
-	ProbePlans []storage.HealthProbePlan `json:"probe_plans"`
-	ProbeKeys  []storage.HealthProbeKey  `json:"probe_keys"`
+	DemandProbeAvailable bool                      `json:"demand_probe_available,omitempty"`
+	Defaults             storage.HealthSettings    `json:"defaults"`
+	Targets              []SettingsTarget          `json:"targets"`
+	ProbePlans           []storage.HealthProbePlan `json:"probe_plans"`
+	ProbeKeys            []storage.HealthProbeKey  `json:"probe_keys"`
 }
 
 type SettingsTarget struct {
@@ -426,10 +427,13 @@ func (s *Service) Settings(includeRetired bool) (*SettingsView, error) {
 			DownstreamGroups: healthGroupNames(target),
 		})
 	}
-	return &SettingsView{Defaults: *defaults, Targets: items, ProbePlans: plans, ProbeKeys: keys}, nil
+	return &SettingsView{Defaults: *defaults, Targets: items, ProbePlans: plans, ProbeKeys: keys, DemandProbeAvailable: s.nativeDataEnabled()}, nil
 }
 
 func (s *Service) UpdateSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) error {
+	if err := s.validateDemandMode(updates); err != nil {
+		return err
+	}
 	s.snapshotMu.Lock()
 	defer s.snapshotMu.Unlock()
 	if err := s.repo.UpdateSettings(settings, updates); err != nil {
@@ -472,6 +476,9 @@ func (s *Service) DeleteProbePlan(id uint) error {
 }
 
 func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []storage.HealthTargetSettingsUpdate) (*ThresholdPreview, error) {
+	if err := s.validateDemandMode(updates); err != nil {
+		return nil, err
+	}
 	if settings.Thresholds.EvaluationWindowSeconds <= 0 {
 		settings.Thresholds = storage.HealthThresholdPolicyFromLegacy(settings)
 	}
@@ -492,6 +499,9 @@ func (s *Service) PreviewSettings(settings storage.HealthSettings, updates []sto
 		if update, ok := updatesByID[target.ID]; ok {
 			target.Enabled = update.Enabled
 			target.ProbePlanID, target.AutoBackfillEnabled = update.ProbePlanID, update.AutoBackfillEnabled
+			if update.DemandProbeGroup != nil {
+				target.DemandProbePlanID, target.DemandProbeGroup = update.DemandProbePlanID, *update.DemandProbeGroup
+			}
 			target.ThresholdOverrides = update.ThresholdOverrides
 			target.StaleAfterSecondsOverride = update.Overrides.StaleAfterSeconds
 			if target.ThresholdOverrides == nil {

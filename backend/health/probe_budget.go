@@ -25,6 +25,7 @@ func probeKey(target storage.HealthTarget) backfillProbeKey {
 		upstreamChannelID: target.UpstreamChannelID,
 		upstreamKeyID:     target.UpstreamKeyID,
 		request: connector.HealthProbeRequest{
+			SingleAttempt:   target.DemandProbePlanID != nil,
 			Model:           strings.TrimSpace(target.BackfillModel),
 			APIFormat:       strings.TrimSpace(target.BackfillAPIFormat),
 			MaxOutputTokens: target.ProbeMaxOutputTokens,
@@ -33,6 +34,11 @@ func probeKey(target storage.HealthTarget) backfillProbeKey {
 	}
 	if target.ProbePlanID != nil {
 		key.probePlanID = *target.ProbePlanID
+		if target.DemandProbePlanID != nil {
+			key.request.DemandTargetID = target.ID
+			key.request.DemandPlanID = *target.DemandProbePlanID
+			key.request.DemandGroup = target.DemandProbeGroup
+		}
 	} else if group := strings.TrimSpace(target.BackfillProbeGroup); group != "" {
 		key.manualGroup = group
 	} else {

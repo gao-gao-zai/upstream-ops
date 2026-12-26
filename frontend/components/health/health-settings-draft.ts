@@ -31,7 +31,9 @@ export function createHealthSettingsDraft(settings: HealthSettings) {
     .map((target) => ({
       ...target,
       strategy_healthy_states: [...(target.strategy_healthy_states ?? [])],
-      probe_plan_id: target.probe_plan_id ?? null,
+      // The editor has one plan selector. Keep the original demand ID so
+      // switching back to continuous or unassigning can explicitly clear it.
+      probe_plan_id: target.demand_probe_plan_id ?? target.probe_plan_id ?? null,
       threshold_overrides: target.threshold_overrides
         ? cloneThresholds(target.threshold_overrides)
         : null,
@@ -159,7 +161,13 @@ export function healthSettingsSnapshot(
   const channels = targets.map((target) => ({
     id: target.id,
     enabled: target.enabled,
-    probe_plan_id: target.probe_plan_id ?? null,
+    probe_plan_id: target.demand_probe_group ? null : target.probe_plan_id ?? null,
+    ...(target.demand_probe_group || target.demand_probe_plan_id
+      ? {
+          demand_probe_plan_id: target.demand_probe_group ? target.probe_plan_id : null,
+          demand_probe_group: target.demand_probe_group || '',
+        }
+      : {}),
     auto_backfill_enabled: false,
     backfill_model: '',
     backfill_api_format: '',

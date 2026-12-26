@@ -90,7 +90,7 @@ func evaluateTargetWithEvidence(target storage.HealthTarget, observations []stor
 		// its next successful five-minute request just after the cutoff. Hold
 		// only an established healthy state, never extend a fault or synthesize
 		// a new sample. Explicit target overrides and probe schedules win.
-		if previous != nil && previous.State == storage.HealthStateHealthy && target.ProbePlanID == nil &&
+		if previous != nil && previous.State == storage.HealthStateHealthy && target.ProbePlanID == nil && target.DemandProbePlanID == nil &&
 			!target.AutoBackfillEnabled && target.ThresholdOverrides == nil && target.StaleAfterSecondsOverride == nil &&
 			policy.Unknown.StaleAfterSeconds == 300 && len(evidence.downstreamHistory) > 0 {
 			last := evidence.downstreamHistory[len(evidence.downstreamHistory)-1]

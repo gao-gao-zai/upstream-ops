@@ -430,6 +430,8 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 				target.ThresholdOverridesJSON = current.ThresholdOverridesJSON
 				target.StrategyHealthyStatesJSON = current.StrategyHealthyStatesJSON
 				target.ProbePlanID = current.ProbePlanID
+				target.DemandProbePlanID = current.DemandProbePlanID
+				target.DemandProbeGroup = current.DemandProbeGroup
 				target.AutoBackfillEnabled = current.AutoBackfillEnabled
 				target.BackfillModel = current.BackfillModel
 				target.BackfillAPIFormat = current.BackfillAPIFormat
@@ -592,6 +594,8 @@ type HealthTargetSettingsUpdate struct {
 	ThresholdOverrides    *HealthThresholdPolicy
 	StrategyHealthyStates []HealthState
 	ProbePlanID           *uint
+	DemandProbePlanID     *uint
+	DemandProbeGroup      *string
 	AutoBackfillEnabled   bool
 	BackfillModel         string
 	BackfillAPIFormat     string
@@ -676,6 +680,9 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 		if err := tx.Find(&targets).Error; err != nil {
 			return err
 		}
+		if err := validateDemandAssignments(tx, targets, byID); err != nil {
+			return err
+		}
 		for _, target := range targets {
 			before := target
 			if currentExists {
@@ -686,6 +693,10 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			if update, ok := byID[target.ID]; ok {
 				target.Enabled = update.Enabled
 				target.ProbePlanID = update.ProbePlanID
+				if update.DemandProbeGroup != nil {
+					target.DemandProbePlanID = update.DemandProbePlanID
+					target.DemandProbeGroup = *update.DemandProbeGroup
+				}
 				target.AutoBackfillEnabled = update.AutoBackfillEnabled
 				target.BackfillModel = strings.TrimSpace(update.BackfillModel)
 				target.BackfillAPIFormat = strings.TrimSpace(update.BackfillAPIFormat)
@@ -743,6 +754,8 @@ func (r *Health) UpdateSettings(settings HealthSettings, updates []HealthTargetS
 			result := tx.Model(&HealthTarget{}).Where("id = ?", target.ID).Updates(map[string]any{
 				"enabled":                         target.Enabled,
 				"probe_plan_id":                   target.ProbePlanID,
+				"demand_probe_plan_id":            target.DemandProbePlanID,
+				"demand_probe_group":              target.DemandProbeGroup,
 				"auto_backfill_enabled":           target.AutoBackfillEnabled,
 				"backfill_model":                  target.BackfillModel,
 				"backfill_api_format":             target.BackfillAPIFormat,

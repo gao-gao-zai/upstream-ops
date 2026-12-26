@@ -920,6 +920,39 @@ it('shows a newly created probe plan on its channel before opening the selector 
   ).toBeNull()
 })
 
+it.each([true, false])('saves demand and continuous assignments separately (initial demand %s)', async (demand) => {
+  const fixture = structuredClone(settings)
+  fixture.demand_probe_available = true
+  fixture.probe_plans[0].upstream_key_id = 99
+  fixture.probe_keys = [{
+    id: 1, upstream_channel_id: 1, upstream_key_id: 99, name: 'Dedicated',
+    group_key: 'id:1', group_name: 'Standard', source: 'system', state: 'in_use',
+    budget: 2, quota_per_unit: 100, probe_plan_id: 1, created_at: '', updated_at: '',
+  }]
+  if (demand) {
+    fixture.targets[0].demand_probe_plan_id = 1
+    fixture.targets[0].demand_probe_group = 'GPT'
+  } else {
+    fixture.targets[0].probe_plan_id = 1
+  }
+  vi.mocked(apiFetch).mockResolvedValueOnce(fixture)
+  const sheet = await openSettings()
+  const toggle = within(sheet).getByRole('switch', { name: 'Channel 1 仅按需补测' })
+  expect(toggle).toHaveAttribute('aria-checked', String(demand))
+  expect(toggle).toBeEnabled()
+  fireEvent.click(toggle)
+  expect(settingsWrites()).toHaveLength(0)
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Save settings' }))
+  await waitFor(() => expect(settingsWrites()).toHaveLength(1))
+  const channel = JSON.parse(String(settingsWrites()[0][1]?.body)).channels[0]
+  expect(channel).toMatchObject({
+    auto_backfill_enabled: false,
+    probe_plan_id: demand ? 1 : null,
+    demand_probe_plan_id: demand ? null : 1,
+    demand_probe_group: demand ? '' : 'GPT',
+  })
+})
+
 it('applies exactly the previewed settings after confirmation, excluding retired targets', async () => {
   const fixture = structuredClone(settings)
   fixture.targets[0].probe_plan_id = 1
@@ -928,6 +961,7 @@ it('applies exactly the previewed settings after confirmation, excluding retired
   vi.mocked(apiFetch).mockResolvedValueOnce(fixture)
   const sheet = await openSettings()
   expect(within(sheet).queryByText('Channel 2')).not.toBeInTheDocument()
+  expect(within(sheet).queryByRole('switch', { name: 'Channel 1 仅按需补测' })).toBeNull()
   editOpenThreshold(sheet, '65.5')
   vi.mocked(apiFetch).mockResolvedValueOnce({
     changed: 1, pending: 0, open: 1, degraded: 0, unknown: 0, items: [],

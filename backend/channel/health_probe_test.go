@@ -420,6 +420,26 @@ func TestProbeAPIKeyCoalescesConcurrentCacheMisses(t *testing.T) {
 	}
 }
 
+func TestDemandProbeRejectsMissingLifecycleAndRedirect(t *testing.T) {
+	svc, cipher := testService(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	channel := createProbeTestChannel(t, svc, cipher, server.URL)
+	req := testHealthProbeRequest()
+	req.SingleAttempt, req.DemandTargetID, req.DemandPlanID, req.DemandGroup = true, 1, 2, "group"
+	_, err := svc.ProbeAPIKey(t.Context(), channel.ID, 9, req)
+	require.ErrorIs(t, err, connector.ErrHealthProbeUnavailable)
+	require.Zero(t, calls.Load())
+	res, err := runHealthProbe(t.Context(), server.URL, "", "fixture", req, svc.upstreamConfig())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusTemporaryRedirect, res.StatusCode)
+	require.EqualValues(t, 1, calls.Load())
+}
+
 func TestProbeAPIKeyRefreshesOnceAfterAuthFailure(t *testing.T) {
 	svc, cipher := testService(t)
 	var authCalls atomic.Int32
