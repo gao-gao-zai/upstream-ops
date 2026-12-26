@@ -87,6 +87,8 @@ curl --fail-with-body -X POST \
 
 相同客户端在 24 小时内使用相同幂等键、方法、路径、查询参数和请求体，会重放第一次响应；把同一个键用于其他请求会得到 `409 idempotency_key_reused`。请求正在执行时会得到 `409 idempotency_in_progress`；请求完成后的响应（包括 5xx）也会被保存并重放，请先核对业务状态再决定是否使用新幂等键重试。
 
+上游密钥揭示的明文不可重放。外部 Agent 管理上游密钥前，请先阅读[授权和分阶段轮换流程](./external-api-keys.md)。旧版写权限需要重新授权，预览和确认分别使用独立幂等键。
+
 设置变更返回 `409 settings_busy` 时，本次变更尚未提交。等待 5 秒后先用 `GET /v1/settings/config?stable=true`（需要 `settings:read`）重新读取并核对配置。确认仍需提交时再用新幂等键，不要自动重试。旧键会重放原冲突。
 
 遇到 `409 settings_changed` 或 `409 settings_saved_not_applied` 时不要自动重试。先用 `GET /v1/settings/config?stable=true` 重读文件，核对并合并修改后，再使用新幂等键提交或应用。旧键仍会重放原冲突。

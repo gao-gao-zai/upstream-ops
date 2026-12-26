@@ -1638,7 +1638,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 }
 
 func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error) {
-	unlock := storage.LockProbeKeyAccount(channelID)
+	unlock := lockAPIKeyAccount(ctx, channelID)
 	defer unlock()
 	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
 	useLock.Lock()
@@ -1687,7 +1687,7 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 }
 
 func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error {
-	unlock := storage.LockProbeKeyAccount(channelID)
+	unlock := lockAPIKeyAccount(ctx, channelID)
 	defer unlock()
 	useLock := s.apiKeyUseLock(apiKeyCacheID{ChannelID: channelID, KeyID: keyID})
 	useLock.Lock()

@@ -138,7 +138,9 @@ dashboard:read
 | --- | --- |
 | `events:subscribe` | `/v1/events/ws` |
 | `channels:read/manage/operate` | 渠道查询、配置变更和运行操作 |
-| `channels:credentials:read/write` | 渠道 API Key 元数据读取和管理 |
+| `channels:credentials:read` | 渠道 API Key 元数据和分组读取 |
+| `channels:keys:manage` | 全部上游账号的 Key 预览、创建、修改、分阶段轮换、删除和回执查询 |
+| `channels:credentials:write` | 配合 `channels:keys:manage` 一次性揭示明文 |
 | `downstream:read/manage` | 下游查询和配置管理 |
 | `bindings:manage` | 上下游渠道绑定和倍率覆写 |
 | `rates:read` | 倍率分组和倍率变化历史 |
@@ -197,14 +199,18 @@ GET    /v1/channels/{id}/subscription-usage
 ```text
 GET    /v1/channels/{id}/api-keys
 GET    /v1/channels/{id}/api-keys/groups
+POST   /v1/channels/{id}/api-keys/prepare
+GET    /v1/channels/{id}/api-keys/operations/{operation_id}
 POST   /v1/channels/{id}/api-keys
 PUT    /v1/channels/{id}/api-keys/{key_id}
 DELETE /v1/channels/{id}/api-keys/{key_id}
+POST   /v1/channels/{id}/api-keys/{key_id}/rotate
 POST   /v1/channels/{id}/api-keys/{key_id}/reveal
 ```
 
-列表和分组需要 `channels:credentials:read`；创建、修改、删除和揭示需要
-`channels:credentials:write`。明文 Key 只在创建或显式揭示的响应中返回一次。
+列表和分组沿用 `channels:credentials:read`。其他接口需要显式授予 `channels:keys:manage`，
+只有揭示还需 `channels:credentials:write`。旧客户端须重新授权，写请求须先预览、再确认。
+轮换先创建替代项并保留旧 Key。请查看[密钥操作和迁移指南](./external-api-keys.md)。
 
 ### 6.3 下游和绑定
 
@@ -657,6 +663,7 @@ X-Trace-ID: automation-trace-001
 结果；幂等键按客户端、方法、路径、查询参数和请求体隔离。相同 Key 用于不同请求时返回
 `409 idempotency_key_reused`，相同请求正在执行时返回 `409 idempotency_in_progress`；请求
 完成后的响应（包括 5xx）会被保存并重放，避免远程副作用结果未知时因重试造成重复操作。
+上游密钥揭示例外，明文只返回一次，同键重放返回 409。
 
 当前业务 HTTP 响应复用业务 handler 的返回结构，再由外部中间件递归过滤字段；
 事件 `data` 则使用事件目录投影。两者并非同一套 DTO。HTTP 过滤包含字段名匹配，

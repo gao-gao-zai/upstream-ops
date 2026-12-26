@@ -179,6 +179,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&MonitorLog{},
 		&ExternalAPIClient{},
 		&ExternalAPIIdempotencyRecord{},
+		&ExternalKeyOperation{},
 		&EventSequenceCounter{},
 		&EventRecord{},
 		&EventConsumerOffset{},
@@ -202,6 +203,9 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	if err := backfillExternalAPIIdempotencyKeyHashes(db); err != nil {
 		return fmt.Errorf("backfill external API idempotency key hashes: %w", err)
+	}
+	if err := RedactLegacyExternalKeyResponses(db); err != nil {
+		return fmt.Errorf("redact legacy external key receipts: %w", err)
 	}
 	return backfillInitialRatios(db)
 }

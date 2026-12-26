@@ -1171,6 +1171,17 @@ func exerciseNativeKeyImpact(t *testing.T, db *gorm.DB, cipher *crypto.Cipher, d
 	service.native, service.nativeID = reader, downstreamID
 	service.SetNativeKeyRepository(repo)
 	binding := storage.DownstreamKeyBinding{DownstreamID: downstreamID, DownstreamChannelID: 11, DownstreamChannelName: "retained legacy", UpstreamChannelID: account.ID, UpstreamKeyID: inventory.KeyID}
+	_, err := service.LiveAPIKeyInUse(t.Context(), account.ID, inventory.KeyID+1, "sk-synthetic-impact-relay-key")
+	require.Error(t, err, "unknown slots block destructive operations")
+	original := reader.page.Channels[0].Keys
+	reader.page.Channels[0].Keys = original[1:2]
+	used, err := service.LiveAPIKeyInUse(t.Context(), account.ID, inventory.KeyID+1, "sk-synthetic-impact-relay-key")
+	require.NoError(t, err)
+	require.True(t, used, "inactive slots with a different prefix remain in use even without inventory")
+	used, err = service.LiveAPIKeyInUse(t.Context(), account.ID, inventory.KeyID+1, "another-synthetic-impact-relay-key")
+	require.NoError(t, err)
+	require.False(t, used)
+	reader.page.Channels[0].Keys = original
 	require.NoError(t, db.Create(&binding).Error)
 	defer func() { require.NoError(t, db.Delete(&binding).Error) }()
 	view, err := service.NativeAPIKeyImpact(t.Context(), account.ID, inventory.KeyID)

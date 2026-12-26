@@ -22,6 +22,10 @@ import (
 )
 
 func registerChannels(g *gin.RouterGroup, d *Deps) {
+	registerChannelRoutes(g, d, false)
+}
+
+func registerChannelRoutes(g *gin.RouterGroup, d *Deps, external bool) {
 	gp := g.Group("/channels")
 	gp.GET("", func(c *gin.Context) { listChannels(c, d) })
 	gp.POST("", func(c *gin.Context) { createChannel(c, d) })
@@ -44,11 +48,15 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.GET("/:id/subscription-usage", func(c *gin.Context) { channelSubscriptionUsage(c, d) })
 	gp.GET("/:id/api-keys/groups", func(c *gin.Context) { listChannelAPIKeyGroups(c, d) })
 	gp.GET("/:id/api-keys", func(c *gin.Context) { listChannelAPIKeys(c, d) })
-	gp.POST("/:id/api-keys", func(c *gin.Context) { createChannelAPIKey(c, d) })
-	gp.PUT("/:id/api-keys/:key_id", func(c *gin.Context) { updateChannelAPIKey(c, d) })
-	gp.DELETE("/:id/api-keys/:key_id", func(c *gin.Context) { deleteChannelAPIKey(c, d) })
-	gp.POST("/:id/api-keys/:key_id/reveal", func(c *gin.Context) { revealChannelAPIKey(c, d) })
-	gp.GET("/:id/api-keys/:key_id/native-impact", func(c *gin.Context) { nativeChannelAPIKeyImpact(c, d) })
+	if external {
+		registerExternalKeyOperations(gp, d)
+	} else {
+		gp.POST("/:id/api-keys", func(c *gin.Context) { createChannelAPIKey(c, d) })
+		gp.PUT("/:id/api-keys/:key_id", func(c *gin.Context) { updateChannelAPIKey(c, d) })
+		gp.DELETE("/:id/api-keys/:key_id", func(c *gin.Context) { deleteChannelAPIKey(c, d) })
+		gp.POST("/:id/api-keys/:key_id/reveal", func(c *gin.Context) { revealChannelAPIKey(c, d) })
+		gp.GET("/:id/api-keys/:key_id/native-impact", func(c *gin.Context) { nativeChannelAPIKeyImpact(c, d) })
+	}
 	gp.POST("/:id/sync", func(c *gin.Context) { syncChannel(c, d) })
 	gp.GET("/:id/rates", func(c *gin.Context) { channelRates(c, d) })
 	gp.GET("/:id/balance-history", func(c *gin.Context) { balanceHistory(c, d) })
@@ -565,6 +573,10 @@ func listChannelAPIKeys(c *gin.Context, d *Deps) {
 		GroupID:  c.Query("group_id"),
 	})
 	if err != nil {
+		if externalClient(c) != nil {
+			externalJSONError(c, http.StatusBadGateway, "key_metadata_unavailable", "读取上游密钥列表失败", nil)
+			return
+		}
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
@@ -589,6 +601,10 @@ func listChannelAPIKeyGroups(c *gin.Context, d *Deps) {
 	}
 	res, err := d.ChannelSvc.ListAPIKeyGroups(c.Request.Context(), id)
 	if err != nil {
+		if externalClient(c) != nil {
+			externalJSONError(c, http.StatusBadGateway, "key_metadata_unavailable", "读取上游密钥分组失败", nil)
+			return
+		}
 		fail(c, http.StatusBadRequest, err)
 		return
 	}

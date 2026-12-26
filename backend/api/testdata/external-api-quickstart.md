@@ -87,6 +87,8 @@ curl --fail-with-body -X POST \
 
 相同客户端在 24 小时内使用相同幂等键、方法、路径、查询参数和请求体，会重放第一次响应；把同一个键用于其他请求会得到 `409 idempotency_key_reused`。请求正在执行时会得到 `409 idempotency_in_progress`；请求完成后的响应（包括 5xx）也会被保存并重放，请先核对业务状态再决定是否使用新幂等键重试。
 
+上游密钥揭示的明文不可重放。外部 Agent 管理上游密钥前，请先阅读[授权和分阶段轮换流程](./external-api-keys.md)。旧版写权限需要重新授权，预览和确认分别使用独立幂等键。
+
 ## 5. 订阅事件
 
 API Key 必须包含 `events:subscribe`。握手时使用 Bearer Key，连接建立后在超时时间内发送：

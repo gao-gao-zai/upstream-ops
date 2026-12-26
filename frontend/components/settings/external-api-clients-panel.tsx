@@ -607,8 +607,13 @@ const defaultScopeDefinitions = [
   },
   {
     scope: "channels:credentials:write",
-    name: "渠道凭据管理",
-    description: "创建、修改、删除或一次性揭示渠道 API Key",
+    name: "渠道凭据明文",
+    description: "配合密钥管理权限一次性揭示明文",
+  },
+  {
+    scope: "channels:keys:manage",
+    name: "上游密钥管理",
+    description: "预览及确认创建、修改、轮换和删除所有上游账号的密钥，不含明文返回",
   },
   {
     scope: "downstream:read",
