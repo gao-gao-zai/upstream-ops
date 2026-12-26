@@ -68,3 +68,32 @@ func TestGroupAlertsCountOneOutcomePerRequest(t *testing.T) {
 	require.True(t, got[1].Success)
 	require.True(t, got[2].Success)
 }
+
+func TestGroupAlertsMergePassiveRetriesOnlyWithinGroup(t *testing.T) {
+	now := time.Now()
+	targets := []storage.HealthTarget{
+		{ID: 1, DownstreamID: 7, RemoteStatus: 1, Enabled: true, DownstreamGroups: `["red","blue"]`},
+		{ID: 2, DownstreamID: 7, RemoteStatus: 1, DownstreamGroups: `["red"]`},
+		{ID: 3, DownstreamID: 8, RemoteStatus: 1, DownstreamGroups: `["red"]`},
+	}
+	var rows []storage.HealthObservation
+	for i, id := range []string{"a", "b", "c"} {
+		at := now.Add(time.Duration(i-4) * time.Second)
+		rows = append(rows,
+			storage.HealthObservation{TargetID: 1, Source: "downstream", RequestID: id, StartedAt: at, DownstreamGroup: "red"},
+			storage.HealthObservation{TargetID: 1, Source: "downstream", RequestID: id, StartedAt: at, DownstreamGroup: "blue"},
+			storage.HealthObservation{TargetID: 3, Source: "downstream", RequestID: id, StartedAt: at, DownstreamGroup: "red"},
+			// A missing group is attributable only on the single-group route.
+			storage.HealthObservation{TargetID: 2, Source: "downstream", RequestID: id, StartedAt: at, Success: true},
+			storage.HealthObservation{TargetID: 1, Source: "downstream", RequestID: id, StartedAt: at, Success: true},
+		)
+	}
+	groups := groupEvidence(targets, nil, rows, storage.DefaultHealthThresholdPolicy(), now)
+	for _, key := range []GroupKey{{7, "red"}, {7, "blue"}, {8, "red"}} {
+		g := groups[key]
+		require.Len(t, g.Requests, 3)
+		fault, _, probeOnly, _ := g.Verdict(time.Time{}, now)
+		require.Equal(t, key != (GroupKey{7, "red"}), fault, "key=%v", key)
+		require.False(t, probeOnly)
+	}
+}

@@ -149,3 +149,66 @@ func TestGroupAlertCannotHandleFailureAndTimeout(t *testing.T) {
 	}
 	require.Contains(t, advanceGroup(&state, g, nil, applied.Add(time.Minute)).Body, "仍达到故障阈值")
 }
+
+func TestGroupAlertUnmonitoredBusinessFaultAndRecovery(t *testing.T) {
+	db := groupAlertDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	target := storage.HealthTarget{ID: 1, DownstreamID: 7, DownstreamChannelID: 9, DownstreamGroups: `["red"]`, RemoteStatus: 1, LastSeenAt: now}
+	require.NoError(t, db.Create(&target).Error)
+	// A prior snapshot from when monitoring was enabled cannot trigger a plan.
+	require.NoError(t, db.Create(&storage.HealthSnapshot{TargetID: 1, State: storage.HealthStateOpen, ObservedAt: &now}).Error)
+	policy := storage.DefaultStrategyPolicy()
+	policy.Mode, policy.AutoHealthFailover = "execute", true
+	policy.EventTriggers = []string{"channel_health_changed"}
+	require.NoError(t, storage.NewStrategies(db).SavePolicy(&policy))
+	require.NoError(t, db.Create(&storage.NotificationChannel{Name: "red", GroupAlerts: `{"enabled":true,"groups":["red"]}`, Enabled: true, Type: storage.NotifyWebhook}).Error)
+	check := func(offset, count int, success bool, want storage.NotificationEvent) {
+		for i := range count {
+			id := fmt.Sprint(offset + i)
+			at := now.Add(time.Duration(offset+i) * time.Second)
+			row := storage.HealthObservation{TargetID: 1, Source: "downstream", SourceRecordID: id, RequestID: id, DownstreamGroup: "red", StartedAt: at, CollectedAt: at, Success: success}
+			require.NoError(t, db.Create(&row).Error)
+		}
+		scanAt := now.Add(time.Duration(offset+count) * time.Second)
+		require.NoError(t, scanGroupAlerts(db, scanAt))
+		var out []storage.GroupDelivery
+		require.NoError(t, db.Find(&out).Error)
+		require.Len(t, out, 1)
+		require.Equal(t, want, out[0].Event)
+		require.Equal(t, "red", out[0].GroupName)
+	}
+	check(0, 3, false, storage.EventGroupFault)
+	check(4, 5, true, storage.EventGroupRecovered)
+}
+
+func TestGroupAlertEligiblePlanNeedsAutomationOrReceipt(t *testing.T) {
+	now := time.Now()
+	g := &health.GroupEvidence{Policy: storage.DefaultHealthThresholdPolicy(), CanTrigger: true}
+	policy := storage.DefaultStrategyPolicy()
+	policy.Mode, policy.AutoHealthFailover = "observe", true
+	policy.EventTriggers = []string{"channel_health_changed"}
+	plan := groupPlan{
+		plan:    storage.RecommendationPlan{ID: 8, ObservationAt: now, Status: "observed"},
+		Groups:  []groupDecision{{Group: "red", Kind: "failover"}},
+		actions: []storage.RecommendationAction{{ActionType: "set_group_routing", Status: "pending", AutoEligible: true, ImpactJSON: `{"groups":["red"]}`}},
+	}
+	s := groupStrategy{policy: &policy, plans: []groupPlan{plan}}
+	initial := storage.GroupIncident{GroupName: "red", OpenedAt: &now}
+	state := initial
+	require.Equal(t, storage.EventGroupFault, advanceGroup(&state, g, &s, now).Event)
+	policy.Mode = "execute"
+	s.failedAt = now
+	state = initial
+	require.Contains(t, advanceGroup(&state, g, &s, now).Body, "评估失败")
+	// The policy may have changed since a confirmed routing write.
+	policy.Mode = "observe"
+	s.failedAt = time.Time{}
+	applied := now.Add(time.Second)
+	s.plans[0].plan.Status = "applied"
+	s.plans[0].actions[0].Status = "applied"
+	s.plans[0].actions[0].ExecutedAt = &applied
+	state = initial
+	require.Empty(t, advanceGroup(&state, g, &s, applied).Event)
+	require.Equal(t, &applied, state.AppliedAt)
+	require.Equal(t, storage.EventGroupFault, advanceGroup(&state, g, nil, applied.Add(2*time.Minute)).Event)
+}
