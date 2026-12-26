@@ -66,6 +66,13 @@ func TestNativeKeySync(t *testing.T) {
 					t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(model)) })
 				}
 			}
+			for _, model := range []any{&storage.HealthTarget{}, &storage.HealthProbeKey{}} {
+				require.False(t, db.Migrator().HasTable(model))
+				require.NoError(t, db.AutoMigrate(model))
+				if engine != "sqlite" {
+					t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(model)) })
+				}
+			}
 			_, cipher := testService(t)
 			svc := NewService(storage.NewChannels(db), storage.NewAuthSessions(db), nil, nil, nil, cipher)
 			svc.NativeKeys = storage.NewNativeKeys(db)
@@ -96,7 +103,7 @@ func TestNativeKeySync(t *testing.T) {
 				}
 				items := []any{
 					map[string]any{"id": 230, "key": wantedKey, "name": "actual key", "status": "active", "group_id": 3},
-					map[string]any{"id": 504, "key": unusedKey, "name": "other key", "status": "active", "group_id": 3},
+					map[string]any{"id": 504, "key": unusedKey, "name": "other key", "status": "active", "group_id": 3, "quota": 1},
 				}
 				pageSize, pages, total := 100, 1, 2
 				if deleted.Load() {
@@ -140,6 +147,12 @@ func TestNativeKeySync(t *testing.T) {
 			require.NoError(t, err)
 			account := storage.Channel{Name: "ai886", Type: storage.ChannelTypeSub2API, SiteURL: server.URL + "/", Username: "fixture", CredentialMode: storage.CredentialModeToken, PasswordCipher: credential}
 			require.NoError(t, svc.Channels.Create(&account))
+			planID := uint(2)
+			demandKey := storage.HealthProbeKey{State: "in_use", Source: "system", UpstreamChannelID: account.ID, UpstreamKeyID: 504,
+				AccountVersion: storage.ProbeAccountVersion(&account), GroupName: "CCMAX", GroupKey: "id:3", ProbePlanID: &planID, Budget: 1, QuotaPerUnit: 1}
+			require.NoError(t, db.Create(&demandKey).Error)
+			require.NoError(t, db.Create(&storage.HealthTarget{DownstreamID: 1, DownstreamChannelID: 1,
+				UpstreamChannelID: account.ID, DemandProbePlanID: &planID, Enabled: true}).Error)
 			other := account
 			other.ID, other.Name, other.SiteURL = 0, "different deployment", server.URL+"/v1"
 			require.NoError(t, svc.Channels.Create(&other))
@@ -150,6 +163,8 @@ func TestNativeKeySync(t *testing.T) {
 			assert.Equal(t, 1, report.Observed)
 			assert.Zero(t, report.Failures)
 			assert.Zero(t, revealCalls.Load(), "full Sub2API lists need no extra reveal")
+			require.True(t, svc.demandCredentialMatches(&account, &demandKey))
+			require.Nil(t, svc.NativeAPIKeyMetadata(&account, 504), "demand metadata does not authorize business ownership")
 			assert.Zero(t, wrongEndpointCalls.Load(), "deployment paths must remain distinct")
 			rows, err := svc.NativeKeys.Candidates(ctx, nativedata.FingerprintEpoch(material))
 			require.NoError(t, err)
@@ -167,6 +182,7 @@ func TestNativeKeySync(t *testing.T) {
 			assert.Equal(t, 3.0, updated.Ratio)
 			metadata := []connector.APIKey{{ID: 230, Name: "actual key", Key: "***", Status: "active", GroupName: "CCMAX", GroupRatio: 4}}
 			require.NoError(t, svc.RefreshNativeKeyMetadata(ctx, &account, metadata))
+			require.False(t, svc.demandCredentialMatches(&account, &demandKey), "a completed list omitted the dedicated key")
 			refreshed, err := svc.NativeKeys.Find(ctx, account.ID, 230, nativedata.FingerprintEpoch(material))
 			require.NoError(t, err)
 			assert.Equal(t, updated.Fingerprint, refreshed.Fingerprint)

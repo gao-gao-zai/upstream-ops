@@ -56,6 +56,7 @@ type Service struct {
 	apiKeySerial      atomic.Uint64
 	nativeKeyMu       sync.Mutex
 	nativeKeyMetadata sync.Map
+	demandKeyMetadata sync.Map
 }
 
 func NewService(
