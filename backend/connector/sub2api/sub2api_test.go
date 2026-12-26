@@ -346,6 +346,7 @@ func TestMarginAuditRejectsIncompleteSub2API(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, result.Records)
 			require.False(t, result.AuditReady)
+			require.True(t, result.UnstableRecords)
 		})
 	}
 }

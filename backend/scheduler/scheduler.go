@@ -101,7 +101,7 @@ func (s *Scheduler) publish(ctx context.Context, event eventbus.Event) bool {
 type marginService interface {
 	Collect(ctx context.Context) error
 	Backfill(ctx context.Context) error
-	Settle(ctx context.Context, start, end time.Time, backfill bool) error
+	SettleHourly(ctx context.Context, end time.Time) error
 	Reconcile(ctx context.Context) error
 	DeleteFactsBefore(cutoff time.Time) (int64, error)
 }
@@ -535,8 +535,7 @@ func (s *Scheduler) runMarginCollect(ctx context.Context) {
 
 func (s *Scheduler) runMarginSettle(ctx context.Context) {
 	s.observeJob(ctx, "margin_settle", "利润结算任务", "margin settle failed", func(ctx context.Context) error {
-		end := time.Now().Truncate(time.Hour)
-		return s.margin.Settle(ctx, end.Add(-time.Hour), end, false)
+		return s.margin.SettleHourly(ctx, time.Now().Truncate(time.Hour))
 	})
 }
 

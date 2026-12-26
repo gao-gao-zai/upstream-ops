@@ -22,14 +22,13 @@ func (f scheduledStrategyFunc) EvaluateScheduled(ctx context.Context) error {
 
 type scheduledMargin struct {
 	marginService
-	start, end time.Time
-	backfill   bool
+	end time.Time
 }
 
 func (*scheduledMargin) Collect(context.Context) error { return nil }
 
-func (m *scheduledMargin) Settle(_ context.Context, start, end time.Time, backfill bool) error {
-	m.start, m.end, m.backfill = start, end, backfill
+func (m *scheduledMargin) SettleHourly(_ context.Context, end time.Time) error {
+	m.end = end
 	return nil
 }
 
@@ -68,9 +67,8 @@ func TestSchedulerOutcomesPersistOncePerRun(t *testing.T) {
 		s.wrapJob(scheduledJob{name: tc.job, run: tc.run})()
 	}
 	s.runTemporaryGroupRatios(s.ctx) // repeated success is intentionally quiet
-	require.Equal(t, time.Hour, margin.end.Sub(margin.start))
+	require.False(t, margin.end.IsZero())
 	require.Equal(t, margin.end.Truncate(time.Hour), margin.end)
-	require.False(t, margin.backfill)
 
 	events, err := bus.Replay(0, 0, 100)
 	require.NoError(t, err)

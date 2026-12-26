@@ -81,6 +81,43 @@ func TestProbeUsageByKeySkipsInvalidKeys(t *testing.T) {
 	assert.Empty(t, results)
 }
 
+func TestMarginUsageBatchPartitionsOneAccountRead(t *testing.T) {
+	var status, logs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			status.Add(1)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":200}}`))
+		case "/api/log/self":
+			logs.Add(1)
+			assert.Equal(t, "199", r.URL.Query().Get("end_timestamp"))
+			_, _ = w.Write([]byte(`{"success":true,"data":{"total":4,"items":[
+				{"token_id":7,"created_at":101,"request_id":"a","quota":3},
+				{"token_id":8,"created_at":101,"request_id":"b","quota":5},
+				{"token_id":9,"created_at":101,"request_id":"c"},
+				{"token_id":99,"created_at":101,"request_id":"d","quota":9000}
+			]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	got, err := New().GetMarginUsageByKey(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, time.Unix(100, 0), time.Unix(200, 0), []int64{7, 8, 9, 10})
+	require.NoError(t, err)
+	require.EqualValues(t, 1, status.Load())
+	require.EqualValues(t, 1, logs.Load())
+	require.Len(t, got, 4)
+	require.True(t, got[7].AuditReady)
+	require.True(t, got[8].AuditReady)
+	require.Equal(t, 200.0, got[7].QuotaPerUnit)
+	require.Equal(t, 3.0, got[7].Records[0].Quota)
+	require.Equal(t, 5.0, got[8].Records[0].Quota)
+	require.False(t, got[9].AuditReady)
+	require.True(t, got[9].UnstableRecords)
+	require.Empty(t, got[10].Records)
+	require.NotContains(t, got, int64(99))
+}
+
 func TestProbeUsageByKeyRejectsPartialResults(t *testing.T) {
 	const first = `{"success":true,"data":{"total":2,"items":[{"token_id":1,"quota":1,"request_id":"one"}]}}`
 	for _, tc := range []struct {
@@ -261,6 +298,7 @@ func TestMarginAuditRequiresStablePages(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, result.Records)
 			require.Equal(t, tc == "ok", result.AuditReady)
+			require.Equal(t, tc != "ok" && tc != "fallback_unit", result.UnstableRecords)
 		})
 	}
 }
