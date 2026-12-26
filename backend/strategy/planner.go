@@ -107,8 +107,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 		}
 	}
-	channelsByID := make(map[int64]downstream.RemoteChannel, len(state.Channels))
-	for _, channel := range state.Channels {
+	evidenceChannels := s.v2EvidenceChannels(policy, state.Channels, health.downstreamID)
+	channelsByID := make(map[int64]downstream.RemoteChannel, len(evidenceChannels))
+	for _, channel := range evidenceChannels {
 		channelsByID[channel.ID] = channel
 	}
 
@@ -203,7 +204,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			shadowGroups[group] = skippedShadow(group, reason, state.Channels, healthSignals)
 			continue
 		}
-		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, state.Channels, rows24, now)
+		costRows := rows24
+		if v2 {
+			costRows = v2CostFacts(rows24, channelsByID, now)
+		}
+		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, evidenceChannels, costRows, now)
 		contractPricing := contractMargin != nil
 		if v2 && !contractPricing {
 			notice, view := blockedV2(group, currentRatio, "no_primary_contract", "当前主路未绑定或合同价缺失")
@@ -279,13 +284,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 				lowerEvidence = *currentMargin > controlHigh+1e-12
 			}
 		}
-		pricingRows := rows24
+		pricingRows := costRows
 		if !contractPricing && raiseEvidence && len(raiseRows) > 0 {
 			pricingRows = raiseRows
 		} else if !contractPricing && lowerEvidence && len(lowerRows) > 0 {
 			pricingRows = lowerRows
 		}
-		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, state.Channels, pricingRows, healthSignals, channelModels, now)
+		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, evidenceChannels, pricingRows, healthSignals, channelModels, now)
 		shadowGroups[group] = &candidateResult.shadow
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
@@ -350,7 +355,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		var decision *liveDecision
 		if v2 {
 			scope := routeComparison{
-				audits: audits, now: now, group: group, channels: state.Channels, candidates: candidates,
+				audits: audits, now: now, group: group, channels: evidenceChannels, candidates: candidates,
 				selected: selectedCandidates, models: requiredModels, facts: rows24, signals: healthSignals,
 				policy: policy, groupBillingUnknown: groupBillingUnknown,
 			}

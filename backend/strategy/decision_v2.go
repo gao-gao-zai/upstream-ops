@@ -35,6 +35,15 @@ func (s routeComparison) decide(in shadowPriceInput) (*liveDecision, string, str
 	if s.groupBillingUnknown {
 		return nil, "unverified_billing_basis", "本组存在非按量或口径未知的计费记录"
 	}
+	// A failed primary may be absent from candidates. Its ownership must
+	// still be verified before lowering its priority or using its baseline.
+	for _, ch := range s.channels {
+		if _, active := primary[ch.ID]; active && ch.NativeBinding {
+			if basis, _ := auditBinding(ch, s.now); basis == "" {
+				return nil, "unverified_contract", "当前主路与原生密钥归属或合同不一致，无法核对路由基线"
+			}
+		}
+	}
 	if s.policy.MinPrimaryChannels > 2 || s.policy.MaxPrimaryShare <= .5 {
 		return nil, "preserve_redundancy", "两条主路无法在两种网关选路方式下同时满足冗余和占比要求"
 	}
