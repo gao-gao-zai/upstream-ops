@@ -178,6 +178,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&NotificationCooldown{},
 		&GroupIncident{},
 		&GroupDelivery{},
+		&NativeGroupDelivery{},
 		&MonitorLog{},
 		&ExternalAPIClient{},
 		&ExternalAPIIdempotencyRecord{},

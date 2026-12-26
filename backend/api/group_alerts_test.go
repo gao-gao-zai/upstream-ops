@@ -17,6 +17,7 @@ func TestGroupAlertChannelConfigRoundTrip(t *testing.T) {
 	db := openTestDB(t)
 	require.True(t, db.Migrator().HasTable(&storage.GroupIncident{}))
 	require.True(t, db.Migrator().HasTable(&storage.GroupDelivery{}))
+	require.True(t, db.Migrator().HasTable(&storage.NativeGroupDelivery{}))
 	cipher, err := crypto.NewCipher("synthetic-notify-test")
 	require.NoError(t, err)
 	r := gin.New()

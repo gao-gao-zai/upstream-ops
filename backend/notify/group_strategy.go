@@ -128,7 +128,7 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 			switch action.Status {
 			case "failed", "compensated", "conflicted", "rejected":
 				state.PlanID = p.plan.ID
-				return "路由执行失败或已回滚"
+				return "execution_failed"
 			case "applied":
 				if action.ExecutedAt != nil && action.ExecutedAt.After(*state.OpenedAt) &&
 					slices.Contains([]string{"applied", "partially_applied", "applied_with_blocks"}, p.plan.Status) {
@@ -138,14 +138,14 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 			}
 			state.PlanID = p.plan.ID
 			if action.BlockedReason != "" || !action.AutoEligible {
-				return "故障切换受限，需人工确认"
+				return "confirmation_required"
 			}
 			switch p.plan.Status {
 			case "failed", "compensated", "conflicted", "rejected":
-				return "计划未能自动完成故障切换"
+				return "plan_failed"
 			}
 			if completed {
-				return "自动评估结束，未确认路由执行成功"
+				return "execution_unconfirmed"
 			}
 			// Eligibility describes the action, not whether the executor
 			// is enabled. Observe mode also generates eligible actions.
@@ -154,29 +154,29 @@ func (s groupStrategy) assess(state *storage.GroupIncident, canTrigger bool) str
 		if d.Blocked || d.Kind == "blocked" || completed {
 			state.PlanID = p.plan.ID
 			if d.Blocked || d.Kind == "blocked" {
-				return "分组策略受限，无法自动处置"
+				return "blocked"
 			}
-			return "评估完成，没有可执行的故障切换"
+			return "no_action"
 		}
 	}
 	if reason := s.automationFailure(*state.OpenedAt); reason != "" {
 		return reason
 	}
 	if !canTrigger {
-		return "分组已故障，暂无可触发切换的渠道健康信号"
+		return "no_signal"
 	}
 	return ""
 }
 
 func (s groupStrategy) automationFailure(openedAt time.Time) string {
 	if !s.failedAt.Before(openedAt) {
-		return "健康事件触发的策略评估失败"
+		return "evaluation_failed"
 	}
 	if s.policy == nil || !s.policy.Enabled || s.policy.Mode != "execute" || !s.policy.AutoHealthFailover {
-		return "未启用自动故障切换"
+		return "disabled"
 	}
 	if !slices.Contains(s.policy.EventTriggers, "channel_health_changed") {
-		return "未启用渠道健康事件触发"
+		return "trigger_disabled"
 	}
 	return ""
 }

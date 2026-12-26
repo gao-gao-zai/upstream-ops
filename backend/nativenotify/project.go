@@ -40,6 +40,9 @@ type wireData struct {
 	UpstreamChannelID   int64  `json:"upstream_channel_id,omitempty"`
 	NewAPIChannelID     int64  `json:"newapi_channel_id,omitempty"`
 	DownstreamID        int64  `json:"downstream_id,omitempty"`
+	DownstreamGroup     string `json:"downstream_group,omitempty"`
+	GroupReason         string `json:"group_reason,omitempty"`
+	ProbeOnly           bool   `json:"probe_only,omitempty"`
 	RunID               int64  `json:"run_id,omitempty"`
 	PlanID              int64  `json:"plan_id,omitempty"`
 	ActionID            int64  `json:"action_id,omitempty"`

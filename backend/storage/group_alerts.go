@@ -37,6 +37,22 @@ type GroupDelivery struct {
 	Attempts  int
 }
 
+// NativeGroupDelivery stores only the current transition per incident. Older
+// workers must never mistake a native destination for a deleted Ops channel.
+// Version is the incident's sequence fence, independent of the event log.
+type NativeGroupDelivery struct {
+	Incident     string `gorm:"primaryKey;size:64"`
+	Version      uint64
+	DownstreamID uint              `gorm:"index"`
+	GroupName    string            `gorm:"size:256"`
+	Event        NotificationEvent `gorm:"size:64"`
+	Reason       string            `gorm:"size:48"`
+	ProbeOnly    bool
+	OccurredAt   time.Time
+	DueAt        time.Time `gorm:"index"`
+	Attempts     int
+}
+
 // GroupAlertRows uses started_at order to retain the newest evidence on very
 // busy instances. Never load API errors, model names, tokens or request bodies.
 func (r *Health) GroupAlertRows(start, end time.Time, limit int) ([]HealthObservation, error) {
