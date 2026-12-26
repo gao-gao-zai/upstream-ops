@@ -140,9 +140,18 @@ func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.R
 		row.Kind, row.Reason, row.Explanation = "blocked", code, why
 		return row
 	}
-	priority := maxPriorityForGroup(scope.channels, group)
+	// The gateway sees all enabled members, including an unbound top
+	// route that the legacy optimizer deliberately skips.
+	priority := 0
 	for _, ch := range scope.channels {
-		if ch.Status == 1 && ch.Priority == priority {
+		if ch.Status != 1 {
+			continue
+		}
+		if len(row.CurrentPrimary) == 0 || ch.Priority > priority {
+			priority = ch.Priority
+			row.CurrentPrimary = row.CurrentPrimary[:0]
+		}
+		if ch.Priority == priority {
 			row.CurrentPrimary = append(row.CurrentPrimary, ch.ID)
 		}
 	}
@@ -163,6 +172,11 @@ func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.R
 	}
 	if len(row.CurrentPrimary) > 2 {
 		return block("preserve_redundancy", "现有主路超过两条，保留原有冗余")
+	}
+	for _, id := range row.CurrentPrimary {
+		if byID[id].Binding == nil {
+			return block("no_primary_contract", "实际主路存在未绑定渠道，无法核对合同价")
+		}
 	}
 	costs := contractLookup(in.contracts.lookup)
 	facts := v2CostFacts(scope.facts, byID, scope.now)

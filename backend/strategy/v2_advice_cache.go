@@ -105,10 +105,26 @@ func (s *Service) adviceForOverview(overview *Overview, now time.Time) *V2Advice
 		return stale("expired")
 	}
 	plan := overview.LatestPlan
+	if plan != nil && plan.ID != view.PlanID {
+		// Overview orders by creation, while preparePlanDigest can reuse A
+		// after A -> B -> A. Check A itself unless another evaluation has
+		// actually observed a newer configuration since this snapshot.
+		if s.repo == nil || plan.ObservationAt.After(view.ObservedAt) {
+			return stale("changed")
+		}
+		linked, err := s.Plan(view.PlanID)
+		if err != nil {
+			return stale("changed")
+		}
+		plan = linked
+	}
 	if plan == nil || plan.ID != view.PlanID || plan.BaseStateHash != snap.baseHash ||
 		plan.Status == "conflicted" || plan.Status == "superseded" ||
 		snap.policyDigest != digest(overview.Policy) || s.downstreams == nil {
 		return stale("changed")
+	}
+	if !plan.ValidUntil.After(now) {
+		return stale("expired")
 	}
 	item, err := s.downstreams.Get()
 	if err != nil || !item.Enabled || item.ID != view.DownstreamID || !item.UpdatedAt.Equal(snap.downstreamUpdated) {
