@@ -3,10 +3,15 @@ package margin
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/connector/newapi"
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/stretchr/testify/require"
@@ -130,6 +135,44 @@ func TestHourlyStandaloneKeepsOriginalWindow(t *testing.T) {
 	require.NoError(t, f.svc.SettleHourly(t.Context(), end))
 	require.Equal(t, [][2]time.Time{{f.start, end}}, logs.windows)
 	require.Equal(t, []int64{20}, f.up.calls)
+}
+
+func TestHourlyReviewRejectsFallbackSupplierUnit(t *testing.T) {
+	f := newSettlementSnapshot(t, true)
+	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+	end := start.Add(3 * time.Hour)
+	f.down.logs = f.down.logs[:1]
+	entry := &f.down.logs[0]
+	entry.CreatedAt, entry.NativeAuditBasis = start, "terms"
+	entry.NativeRechargeMultiplier = nil
+	status := []string{`{"quota_per_unit":1000000}`, `{}`, `{"quota_per_unit":null}`, `{"quota_per_unit":0}`, `{"quota_per_unit":-1}`}
+	var attempt, pages atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprintf(w, `{"success":true,"data":%s}`, status[attempt.Load()])
+		case "/api/log/self":
+			pages.Add(1)
+			fmt.Fprintf(w, `{"success":true,"data":{"total":1,"items":[{"token_id":20,"request_id":"a","created_at":%d,"quota":1000000}]}}`, start.Unix())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	f.svc.upstream = &rollingUsage{f.up, func(_ uint, _ string, from, until time.Time, keys []int64) (map[int64]*connector.MarginUsageResult, error) {
+		return newapi.New().GetMarginUsageByKey(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, from, until, keys)
+	}}
+	for i := range status {
+		attempt.Store(int32(i))
+		require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+		rows, err := f.svc.repo.ListFacts(1, start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		require.Equal(t, 1.0, rows[0].Cost)
+		require.Equal(t, storage.MarginQualityExact, rows[0].Quality)
+		require.NotNil(t, rows[0].AuditQuote)
+		require.EqualValues(t, 1, pages.Load())
+	}
 }
 
 func TestNativeBillProtectionAcrossOverlappingWindows(t *testing.T) {

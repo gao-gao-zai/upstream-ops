@@ -298,7 +298,10 @@ func TestMarginAuditRequiresStablePages(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, result.Records)
 			require.Equal(t, tc == "ok", result.AuditReady)
-			require.Equal(t, tc != "ok" && tc != "fallback_unit", result.UnstableRecords)
+			require.Equal(t, tc != "ok", result.UnstableRecords)
+			if tc == "fallback_unit" {
+				require.Equal(t, 500000.0, result.QuotaPerUnit)
+			}
 		})
 	}
 }
