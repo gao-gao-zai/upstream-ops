@@ -310,6 +310,9 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
   const groupLows = form.group_band_lows ?? {}
   const groupHighs = form.group_band_highs ?? {}
   const groupPriceControls = form.group_price_controls ?? {}
+  // Keep an opt-out available even if a previously enabled group vanishes
+  // from the channel inventory or becomes free.
+  const decisionGroups = [...new Set([...availableGroups, ...Object.keys(groupPriceControls).filter((group) => groupPriceControls[group]?.decision_v2)])]
   const groupOverrideCount = groupMarginOverrideGroups(form).length
   const toggleEventTrigger = (value: string, enabled: boolean) => {
     const next = enabled
@@ -340,8 +343,8 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       delete nextLows[group]
       delete nextHighs[group]
       const selection = nextControls[group]
-      if (selection?.auto_raise_price != null || selection?.auto_lower_price != null) {
-        nextControls[group] = { auto_raise_price: selection.auto_raise_price, auto_lower_price: selection.auto_lower_price }
+      if (selection?.decision_v2 || selection?.auto_raise_price != null || selection?.auto_lower_price != null) {
+        nextControls[group] = { decision_v2: selection.decision_v2, auto_raise_price: selection.auto_raise_price, auto_lower_price: selection.auto_lower_price }
       } else {
         delete nextControls[group]
       }
@@ -360,7 +363,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
       [field]: { ...(form[field] ?? {}), [group]: Number(event.target.value) / 100 },
     })
   }
-  const updateGroupControl = (group: string, key: "target_deadband" | "raise_window_minutes" | "lower_window_minutes" | "lower_stable_window_minutes" | "min_revenue" | "auto_raise_price" | "auto_lower_price", value: number | boolean) => {
+  const updateGroupControl = (group: string, key: "target_deadband" | "raise_window_minutes" | "lower_window_minutes" | "lower_stable_window_minutes" | "min_revenue" | "auto_raise_price" | "auto_lower_price" | "decision_v2", value: number | boolean) => {
     setForm((current) => current ? {
       ...current,
       group_price_controls: {
@@ -720,6 +723,18 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
               ].map(([key, label, hint]) => <div key={key} className="flex items-center justify-between gap-3 px-3 py-2.5"><div><p className="text-sm font-medium">{label}</p><p className="text-xs text-muted-foreground">{hint}</p></div><Switch checked={Boolean(form[key as keyof StrategyPolicy])} onCheckedChange={(checked) => setForm({ ...form, [key]: checked })} /></div>)}
             </div>
             <div className="mt-3 space-y-3 rounded-md border border-border p-3">
+              <p className="text-sm font-medium">{t("V2 dual-route decisions")}</p>
+              <p className="text-xs text-muted-foreground">{t("Check routing, capacity and billing compatibility before opting in. Existing permissions still apply. Uncheck to restore the previous planner.")}</p>
+              <div className="grid max-h-48 gap-2 overflow-y-auto sm:grid-cols-2">
+                {decisionGroups.length === 0 ? <p className="text-xs text-muted-foreground">{t("No configured groups available")}</p> : decisionGroups.map((group) => (
+                  <label key={group} className="flex items-center gap-2 text-sm">
+                    <Checkbox checked={Boolean(groupPriceControls[group]?.decision_v2)} disabled={!paidGroups.has(group) && !groupPriceControls[group]?.decision_v2} onCheckedChange={(checked) => updateGroupControl(group, "decision_v2", checked === true)} />
+                    <span className="break-all">{group}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="mt-3 space-y-3 rounded-md border border-border p-3">
               <div>
                 <p className="text-sm font-medium">{t('Automatic pricing groups')}</p>
                 <p className="mt-1 text-xs text-muted-foreground">{t('Select each group and direction explicitly. Unselected directions and new groups cannot change prices automatically.')}</p>
@@ -812,6 +827,10 @@ export default function StrategyPage() {
     }).catch(() => { if (!cancelled) setCurrentGroups(null) })
     return () => { cancelled = true }
   }, [overview.data, nativePartialScope, authStatus])
+  const v2Labels: Record<string, string> = {
+    hold: t("Keep current settings"), price: t("Adjust price"), rebalance: t("Rebalance traffic"),
+    failover: t("Failover"), recovery: t("Restore or replace a route"), blocked: t("Decision blocked"),
+  }
   const groups = useMemo(() => (latest?.summary?.groups ?? []).filter((group) => currentGroups?.has(group.group)), [latest?.summary?.groups, currentGroups])
   const invalidGroups = (latest?.summary?.groups ?? []).filter((group) => currentGroups && !currentGroups.has(group.group))
   const discoveredGroups = useMemo(
@@ -1076,7 +1095,7 @@ export default function StrategyPage() {
         <TabsContent value="matrix" className="mt-3">
           {invalidGroups.length > 0 ? <p className="mb-3 text-xs text-warning">{t("Invalid references")}: {invalidGroups.map((group) => group.group).join("、")} · {t("Not configured")}</p> : null}
           <div className="overflow-x-auto rounded-md border border-border"><Table className="min-w-[980px]"><TableHeader><TableRow><TableHead>分组</TableHead><TableHead>历史实绩 / 当前路由 / 建议毛利</TableHead><TableHead>倍率</TableHead><TableHead>建议路由</TableHead><TableHead>最差场景</TableHead></TableRow></TableHeader><TableBody>
-            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p><p className="text-xs text-muted-foreground">目标 {percent(group.target_margin)} · {group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div></TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
+            {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p>{group.decision_v2 ? <Badge variant="outline">V2 · {v2Labels[group.decision_kind ?? ""] ?? group.decision_kind}</Badge> : null}<p className="text-xs text-muted-foreground">目标 {percent(group.target_margin)} · {group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div>{group.decision_v2 && group.first_share_range?.length === 2 ? <p className="mt-1 text-xs text-muted-foreground">{t("First route share")} {percent(group.first_share_range[0], 2)} – {percent(group.first_share_range[1], 2)}</p> : null}</TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
           </TableBody></Table></div>
         </TabsContent>
         <TabsContent value="executions" className="mt-3">

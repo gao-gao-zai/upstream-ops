@@ -28,6 +28,7 @@ type pairChoice struct {
 	TargetShortfall float64    `json:"target_shortfall_pp"`
 	TargetLowerMet  bool       `json:"target_lower_met"`
 	Added           int        `json:"added_channels"`
+	normalLow       float64
 	weightChanges   int
 	movement        float64
 }
@@ -56,7 +57,7 @@ func (s routeComparison) route(c candidateInfo, models []string, demand map[stri
 	if r.contractOnly && !confirmed {
 		return pairRoute{}, false
 	}
-	if ch.NativeBinding {
+	if ch.NativeBinding && !s.live {
 		base = c.costBasis.Contract
 		if audit := s.audits[ch.ID]; confirmed && audit != nil && audit.contract == base && audit.Review != "" {
 			r.restrict = true
@@ -81,7 +82,7 @@ func (s routeComparison) route(c candidateInfo, models []string, demand map[stri
 			}
 			r.contractOnly = true
 		}
-		if ch.NativeBinding {
+		if ch.NativeBinding && !s.live {
 			cost = base
 		}
 		r.mean += cost * (demand[model] / total)
@@ -115,6 +116,10 @@ func pairShares(a, b int) (low, high float64) {
 }
 
 func (j *jointPreview) comparePair(in shadowPriceInput, a, b pairRoute, primary map[int64]int, cap float64) {
+	j.enumeratePair(in, a, b, primary, cap, nil)
+}
+
+func (j *jointPreview) enumeratePair(in shadowPriceInput, a, b pairRoute, primary map[int64]int, cap float64, visitChoice func(pairChoice)) {
 	if j.Reason == "no_distinct_pair" {
 		j.Reason = "share_limit"
 	}
@@ -181,6 +186,7 @@ func (j *jointPreview) comparePair(in shadowPriceInput, a, b pairRoute, primary 
 			Ratio: quote.Ratio, Normal: in.NormalCost, Worst: max(in.StressCost, in.TakeoverCost),
 			TargetShortfall: 100 * max(0, in.Target-(1-in.NormalCost/quote.Ratio)),
 		}
+		choice.normalLow = min(low*a.mean+(1-low)*b.mean, high*a.mean+(1-high)*b.mean)
 		choice.TargetLowerMet = choice.meets(in.Tolerance)
 		if keepA && x != wa {
 			choice.weightChanges++
@@ -196,6 +202,9 @@ func (j *jointPreview) comparePair(in shadowPriceInput, a, b pairRoute, primary 
 	record := func(c pairChoice) {
 		if c.Ratio <= 0 {
 			return
+		}
+		if visitChoice != nil {
+			visitChoice(c)
 		}
 		if c.better(j.Choice, in.Tolerance, false) {
 			j.Choice = &c

@@ -127,10 +127,9 @@ type PolicyUpdate struct {
 func (s *Service) Policy() (*storage.StrategyPolicy, error) { return s.repo.Policy() }
 
 func (s *Service) UpdatePolicy(input PolicyUpdate) (*storage.StrategyPolicy, error) {
-	if control, ok := s.control.(nativeStrategyControl); ok && control.NativeDataEnabled() {
-		s.executeMu.Lock()
-		defer s.executeMu.Unlock()
-	}
+	// Serialize policy changes with the final execution check in both modes.
+	s.executeMu.Lock()
+	defer s.executeMu.Unlock()
 	floatValues := []float64{
 		input.TargetMargin, input.BandLow, input.BandHigh, input.HardFloor, input.TargetDeadband,
 		input.MinRatioChangePct, input.RaiseMinCoverage, input.LowerMinCoverage, input.MinRevenue,
@@ -655,25 +654,27 @@ func reusableEvaluationPlan(plan *storage.RecommendationPlan, now time.Time) boo
 }
 
 type channelHealth struct {
-	state    storage.HealthState
-	rawState storage.HealthState
-	reason   string
-	fresh    bool
+	state      storage.HealthState
+	rawState   storage.HealthState
+	reason     string
+	fresh      bool
+	stateSince time.Time
 }
 
 type healthSummary struct {
-	used       bool
-	configured int
-	healthy    int
-	degraded   int
-	halfOpen   int
-	open       int
-	unknown    int
-	manualOff  int
+	downstreamID uint
+	used         bool
+	configured   int
+	healthy      int
+	degraded     int
+	halfOpen     int
+	open         int
+	unknown      int
+	manualOff    int
 }
 
 func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, healthSummary, error) {
-	summary := healthSummary{used: s.health != nil}
+	summary := healthSummary{used: s.health != nil, downstreamID: downstreamID}
 	if s.health == nil {
 		return nil, summary, nil
 	}
@@ -698,6 +699,7 @@ func (s *Service) healthSignals(downstreamID uint) (map[int64]channelHealth, hea
 		signal := channelHealth{state: storage.HealthStateUnknown, rawState: storage.HealthStateUnknown, reason: "暂无健康快照"}
 		if snapshot, ok := snapshotByTarget[target.ID]; ok {
 			signal.state, signal.rawState, signal.reason = snapshot.State, snapshot.State, snapshot.Reason
+			signal.stateSince = snapshot.StateSince
 			policy := target.EffectiveThresholds
 			storage.NormalizeHealthThresholdPolicy(&policy)
 			freshAfter := now.Add(-time.Duration(policy.Unknown.StaleAfterSeconds) * time.Second)
@@ -762,6 +764,9 @@ func summarizeChannelHealth(channels []downstream.RemoteChannel, signals map[int
 }
 
 func (s *Service) automaticCooldownReason(policy storage.StrategyPolicy, actions []storage.RecommendationAction, now time.Time) string {
+	if hasV2Groups(policy) {
+		return "" // Evaluated per bundle at planning and again under executeMu.
+	}
 	hasPendingNonPriceAction := false
 	for _, action := range actions {
 		if action.ActionType != "notify_only" && action.ActionType != "set_group_ratio" && action.Status != "applied" {

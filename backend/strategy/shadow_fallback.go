@@ -23,6 +23,7 @@ type shadowFallback struct {
 const shadowPairBudget = 32
 
 type routeComparison struct {
+	live                                        bool
 	now                                         time.Time
 	audits                                      costAudits
 	group                                       string
@@ -137,6 +138,12 @@ func (s routeComparison) primaries() (map[int64]int, string) {
 }
 
 func (s routeComparison) search(in shadowPriceInput) *jointPreview {
+	return s.searchPairs(in, nil)
+}
+
+// The execution planner supplies its own screened candidate pool and ranks
+// the feasible points independently. Never parse shadow JSON as authority.
+func (s routeComparison) searchPairs(in shadowPriceInput, visitChoice func(pairChoice)) *jointPreview {
 	j := &jointPreview{GroupOnly: len(s.models) == 0 || s.policy.IgnoreChannelModels}
 	cap := s.policy.MaxPrimaryShare
 	switch {
@@ -211,7 +218,7 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 		}
 		seen[key] = true
 		j.Checked++
-		j.comparePair(in, a, b, primary, cap)
+		j.enumeratePair(in, a, b, primary, cap, visitChoice)
 		return true
 	}
 	// Reserve the actual and legacy pairs, then the cheapest pair with
