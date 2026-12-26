@@ -24,7 +24,52 @@ type V2Advice struct {
 	PlanID         uint            `json:"plan_id"`
 	AfterExecution bool            `json:"execution_since_observation,omitempty"`
 	Groups         []V2GroupAdvice `json:"groups,omitempty"`
+	Scope          *V2AdviceScope  `json:"scope,omitempty"`
+	Excluded       []V2Exclusion   `json:"excluded_groups,omitempty"`
 	Omitted        int             `json:"omitted_groups,omitempty"`
+}
+
+// Counts cover all channel memberships, even when the response is truncated.
+// Only multi-channel groups participate in the advice comparison.
+type V2AdviceScope struct {
+	Multi    int `json:"multi"`
+	Single   int `json:"single"`
+	Inactive int `json:"inactive"`
+	Unpriced int `json:"unpriced"`
+	Free     int `json:"free"`
+	Invalid  int `json:"invalid"`
+}
+
+type V2Exclusion struct {
+	Group    string `json:"group"`
+	Reason   string `json:"reason_code"`
+	Enabled  int    `json:"enabled_channels"`
+	Shared   int    `json:"shared_channels"`
+	HasUsage bool   `json:"has_usage_24h,omitempty"`
+	LiveV2   bool   `json:"live_v2,omitempty"`
+}
+
+func (counts *V2AdviceScope) classify(enabled int, ratio float64, configured bool) string {
+	switch {
+	case !configured:
+		counts.Unpriced++
+		return "missing_group_ratio"
+	case ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0):
+		counts.Invalid++
+		return "invalid_group_ratio"
+	case ratio == 0:
+		counts.Free++
+		return "free_group_pricing_disabled"
+	case enabled == 0:
+		counts.Inactive++
+		return "no_enabled_candidate"
+	case enabled == 1:
+		counts.Single++
+		return "single_channel"
+	default:
+		counts.Multi++
+		return ""
+	}
 }
 
 type V2GroupAdvice struct {
@@ -94,6 +139,7 @@ func (in adviceInputs) solve(result *V2Advice) {
 	channels := evidenceChannelsFor(in.channels, result.DownstreamID, in.native, func(string) bool { return true })
 	byID := make(map[int64]downstream.RemoteChannel, len(channels))
 	byGroup := map[string][]downstream.RemoteChannel{}
+	memberships := make(map[int64]int, len(channels))
 	for _, ch := range channels {
 		if _, duplicate := byID[ch.ID]; duplicate || ch.ID <= 0 {
 			result.Status = "unavailable"
@@ -101,7 +147,12 @@ func (in adviceInputs) solve(result *V2Advice) {
 		}
 		byID[ch.ID] = ch
 		for _, group := range ch.Groups {
-			byGroup[group] = append(byGroup[group], ch)
+			members := byGroup[group]
+			if group == "" || len(members) > 0 && members[len(members)-1].ID == ch.ID {
+				continue
+			}
+			byGroup[group] = append(members, ch)
+			memberships[ch.ID]++
 		}
 	}
 	// Audit allocations across ALL groups before filtering cost evidence.
@@ -110,14 +161,48 @@ func (in adviceInputs) solve(result *V2Advice) {
 	rows := groupFacts(in.facts)
 	modelPolicy := channelModelPolicy{ignoreAll: in.policy.IgnoreChannelModels, exclusions: strategyModelExclusionSets(in.policy.ModelExclusions)}
 	result.Status = "ready"
-	budget := maxAdviceBytes - 1024
-	for i, group := range slices.Sorted(maps.Keys(byGroup)) {
-		if i >= maxAdviceGroups {
-			break
+	result.Scope = &V2AdviceScope{}
+	// Never remove names from ch.Groups. Even an unpriced group can still
+	// route requests through a shared channel (for example, by inheritance).
+	var multi []string
+	var review, excluded []V2Exclusion
+	for _, name := range slices.Sorted(maps.Keys(byGroup)) {
+		row := V2Exclusion{Group: name, LiveV2: in.policy.GroupPriceControls[name].DecisionV2}
+		for _, ch := range byGroup[name] {
+			if ch.Status == 1 {
+				row.Enabled++
+				if memberships[ch.ID] > 1 {
+					row.Shared++
+				}
+			}
 		}
-		if len(group) > 1024 {
+		ratio, configured := in.ratios[name]
+		row.Reason = result.Scope.classify(row.Enabled, ratio, configured)
+		if len(name) > 1024 {
 			continue
 		}
+		if row.Reason == "" {
+			multi = append(multi, name)
+			continue
+		}
+		for _, f := range rows[name] {
+			if f.DownstreamQuota > 0 || f.Revenue > 0 || f.PromptTokens > 0 || f.CompletionTokens > 0 || f.CacheTokens > 0 {
+				row.HasUsage = true
+				break
+			}
+		}
+		// Surface evidence of ongoing use before ordinary exclusions. An
+		// old group name alone says nothing about users or inherited tokens.
+		if row.LiveV2 || (!configured && (row.HasUsage || row.Shared > 0)) {
+			review = append(review, row)
+		} else {
+			excluded = append(excluded, row)
+		}
+	}
+	// Preserve the compute bound and reserve the output budget for actual
+	// comparisons first, regardless of how many old group names sort earlier.
+	budget := maxAdviceBytes - 1024
+	for _, group := range multi[:min(len(multi), maxAdviceGroups)] {
 		scope := routeComparison{
 			policy: in.policy, now: result.ObservedAt, group: group, channels: byGroup[group],
 			facts: rows[group], signals: in.signals, audits: audits,
@@ -130,7 +215,18 @@ func (in adviceInputs) solve(result *V2Advice) {
 		budget -= len(raw) + 1
 		result.Groups = append(result.Groups, row)
 	}
-	result.Omitted = len(byGroup) - len(result.Groups)
+	for _, row := range append(review, excluded...) {
+		if len(result.Groups)+len(result.Excluded) >= maxAdviceGroups {
+			break
+		}
+		raw, err := json.Marshal(row)
+		if err != nil || len(raw)+1 > budget {
+			continue
+		}
+		result.Excluded = append(result.Excluded, row)
+		budget -= len(raw) + 1
+	}
+	result.Omitted = len(byGroup) - len(result.Groups) - len(result.Excluded)
 }
 
 func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.RemoteChannel, nonRatio map[int64]map[string]bool, models channelModelPolicy) V2GroupAdvice {
@@ -156,20 +252,8 @@ func (in adviceInputs) advise(scope routeComparison, byID map[int64]downstream.R
 		}
 	}
 	slices.Sort(row.CurrentPrimary)
-	ratio, configured := in.ratios[group]
-	if !configured {
-		return block("missing_group_ratio", "未配置收费倍率，请核对分组名称")
-	}
-	if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-		return block("invalid_group_ratio", "收费倍率无效")
-	}
+	ratio := in.ratios[group]
 	row.CurrentRatio = &ratio
-	if ratio == 0 {
-		return block("free_group_pricing_disabled", "保留免费分组，不提供调价建议")
-	}
-	if len(row.CurrentPrimary) == 0 {
-		return block("no_enabled_candidate", "分组内没有启用渠道")
-	}
 	if len(row.CurrentPrimary) > 2 {
 		return block("preserve_redundancy", "现有主路超过两条，保留原有冗余")
 	}

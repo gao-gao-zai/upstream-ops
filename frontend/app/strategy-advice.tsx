@@ -16,6 +16,14 @@ const unavailable = {
   unavailable: "本轮建议不可用，等待下一轮评估。",
 }
 
+const exclusionLabels: Record<string, string> = {
+  single_channel: "单路",
+  no_enabled_candidate: "无启用渠道",
+  missing_group_ratio: "无显式倍率",
+  free_group_pricing_disabled: "免费",
+  invalid_group_ratio: "倍率无效",
+}
+
 export function StrategyAdvice({ advice, policy, labels, error }: {
   advice?: V2Advice
   policy: Pick<StrategyPolicy, "version" | "ratio_precision" | "enabled"> | null
@@ -44,7 +52,17 @@ export function StrategyAdvice({ advice, policy, labels, error }: {
 
   const reason = unavailableReason()
   const rows = advice?.groups ?? []
-  const shown = rows.filter((row) => row.group.toLowerCase().includes(filter.trim().toLowerCase()))
+  const scope = advice?.scope
+  const excluded = advice?.excluded_groups ?? []
+  const query = filter.trim().toLowerCase()
+  const matches = (row: { group: string }) => row.group.toLowerCase().includes(query)
+  const shown = rows.filter(matches)
+  const other = excluded.filter(matches)
+  const proposals = rows.filter((row) => row.decision_kind !== "blocked" && row.proposal).length
+  const counts = scope && [
+    ["单路", scope.single], ["无启用渠道", scope.inactive], ["无显式倍率", scope.unpriced],
+    ["免费", scope.free], ["倍率无效", scope.invalid],
+  ].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`)
   const ratio = (n?: number) => strategyRatio(n, policy?.ratio_precision)
   return (
     <section aria-label="V2 分组建议" className="space-y-3">
@@ -56,18 +74,24 @@ export function StrategyAdvice({ advice, policy, labels, error }: {
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-muted-foreground">观测于 {dateTime(advice.observed_at)} · 策略 v{advice.policy_version} · 关联计划 #{advice.plan_id} · {dateTime(advice.valid_until)} 到期</p>
-            <Input className="h-8 w-full sm:w-52" type="search" aria-label="筛选建议分组" placeholder={`搜索 ${rows.length} 个分组`} value={filter} onChange={(event) => setFilter(event.target.value)} />
+            <Input className="h-8 w-full sm:w-52" type="search" aria-label="筛选建议分组" placeholder={`搜索 ${rows.length + excluded.length} 个分组`} value={filter} onChange={(event) => setFilter(event.target.value)} />
           </div>
+          {scope && <p className="text-sm">
+            双路评估范围 {scope.multi} 组{scope.multi > rows.length && ` · 已展示 ${rows.length} 组`} · 有建议 {proposals} 组 · 暂无方案 {rows.length - proposals} 组
+          </p>}
           {advice.execution_since_observation && <p className="text-xs text-warning">观测后已有策略执行或正在执行。下方显示执行前的推演，当前配置可能已变化。</p>}
           {Boolean(advice.omitted_groups) && <p className="text-xs text-warning">受容量或数据格式限制，另有 {advice.omitted_groups} 个分组未显示。</p>}
-          <div className="overflow-hidden rounded-md border">
+          {shown.length === 0 ? (
+            <p className="rounded-md border p-4 text-sm text-muted-foreground">
+              {query ? (other.length ? "匹配分组见下方未纳入清单" : "未找到匹配分组") : scope?.multi === 0 ? "本轮没有符合双路评估条件的分组" : "本轮没有可显示的分组"}
+            </p>
+          ) : <div className="overflow-hidden rounded-md border">
             <Table className="min-w-[830px]">
               <TableHeader><TableRow>
                 <TableHead>分组 / 观测主路</TableHead><TableHead>V2 判断</TableHead><TableHead>建议双路 / 权重</TableHead>
                 <TableHead>观测倍率 → 建议倍率</TableHead><TableHead>基线 → 预计毛利</TableHead><TableHead>最差毛利</TableHead>
               </TableRow></TableHeader>
               <TableBody>
-                {shown.length === 0 && <TableRow><TableCell colSpan={6} className="h-24 text-center text-muted-foreground">{rows.length ? "未找到匹配分组" : "本轮没有可显示的分组"}</TableCell></TableRow>}
                 {shown.map((row) => {
                   const proposal = row.decision_kind === "blocked" ? undefined : row.proposal
                   return (
@@ -98,7 +122,34 @@ export function StrategyAdvice({ advice, policy, labels, error }: {
                 })}
               </TableBody>
             </Table>
-          </div>
+          </div>}
+          {counts && counts.length > 0 && (
+            <details className="rounded-md border p-3 text-sm" open={Boolean(query && other.length)}>
+              <summary className="cursor-pointer">未纳入双路评估 · {counts.join(" · ")}</summary>
+              <p className="my-2 text-xs text-muted-foreground">只对有正收费倍率且至少有两条启用渠道的分组给出双路建议。缺少显式倍率不能证明分组已删除。共享渠道仍受保护。用量标记只反映近 24 小时已有的结算证据。</p>
+              {other.length === 0 ? <p className="text-muted-foreground">{query ? "未找到匹配分组" : "本轮清单已省略"}</p> : (
+                <Table>
+                  <TableHeader><TableRow>
+                    <TableHead>分组</TableHead><TableHead>未纳入原因</TableHead><TableHead>启用渠道</TableHead><TableHead>其中共享</TableHead>
+                  </TableRow></TableHeader>
+                  <TableBody>
+                    {other.map((row) => (
+                      <TableRow key={row.group}>
+                        <TableCell className="max-w-56 whitespace-normal break-all">
+                          {row.group}
+                          {row.has_usage_24h && <Badge variant="outline" className="ml-2">近 24 小时有用量</Badge>}
+                          {row.live_v2 && <Badge variant="outline" className="ml-2">已由 V2 接管</Badge>}
+                        </TableCell>
+                        <TableCell>{exclusionLabels[row.reason_code] ?? row.reason_code}</TableCell>
+                        <TableCell>{row.enabled_channels}</TableCell>
+                        <TableCell>{row.shared_channels}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </details>
+          )}
         </>
       )}
     </section>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +76,16 @@ func TestV2AdviceLeavesAutomaticPlanAndGrantsIntact(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, grant, after)
 			require.False(t, hasV2Groups(p))
+			if tc.name == "single" || tc.name == "free" {
+				require.Empty(t, result.Groups)
+				require.Len(t, result.Excluded, 1)
+				require.Zero(t, result.Scope.Multi)
+				reason := map[string]string{"single": "single_channel", "free": "free_group_pricing_disabled"}
+				require.Equal(t, reason[tc.name], result.Excluded[0].Reason)
+				return
+			}
 			require.Len(t, result.Groups, 1)
+			require.Equal(t, 1, result.Scope.Multi)
 			row := result.Groups[0]
 			require.False(t, row.LiveV2)
 			live := p.GroupPriceControls["g"]
@@ -199,10 +209,89 @@ func TestV2AdviceBoundedProjectionAndSnapshot(t *testing.T) {
 	result = V2Advice{ObservedAt: now, DownstreamID: 1}
 	input.solve(&result)
 	require.Positive(t, result.Omitted)
-	require.Len(t, result.Groups, len(input.channels)-result.Omitted)
+	require.Empty(t, result.Groups)
+	require.Len(t, result.Excluded, len(input.channels)-result.Omitted)
+	require.Equal(t, len(input.channels), result.Scope.Unpriced)
 	raw, err = json.Marshal(result)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(raw), maxAdviceBytes)
+}
+
+func TestV2AdviceScopeSeparatesMembershipFromSwitchability(t *testing.T) {
+	now := time.Now()
+	p, state, signals := v2Fixture(now, .12, .15)
+	// A missing price must not turn a shared primary into a dedicated one.
+	state.Channels[0].Groups = []string{"g", "default"}
+	input := adviceInputs{
+		policy: p, signals: signals, contracts: observedContracts{1: .12, 2: .15},
+		ratios: map[string]float64{"g": .20, "solo": .25, "off": 1, "free": 0, "bad": math.Inf(1), "unused": .1},
+		channels: append(state.Channels,
+			downstream.RemoteChannel{ID: 3, Status: 1, Groups: []string{"bad", "solo", "free", "solo"}},
+			downstream.RemoteChannel{ID: 4, Status: 2, Groups: []string{"solo", "off", "old"}},
+		),
+		facts: []storage.MarginFact{
+			{DownstreamGroup: "default", DownstreamQuota: 10},
+			{DownstreamGroup: "free", CompletionTokens: 12},
+			{DownstreamGroup: "off"},
+		},
+	}
+	result := V2Advice{ObservedAt: now, DownstreamID: 1}
+	input.solve(&result)
+	require.Equal(t, &V2AdviceScope{Multi: 1, Single: 1, Inactive: 1, Unpriced: 2, Free: 1, Invalid: 1}, result.Scope)
+	require.Len(t, result.Groups, 1)
+	require.Equal(t, "shared_primary", result.Groups[0].Reason)
+	require.Nil(t, result.Groups[0].Proposal)
+	require.Zero(t, result.Omitted)
+	require.Len(t, result.Excluded, 6)
+	items := map[string]V2Exclusion{}
+	for _, row := range result.Excluded {
+		items[row.Group] = row
+	}
+	require.Equal(t, V2Exclusion{Group: "default", Reason: "missing_group_ratio", Enabled: 1, Shared: 1, HasUsage: true}, items["default"])
+	require.Equal(t, "invalid_group_ratio", items["bad"].Reason)
+	require.Equal(t, "single_channel", items["solo"].Reason)
+	require.Equal(t, "no_enabled_candidate", items["off"].Reason)
+	require.Equal(t, "missing_group_ratio", items["old"].Reason)
+	require.Equal(t, "free_group_pricing_disabled", items["free"].Reason)
+	require.True(t, items["free"].HasUsage)
+	require.False(t, items["off"].HasUsage)
+	require.NotContains(t, items, "unused")
+	svc := &Service{}
+	result.ValidUntil = now
+	svc.advice.latest.Store(&adviceSnapshot{view: result})
+	stale := svc.adviceForOverview(&Overview{Policy: &storage.StrategyPolicy{Enabled: true}}, now)
+	require.Equal(t, "expired", stale.Status)
+	require.Nil(t, stale.Scope)
+	require.Empty(t, stale.Excluded)
+	require.Empty(t, stale.Groups)
+}
+
+func TestV2AdviceReservesBudgetForMultiChannelGroups(t *testing.T) {
+	now := time.Now()
+	p, state, signals := v2Fixture(now, .12, .15)
+	input := adviceInputs{policy: p, signals: signals, contracts: observedContracts{1: .12, 2: .15}}
+	input.capture(state, nil)
+	for i := range maxAdviceGroups + 2 {
+		input.channels = append(input.channels, downstream.RemoteChannel{ID: int64(i + 3), Status: 1, Groups: []string{fmt.Sprintf("a%03d", i)}})
+	}
+	input.facts = []storage.MarginFact{{DownstreamGroup: "z-active", PromptTokens: 1}}
+	input.channels = append(input.channels,
+		downstream.RemoteChannel{ID: maxAdviceGroups + 5, Status: 1, Groups: []string{"z-active"}},
+		downstream.RemoteChannel{ID: maxAdviceGroups + 6, Status: 1, Groups: []string{"z-shared-1", "z-shared-2"}},
+	)
+	result := V2Advice{ObservedAt: now, DownstreamID: 1}
+	input.solve(&result)
+	require.Equal(t, 1, result.Scope.Multi)
+	require.Equal(t, maxAdviceGroups+5, result.Scope.Unpriced)
+	require.Len(t, result.Groups, 1)
+	require.NotNil(t, result.Groups[0].Proposal)
+	require.Len(t, result.Excluded, maxAdviceGroups-1)
+	require.Equal(t, "z-active", result.Excluded[0].Group)
+	require.True(t, result.Excluded[0].HasUsage)
+	require.Equal(t, "z-shared-1", result.Excluded[1].Group)
+	require.Equal(t, 1, result.Excluded[1].Shared)
+	require.Equal(t, "z-shared-2", result.Excluded[2].Group)
+	require.Equal(t, 6, result.Omitted)
 }
 
 func TestV2AdviceShowsUnboundGatewayPrimary(t *testing.T) {

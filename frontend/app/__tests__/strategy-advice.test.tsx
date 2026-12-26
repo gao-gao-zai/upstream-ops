@@ -68,3 +68,36 @@ it("expires the visible comparison even while the tab is idle", () => {
   expect(screen.queryByText("Group A")).toBeNull()
   expect(screen.getByRole("status")).toHaveTextContent("已过期")
 })
+
+it("keeps excluded groups searchable without counting them as blocked comparisons", () => {
+  const advice: V2Advice = {
+    ...sample(), omitted_groups: 0,
+    scope: { multi: 2, single: 1, inactive: 0, unpriced: 1, free: 0, invalid: 0 },
+    excluded_groups: [
+      { group: "default", reason_code: "missing_group_ratio", enabled_channels: 2, shared_channels: 2, has_usage_24h: true },
+      { group: "solo", reason_code: "single_channel", enabled_channels: 1, shared_channels: 0 },
+    ],
+  }
+  const view = render(<StrategyAdvice {...props} advice={advice} />)
+  expect(screen.getByText("双路评估范围 2 组 · 有建议 1 组 · 暂无方案 1 组")).toBeVisible()
+  expect(screen.getByText("未纳入双路评估 · 单路 1 · 无显式倍率 1")).toBeVisible()
+  expect(screen.getByText("default")).not.toBeVisible()
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: " DEFauLT " } })
+  expect(screen.getByText("default")).toBeVisible()
+  expect(screen.getByText("近 24 小时有用量")).toBeVisible()
+  expect(screen.getByText("其中共享")).toBeVisible()
+  expect(screen.queryByText("solo")).toBeNull()
+  expect(screen.queryByText("Group A")).toBeNull()
+  expect(screen.queryByRole("button")).toBeNull()
+  view.rerender(<StrategyAdvice {...props} advice={advice} error />)
+  expect(screen.queryByText("default")).toBeNull()
+  expect(screen.queryByText(/未纳入双路评估/)).toBeNull()
+})
+
+it("distinguishes an empty scope from omitted or blocked groups", () => {
+  const scope = { multi: 0, single: 1, inactive: 0, unpriced: 0, free: 0, invalid: 0 }
+  const view = render(<StrategyAdvice {...props} advice={{ ...sample(), scope, groups: [], omitted_groups: 1 }} />)
+  expect(screen.getByText("本轮没有符合双路评估条件的分组")).toBeVisible()
+  view.rerender(<StrategyAdvice {...props} advice={{ ...sample(), scope: { ...scope, multi: 4 } }} />)
+  expect(screen.getByText("双路评估范围 4 组 · 已展示 2 组 · 有建议 1 组 · 暂无方案 1 组")).toBeVisible()
+})

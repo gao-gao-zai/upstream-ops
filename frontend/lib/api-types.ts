@@ -1336,6 +1336,22 @@ export interface V2Advice {
   downstream_id: number
   execution_since_observation?: boolean
   omitted_groups?: number
+  scope?: {
+    multi: number
+    single: number
+    inactive: number
+    unpriced: number
+    free: number
+    invalid: number
+  }
+  excluded_groups?: {
+    group: string
+    reason_code: string
+    enabled_channels: number
+    shared_channels: number
+    has_usage_24h?: boolean
+    live_v2?: boolean
+  }[]
   groups?: V2GroupAdvice[]
 }
 

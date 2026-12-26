@@ -99,6 +99,7 @@ func (s *Service) adviceForOverview(overview *Overview, now time.Time) *V2Advice
 	}
 	stale := func(status string) *V2Advice {
 		view.Status, view.Groups, view.Omitted = status, nil, 0
+		view.Scope, view.Excluded = nil, nil
 		return &view
 	}
 	if now.Before(view.ObservedAt) || !now.Before(view.ValidUntil) {

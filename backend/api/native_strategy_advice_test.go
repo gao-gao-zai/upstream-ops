@@ -17,7 +17,11 @@ func (strategyAdviceFixture) Policy() (*storage.StrategyPolicy, error) {
 }
 
 func (strategyAdviceFixture) Overview() (*strategy.Overview, error) {
-	return &strategy.Overview{V2Advice: &strategy.V2Advice{Groups: []strategy.V2GroupAdvice{{Group: "hidden-group"}}}}, nil
+	return &strategy.Overview{V2Advice: &strategy.V2Advice{
+		Scope:    &strategy.V2AdviceScope{Multi: 1, Unpriced: 1},
+		Groups:   []strategy.V2GroupAdvice{{Group: "hidden-group"}},
+		Excluded: []strategy.V2Exclusion{{Group: "hidden-legacy", HasUsage: true}},
+	}}, nil
 }
 
 func TestV2AdviceOmittedForPartialNativeScope(t *testing.T) {
@@ -30,4 +34,5 @@ func TestV2AdviceOmittedForPartialNativeScope(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "v2_advice")
 	require.NotContains(t, string(raw), "hidden-group")
+	require.NotContains(t, string(raw), "hidden-legacy")
 }
