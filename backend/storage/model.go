@@ -312,6 +312,18 @@ type MarginKeyUsageSnapshot struct {
 
 func (MarginKeyUsageSnapshot) TableName() string { return "margin_key_usage_snapshots" }
 
+// The quote belongs to a key-hour and is repeated verbatim on every
+// allocated dimension. Never sum the copies or expose the private join.
+type MarginAuditQuote struct {
+	Basis      string  `json:"basis"`
+	Dimensions int     `json:"dimensions"`
+	Requests   int     `json:"requests"`
+	Charges    int     `json:"charges"`
+	Expected   float64 `json:"expected"`
+}
+
+const MarginAuditLag = 90 * time.Minute
+
 type MarginFact struct {
 	ID                    uint          `gorm:"primaryKey" json:"id"`
 	BucketStart           time.Time     `gorm:"not null;uniqueIndex:idx_margin_fact_dimension;index;index:idx_margin_facts_downstream_bucket,priority:2" json:"bucket_start"`
@@ -339,6 +351,8 @@ type MarginFact struct {
 	CalculationVersion    int           `gorm:"not null;default:1" json:"calculation_version"`
 	UpdatedAt             time.Time     `json:"updated_at"`
 	CreatedAt             time.Time     `json:"created_at"`
+
+	AuditQuote *MarginAuditQuote `gorm:"type:text;serializer:json" json:"-"`
 }
 
 func (MarginFact) TableName() string { return "margin_facts" }

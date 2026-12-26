@@ -19,6 +19,7 @@ type MarginLog struct {
 	NativeBillingBasis       string                        `json:"-"`
 	NativeGroupRatio         *float64                      `json:"-"`
 	NativeCoverageComplete   bool                          `json:"-"`
+	NativeAuditBasis         string                        `json:"-"`
 	NativeRechargeMultiplier *float64                      `json:"-"`
 	NativeRechargeMode       string                        `json:"-"`
 	ID                       int64

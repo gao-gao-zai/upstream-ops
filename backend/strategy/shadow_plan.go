@@ -128,7 +128,7 @@ func (g *shadowGroup) price(input shadowPriceInput, selected []candidateInfo, ro
 
 // MySQL summary_json is TEXT. Bound the additional data in both modes and
 // discard it as a whole if it will not fit. Never truncate the original plan.
-func appendShadow(base string, summary map[string]any, groups map[string]*shadowGroup, routing []pendingAction, budget int) string {
+func appendShadow(base string, summary map[string]any, groups map[string]*shadowGroup, routing []pendingAction, budget int, audits ...costAudits) string {
 	summaries, _ := summary["groups"].([]map[string]any)
 	if len(groups) == 0 || budget <= 0 {
 		return base
@@ -179,7 +179,21 @@ func appendShadow(base string, summary map[string]any, groups map[string]*shadow
 		"joint_routing":        "cache_and_database_if_both_pass_request_filters",
 		"joint_weight_scope":   "current_or_positive_pair_total_10000",
 		"takeover_feasibility": "unknown", "groups": items, "unpriced": unpriced}
+	if len(audits) > 0 && len(audits[0]) > 0 {
+		payload["cost_audit"] = audits[0]
+		payload["preview_basis"] = "legacy_before_cost_audit"
+	}
 	raw, err := json.Marshal(payload)
+	if _, ok := payload["cost_audit"]; ok && (err != nil || len(raw)+len(`,"shadow_v2":`) > budget) {
+		delete(payload, "cost_audit")
+		delete(payload, "preview_basis")
+		payload["cost_audit_omitted"] = true
+		raw, err = json.Marshal(payload)
+		if len(raw)+len(`,"shadow_v2":`) > budget {
+			delete(payload, "cost_audit_omitted")
+			raw, err = json.Marshal(payload)
+		}
+	}
 	if err != nil {
 		return base
 	}

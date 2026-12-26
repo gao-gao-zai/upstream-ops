@@ -67,6 +67,22 @@ type NativeKeyAssociation struct {
 
 func (NativeKeyAssociation) TableName() string { return "native_key_associations" }
 
+// Inventory expiry is refreshed every 30 minutes. Bind comparisons to
+// the credential and terms, not the lifespan or ID of a cache entry.
+func (a NativeKeyAssociation) AuditBasis() string {
+	if !a.Active || (a.Reason != "matched" && a.Reason != "manual_matched") || a.Epoch == "" || a.Fingerprint == "" ||
+		a.DownstreamID == 0 || a.ChannelID <= 0 || a.UpstreamChannelID == 0 || a.UpstreamKeyID <= 0 || a.GroupName == "" || a.Ratio <= 0 {
+		return ""
+	}
+	raw, err := json.Marshal([]any{a.DownstreamID, a.ChannelID, a.UpstreamChannelID, a.UpstreamKeyID, a.Epoch,
+		a.Fingerprint, a.CredentialVersion, a.GroupName, a.Ratio, a.RechargeMode, a.RechargeMultiplier})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 type NativeKeys struct{ db *gorm.DB }
 
 func (r *NativeKeys) Current(ctx context.Context, downstreamID uint, channelID int64) ([]NativeKeyAssociation, error) {

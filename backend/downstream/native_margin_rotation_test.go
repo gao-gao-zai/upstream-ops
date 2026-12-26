@@ -22,7 +22,7 @@ func exerciseMarginAcrossKeyRotation(t *testing.T, db *gorm.DB) {
 		DownstreamID: 1, ChannelID: 42, Active: true, Reason: "matched",
 		Epoch: strings.Repeat("a", 64), Fingerprint: strings.Repeat("b", 64),
 		CredentialVersion: strings.Repeat("c", 64), SourceVersion: strings.Repeat("d", 64),
-		UpstreamChannelID: 7, UpstreamKeyID: 8, Ratio: 2,
+		UpstreamChannelID: 7, UpstreamKeyID: 8, Ratio: 2, GroupName: "g",
 		ValidFrom: cut.Add(-time.Hour), RetiredAt: &cut, ValidUntil: &until,
 	}
 	current := old
@@ -55,6 +55,9 @@ func exerciseMarginAcrossKeyRotation(t *testing.T, db *gorm.DB) {
 	byID := make(map[int64]*storage.DownstreamKeyBinding)
 	for _, log := range logs {
 		byID[log.ID] = log.NativeBinding
+		if log.ID <= 2 {
+			require.NotEmpty(t, log.NativeAuditBasis)
+		}
 	}
 	require.Contains(t, byID, int64(3))
 	require.Contains(t, byID, int64(4))
@@ -81,6 +84,20 @@ func exerciseMarginAcrossKeyRotation(t *testing.T, db *gorm.DB) {
 	require.True(t, logs[0].NativeCostIsolated)
 	require.False(t, logs[1].NativeCostIsolated)
 	require.Nil(t, logs[1].NativeBinding)
+	cross := request(5, current, cut)
+	cross.CreatedAt = cut.Add(time.Hour).Unix()
+	service.native = &nativeReaderFixture{logRows: []nativedata.Log{request(2, current, cut), cross, request(1, old, cut.Add(-time.Millisecond))}}
+	logs, err = service.MarginLogs(context.Background(), cut.Add(-time.Second), cut.Add(2*time.Hour))
+	require.NoError(t, err)
+	require.Len(t, logs, 3)
+	for _, log := range logs {
+		if log.ID == 1 {
+			require.NotEmpty(t, log.NativeAuditBasis)
+		} else {
+			require.Empty(t, log.NativeAuditBasis)
+		}
+		require.NotNil(t, log.NativeBinding)
+	}
 	missing.ID, missing.CreatedAt = 2, cut.Unix()+2
 	service.native = &nativeReaderFixture{logRows: []nativedata.Log{request(2, current, cut), missing}}
 	logs, err = service.MarginLogs(context.Background(), cut.Add(-time.Second), cut.Add(3*time.Second))

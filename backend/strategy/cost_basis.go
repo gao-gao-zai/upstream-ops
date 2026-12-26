@@ -74,7 +74,7 @@ const (
 	// 降价决策时，决策窗口内只有 2 行数据；同一个窗口在数据补齐后有 11 行，
 	// 且历史值还被 reconcile 任务重算过。用尚未稳定的分桶做定价，等于把
 	// “暂时只看到一部分成本”误读成“成本很低”。
-	costBasisSettleLag = 90 * time.Minute
+	costBasisSettleLag = storage.MarginAuditLag
 )
 
 // settledFactRows 过滤出可用于成本基准的分桶：已标记结算、且分桶结束

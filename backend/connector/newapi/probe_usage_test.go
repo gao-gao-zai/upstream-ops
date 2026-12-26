@@ -215,4 +215,52 @@ func TestMarginUsageAllowsLiveWindowToGrow(t *testing.T) {
 	got, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, connector.MarginUsageQuery{KeyID: 7, End: time.Unix(2000, 0)})
 	require.NoError(t, err)
 	require.Len(t, got.Records, 3)
+	require.False(t, got.AuditReady)
+}
+
+func TestMarginAuditRequiresStablePages(t *testing.T) {
+	for _, tc := range []string{"ok", "fallback_unit", "overlap", "other_key_overlap", "growing", "early_empty", "missing_id", "missing_total"} {
+		t.Run(tc, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
+				unit := "100"
+				if tc == "fallback_unit" {
+					unit = "0"
+				}
+				_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":` + unit + `}}`))
+			})
+			mux.HandleFunc("/api/log/self", func(w http.ResponseWriter, r *http.Request) {
+				total := `"total":3,`
+				if tc == "missing_total" {
+					total = ""
+				}
+				items := `{"token_id":7,"created_at":101,"request_id":"a","quota":3},{"token_id":8,"created_at":101,"request_id":"b","quota":4}`
+				if r.URL.Query().Get("p") != "1" {
+					items = `{"token_id":7,"created_at":102,"request_id":"c","quota":5}`
+					switch tc {
+					case "overlap":
+						items = `{"token_id":7,"created_at":102,"request_id":"a","quota":5}`
+					case "other_key_overlap":
+						items = `{"token_id":8,"created_at":102,"request_id":"b","quota":5}`
+					case "growing":
+						total = `"total":4,`
+					case "missing_id":
+						items = `{"token_id":7,"created_at":102,"quota":5}`
+					case "early_empty":
+						items = ""
+					}
+					if r.URL.Query().Get("p") == "3" {
+						items = ""
+					}
+				}
+				_, _ = w.Write([]byte(`{"success":true,"data":{` + total + `"items":[` + items + `]}}`))
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			result, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, nil, connector.MarginUsageQuery{KeyID: 7, Start: time.Unix(100, 0), End: time.Unix(200, 0)})
+			require.NoError(t, err)
+			require.NotEmpty(t, result.Records)
+			require.Equal(t, tc == "ok", result.AuditReady)
+		})
+	}
 }

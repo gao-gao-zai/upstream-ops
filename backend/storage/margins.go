@@ -192,7 +192,7 @@ func (r *Margins) UpsertFacts(facts []MarginFact) error {
 			"bucket_end", "downstream_channel_name", "upstream_channel_name", "upstream_key_name",
 			"revenue", "cost", "expected_revenue", "expected_cost", "downstream_quota", "upstream_quota",
 			"prompt_tokens", "completion_tokens", "cache_tokens", "quality", "settlement_status",
-			"calculation_version", "updated_at",
+			"calculation_version", "audit_quote", "updated_at",
 		}),
 	}).Create(&facts).Error
 }

@@ -328,6 +328,9 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 	site := strings.TrimRight(ch.SiteURL, "/")
 	endInclusive := query.End.Add(-time.Nanosecond)
 	records := make([]connector.MarginUsageRecord, 0)
+	total, rows := -1, 0
+	seen := make(map[int64]bool)
+	complete := query.KeyID > 0
 	for page := 1; ; page++ {
 		params := url.Values{}
 		params.Set("page", strconv.Itoa(page))
@@ -342,6 +345,7 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 		var response struct {
 			Items []struct {
 				ID                  int64     `json:"id"`
+				KeyID               int64     `json:"api_key_id"`
 				CreatedAt           time.Time `json:"created_at"`
 				Model               string    `json:"model"`
 				ActualCost          *float64  `json:"actual_cost"`
@@ -355,11 +359,21 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 			} `json:"items"`
 			Total int `json:"total"`
 			Pages int `json:"pages"`
+			Page  int `json:"page"`
 		}
 		if err := json.Unmarshal(body, &response); err != nil {
 			return nil, fmt.Errorf("decode: %w", err)
 		}
+		if page == 1 {
+			total = response.Total
+		}
+		rows += len(response.Items)
+		complete = complete && response.Total == total && (response.Page == 0 || response.Page == page)
 		for _, item := range response.Items {
+			if item.ID <= 0 || seen[item.ID] || item.KeyID != query.KeyID || item.CreatedAt.IsZero() {
+				complete = false
+			}
+			seen[item.ID] = true
 			if item.CreatedAt.Before(query.Start) || !item.CreatedAt.Before(query.End) {
 				continue
 			}
@@ -381,7 +395,7 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 			break
 		}
 	}
-	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: 1}, nil
+	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: 1, AuditReady: complete && total > 0 && rows == total}, nil
 }
 
 func (c *Client) getCumulativeMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, keyID int64) (*connector.MarginUsageResult, error) {

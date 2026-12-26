@@ -94,6 +94,7 @@ func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pr
 
 type nativeRequests struct {
 	facts           map[nativeFactKey]*storage.MarginFact
+	quotes          map[*storage.MarginFact]nativeHourlyQuote
 	keyChannels     map[usageKey]map[int64]bool
 	unknownHours    map[int64]bool
 	unknownCount    int
@@ -108,6 +109,7 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 	}
 	requests := &nativeRequests{
 		facts:        map[nativeFactKey]*storage.MarginFact{},
+		quotes:       map[*storage.MarginFact]nativeHourlyQuote{},
 		keyChannels:  map[usageKey]map[int64]bool{},
 		unknownHours: map[int64]bool{},
 		unproven:     map[nativeCostBucket]bool{},
@@ -147,6 +149,14 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 			requests.facts[key] = fact
 		}
 		revenue := addRevenue(fact, entry, pricing.QuotaPerUnit)
+		q := requests.quotes[fact]
+		q.count++
+		// Only a reconciliation which actually read the following lag
+		// window can detect requests completed across the hour boundary.
+		q.incomplete = q.incomplete || entry.NativeAuditBasis == "" || q.count > 1 && q.basis != entry.NativeAuditBasis ||
+			key.bucket.Before(start) || key.bucket.Add(time.Hour+storage.MarginAuditLag).After(end) || revenue <= 0
+		q.basis = entry.NativeAuditBasis
+		requests.quotes[fact] = q
 		// An old gateway without billing evidence and future unknown categories
 		// are both unpriced. Preserve income and independently observed bills.
 		if entry.NativeBillingBasis != "token" {
@@ -154,8 +164,12 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 			continue
 		}
 		if binding != nil && finiteNonNegative(binding.UpstreamRatio) && entry.NativeGroupRatio != nil && finiteNonNegative(*entry.NativeGroupRatio) && *entry.NativeGroupRatio > 0 {
-			cost := connector.ApplyRechargeMultiplier(revenue*binding.UpstreamRatio / *entry.NativeGroupRatio, entry.NativeRechargeMultiplier, entry.NativeRechargeMode)
+			raw := revenue * binding.UpstreamRatio / *entry.NativeGroupRatio
+			cost := connector.ApplyRechargeMultiplier(raw, entry.NativeRechargeMultiplier, entry.NativeRechargeMode)
 			if finiteNonNegative(cost) {
+				q.raw += raw
+				q.incomplete = q.incomplete || raw <= 0
+				requests.quotes[fact] = q
 				fact.ExpectedRevenue += revenue
 				fact.ExpectedCost += cost
 			}
@@ -193,6 +207,9 @@ func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bi
 		return bindingUsage{quality: storage.MarginQualityIncomplete}
 	}
 	usage := bindingUsage{byBucket: make(map[time.Time]hourlyCharge), quality: storage.MarginQualityExact}
+	if result.AuditReady {
+		usage.auditCounts = make(map[time.Time]int)
+	}
 	for _, record := range result.Records {
 		if record.CreatedAt.Before(start) || !record.CreatedAt.Before(end) {
 			continue
@@ -202,6 +219,9 @@ func nativeRecords(result *connector.MarginUsageResult, start, end time.Time) bi
 			continue
 		}
 		usage.addRecord(record.CreatedAt, record.Quota/result.QuotaPerUnit, record.Quota)
+		if usage.auditCounts != nil {
+			usage.auditCounts[record.CreatedAt.In(shanghai).Truncate(time.Hour)]++
+		}
 	}
 	return usage
 }
@@ -246,6 +266,9 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 			usage.quality = storage.MarginQualityIncomplete
 		}
 		outcome := allocateNativeCost(rows, usage, recharges[key], ambiguous, backfill)
+		if outcome == string(storage.MarginQualityExact) {
+			requests.checkHourlyQuote(rows, usage.auditCounts[rows[0].BucketStart], recharges[key])
+		}
 		requests.outcomes[outcome]++
 	}
 
@@ -258,6 +281,39 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 	}
 	storage.SortMarginFactsForStableOutput(out)
 	return out, nil
+}
+
+type nativeHourlyQuote struct {
+	basis      string
+	raw        float64
+	count      int
+	incomplete bool
+}
+
+// The supplier cost is converted once per key-hour. Match that rounding
+// boundary separately without changing the existing planner's inputs.
+func (requests *nativeRequests) checkHourlyQuote(rows []*storage.MarginFact, billed int, recharge nativeRecharge) {
+	if billed <= 0 || recharge.multiplier != nil && (!finiteNonNegative(*recharge.multiplier) || *recharge.multiplier <= 0) {
+		return
+	}
+	audit := storage.MarginAuditQuote{Basis: requests.quotes[rows[0]].basis, Dimensions: len(rows), Charges: billed}
+	var raw float64
+	for _, f := range rows {
+		q := requests.quotes[f]
+		if q.incomplete || q.basis != audit.Basis || q.count <= 0 || q.raw <= 0 || f.CalculationVersion != storage.NativeRatioCalculation ||
+			f.ExpectedRevenue != f.Revenue || f.SettlementStatus != "settled" {
+			return
+		}
+		raw += q.raw
+		audit.Requests += q.count
+	}
+	audit.Expected = connector.ApplyRechargeMultiplier(raw, recharge.multiplier, recharge.mode)
+	if !finiteNonNegative(audit.Expected) || audit.Expected <= 0 {
+		return
+	}
+	for _, f := range rows {
+		f.AuditQuote = &audit
+	}
 }
 
 func allocateNativeCost(rows []*storage.MarginFact, usage bindingUsage, recharge nativeRecharge, ambiguous, backfill bool) string {

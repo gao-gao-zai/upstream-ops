@@ -306,7 +306,7 @@ func TestGetMarginUsageReturnsActualCostRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMarginUsage: %v", err)
 	}
-	if result.CumulativeUsage != nil || result.QuotaPerUnit != 1 || len(result.Records) != 2 {
+	if !result.AuditReady || result.CumulativeUsage != nil || result.QuotaPerUnit != 1 || len(result.Records) != 2 {
 		t.Fatalf("result = %#v", result)
 	}
 	if result.Records[0].Quota != 0 || result.Records[0].GroupName != "free-image" || result.Records[0].CacheTokens != 11 {
@@ -314,6 +314,39 @@ func TestGetMarginUsageReturnsActualCostRecords(t *testing.T) {
 	}
 	if result.Records[1].Quota != 1.25 || result.Records[1].PromptTokens != 20 || result.Records[1].CompletionTokens != 40 {
 		t.Fatalf("paid record = %#v", result.Records[1])
+	}
+}
+
+func TestMarginAuditRejectsIncompleteSub2API(t *testing.T) {
+	start := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []string{"duplicate", "different_key", "missing_total", "missing_id", "wrong_page", "too_few"} {
+		t.Run(tc, func(t *testing.T) {
+			row := `{"id":5,"api_key_id":7,"created_at":"2026-07-14T00:01:00Z","actual_cost":1}`
+			meta := `"page":1,"pages":1,"total":1`
+			switch tc {
+			case "duplicate":
+				row += "," + row
+				meta = `"pages":1,"total":2`
+			case "different_key":
+				row = strings.Replace(row, `"api_key_id":7`, `"api_key_id":6`, 1)
+			case "missing_total":
+				meta = `"pages":1`
+			case "missing_id":
+				row = strings.Replace(row, `"id":5,`, "", 1)
+			case "wrong_page":
+				meta = `"page":2,"pages":1,"total":1`
+			case "too_few":
+				meta = `"pages":1,"total":2`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"code":0,"data":{"items":[` + row + `],` + meta + `}}`))
+			}))
+			defer srv.Close()
+			result, err := New().GetMarginUsage(t.Context(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{}, connector.MarginUsageQuery{KeyID: 7, Start: start, End: start.Add(time.Hour)})
+			require.NoError(t, err)
+			require.NotEmpty(t, result.Records)
+			require.False(t, result.AuditReady)
+		})
 	}
 }
 

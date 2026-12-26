@@ -10,10 +10,12 @@ import (
 // All models share one pair of integer weights. Never expose account IDs,
 // supplier credentials or a payload that could be mistaken for an action.
 type pairRoute struct {
-	id         int64
-	account    uint
-	mean, peak float64
-	costs      []float64
+	contractOnly bool
+	restrict     bool
+	id           int64
+	account      uint
+	mean, peak   float64
+	costs        []float64
 }
 
 type pairChoice struct {
@@ -38,18 +40,49 @@ func (s routeComparison) route(c candidateInfo, models []string, demand map[stri
 	ch := c.channel
 	if ch.ID <= 0 || ch.Status != 1 || ch.Binding == nil || ch.Binding.UpstreamChannelID == 0 ||
 		len(ch.Groups) != 1 || ch.Groups[0] != s.group || c.nonRatioBilling || !s.fresh(ch.ID) ||
-		!valid(c.costBasis.Contract) || !valid(c.costBase) || !trusted(c.confidence) {
+		!valid(c.costBasis.Contract) || !valid(c.costBase) {
 		return pairRoute{}, false
 	}
 	r := pairRoute{id: ch.ID, account: ch.Binding.UpstreamChannelID}
+	// Native candidate and model amendments use the same underlying
+	// contract. Start anew here: never compound an old amendment or
+	// infer reduced cost from a late bill. Standalone keeps its own basis.
+	base := c.costBase
+	// A current, unambiguous native contract is enough to simulate.
+	// The live planner still requires the configured confidence level.
+	basis, contract := auditBinding(ch, s.now)
+	confirmed := basis != "" && contract == c.costBasis.Contract
+	r.contractOnly = !trusted(c.confidence)
+	if r.contractOnly && !confirmed {
+		return pairRoute{}, false
+	}
+	if ch.NativeBinding {
+		base = c.costBasis.Contract
+		if audit := s.audits[ch.ID]; confirmed && audit != nil && audit.contract == base && audit.Review != "" {
+			r.restrict = true
+			base *= max(1, audit.Factor)
+			if !valid(base) {
+				return pairRoute{}, false
+			}
+		}
+	}
 	if len(models) == 0 {
-		r.mean, r.peak, r.costs = c.costBase, c.costBase, []float64{c.costBase}
+		r.mean, r.peak, r.costs = base, base, []float64{base}
 		return r, true
 	}
 	for _, model := range models {
 		cost := c.modelCostBases[model]
-		if _, ok := c.supportedModels[model]; !ok || !valid(cost) || !trusted(c.modelConfidences[model]) {
+		if _, ok := c.supportedModels[model]; !ok || !valid(cost) {
 			return pairRoute{}, false
+		}
+		if !trusted(c.modelConfidences[model]) {
+			if !confirmed {
+				return pairRoute{}, false
+			}
+			r.contractOnly = true
+		}
+		if ch.NativeBinding {
+			cost = base
 		}
 		r.mean += cost * (demand[model] / total)
 		r.peak = max(r.peak, cost)
@@ -95,14 +128,32 @@ func (j *jointPreview) comparePair(in shadowPriceInput, a, b pairRoute, primary 
 		added++
 	}
 	currentLow, currentHigh := pairShares(wa, wb)
+	// A flagged route cannot gain share at either end of the range,
+	// even if its old partner is replaced. The constraints are monotone.
+	minLow, minHigh, maxLow, maxHigh := 1-cap, 1-cap, cap, cap
+	if len(primary) == 2 {
+		for id, weight := range primary {
+			if a.restrict && id != a.id {
+				lo, hi := pairShares(wa, weight)
+				maxLow, maxHigh = min(maxLow, lo), min(maxHigh, hi)
+			}
+			if b.restrict && id != b.id {
+				lo, hi := pairShares(weight, wb)
+				minLow, minHigh = max(minLow, lo), max(minHigh, hi)
+			}
+		}
+	}
 	in.Incident = true
 	in.TakeoverCost = max(a.peak, b.peak)
 	// Costs increasing with A's share attain their worst value at high;
 	// decreasing costs at low. The takeover bound also covers concentration.
 	evaluate := func(x, y int) (pairChoice, bool) {
 		low, high := pairShares(x, y)
-		if low <= 0 || high >= 1 || max(1-low, high) > cap+1e-12 {
-			return pairChoice{}, high > .5
+		if high >= 1 || high > maxHigh+1e-12 || low > maxLow+1e-12 {
+			return pairChoice{}, true
+		}
+		if low <= 0 || low < minLow-1e-12 || high < minHigh-1e-12 {
+			return pairChoice{}, false
 		}
 		up, down := 0.0, 0.0
 		for k, c := range a.costs {
@@ -116,6 +167,9 @@ func (j *jointPreview) comparePair(in shadowPriceInput, a, b pairRoute, primary 
 		in.NormalCost = max(low*a.mean+(1-low)*b.mean, high*a.mean+(1-high)*b.mean)
 		in.StressCost = max(up, down, in.NormalCost) * simulator.ShockCostMultiplier
 		quote := (&shadowWindow{}).quote(in)
+		if keepA && keepB && x == wa && y == wb && (a.restrict || b.restrict) {
+			j.CurrentStress = &quote
+		}
 		if quote.Ratio <= 0 {
 			if j.Choice == nil {
 				j.Reason = quote.Reason

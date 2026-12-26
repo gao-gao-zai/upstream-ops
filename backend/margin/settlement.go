@@ -70,6 +70,7 @@ type hourlyCharge struct {
 }
 
 type bindingUsage struct {
+	auditCounts map[time.Time]int
 	// Presence distinguishes observed zero from missing evidence.
 	byBucket map[time.Time]hourlyCharge
 	quality  storage.MarginQuality

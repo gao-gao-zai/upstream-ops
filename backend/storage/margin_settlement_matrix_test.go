@@ -22,6 +22,22 @@ func TestMarginSettlementDatabaseMatrix(t *testing.T) {
 			start := time.Date(2026, 3, 4, 12, 0, 0, 0, time.UTC)
 			end := start.Add(2 * time.Hour)
 
+			t.Run("private_audit_can_be_cleared", func(t *testing.T) {
+				f := MarginFact{DownstreamID: 5, DownstreamChannelID: 42, BucketStart: start, BucketEnd: start.Add(time.Hour),
+					CalculationVersion: NativeRatioCalculation, AuditQuote: &MarginAuditQuote{Basis: "sample", Dimensions: 1, Requests: 3, Charges: 4, Expected: .03}}
+				require.NoError(t, repo.UpsertFacts([]MarginFact{f}))
+				got, err := repo.ListFacts(5, start, end)
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				require.Equal(t, f.AuditQuote, got[0].AuditQuote)
+				f.AuditQuote = nil
+				require.NoError(t, repo.UpsertFacts([]MarginFact{f}))
+				got, err = repo.ListFacts(5, start, end)
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				require.Nil(t, got[0].AuditQuote)
+			})
+
 			t.Run("nearest_samples_per_account_and_key", func(t *testing.T) {
 				for _, minutes := range []int{180, -90, 60, -15, 135} {
 					sample := MarginKeyUsageSnapshot{

@@ -311,7 +311,7 @@ var _ connector.ProbeUsageBatchProvider = (*Client)(nil)
 
 func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
 	result := &connector.MarginUsageResult{Records: []connector.MarginUsageRecord{}}
-	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, false, func(id int64) *connector.MarginUsageResult {
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, &result.AuditReady, func(id int64) *connector.MarginUsageResult {
 		if query.KeyID > 0 && id != query.KeyID {
 			return nil
 		}
@@ -321,6 +321,7 @@ func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, sess
 		return nil, err
 	}
 	result.QuotaPerUnit = unit
+	result.AuditReady = result.AuditReady && query.KeyID > 0
 	return result, nil
 }
 
@@ -337,7 +338,7 @@ func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, 
 	if len(results) == 0 {
 		return results, nil
 	}
-	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, true, func(id int64) *connector.MarginUsageResult {
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, nil, func(id int64) *connector.MarginUsageResult {
 		return results[id]
 	})
 	if err != nil {
@@ -363,7 +364,8 @@ type marginLog struct {
 }
 
 // readMarginUsage 分页读取同一账号的消费日志。只为调用方选中的 Key 保留记录。
-func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, probeBatch bool, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
+func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, auditReady *bool, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
+	probeBatch := auditReady == nil
 	site := strings.TrimRight(ch.SiteURL, "/")
 	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
 	if err != nil {
@@ -375,6 +377,7 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 	if err := json.Unmarshal(statusBody, &status); err != nil {
 		return 0, fmt.Errorf("newapi margin status decode: %w", err)
 	}
+	complete := status.QuotaPerUnit > 0
 	if status.QuotaPerUnit <= 0 {
 		status.QuotaPerUnit = 500000
 	}
@@ -396,7 +399,7 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 	// changed yet. Request IDs, when present, let us reject these snapshots.
 	type requestKey struct {
 		token   int64
-		request string
+		request [sha256.Size]byte
 	}
 	requestPages := make(map[requestKey]int)
 	seen := make(map[[sha256.Size]byte]struct{})
@@ -428,6 +431,11 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		if err := json.Unmarshal(response.Items, &items); err != nil {
 			return 0, fmt.Errorf("newapi margin logs items decode: %w", err)
 		}
+		// A live reader may still use a growing window. Never treat that
+		// partial snapshot as evidence of a billing discrepancy.
+		if response.Total == nil || *response.Total < 0 || page > 1 && *response.Total != total {
+			complete = false
+		}
 		if response.Total != nil {
 			if probeBatch && total > 0 && *response.Total != total {
 				return 0, fmt.Errorf("newapi margin logs: total changed from %d to %d", total, *response.Total)
@@ -447,7 +455,30 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		}
 		seen[digest] = struct{}{}
 		for _, item := range items {
+			if item.TokenID <= 0 || item.CreatedAt <= 0 {
+				complete = false
+			}
 			result := resultFor(item.TokenID)
+			if result == nil && probeBatch {
+				continue
+			}
+			// Totals and page boundaries are account-wide. An overlap
+			// on a different key may displace a bill on this key.
+			requestID := item.RequestID
+			if !probeBatch {
+				requestID = strings.TrimSpace(requestID)
+				complete = complete && requestID != ""
+			}
+			if requestID != "" {
+				key := requestKey{item.TokenID, sha256.Sum256([]byte(requestID))}
+				if prior := requestPages[key]; prior != 0 {
+					if probeBatch && prior != page {
+						return 0, fmt.Errorf("newapi margin logs: overlapping pages %d and %d", prior, page)
+					}
+					complete = false
+				}
+				requestPages[key] = page
+			}
 			if result == nil {
 				continue
 			}
@@ -462,13 +493,6 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 					continue
 				}
 				return 0, errors.New("newapi margin logs missing quota")
-			}
-			if probeBatch && item.RequestID != "" {
-				key := requestKey{item.TokenID, item.RequestID}
-				if prior := requestPages[key]; prior != 0 && prior != page {
-					return 0, fmt.Errorf("newapi margin logs: overlapping pages %d and %d", prior, page)
-				}
-				requestPages[key] = page
 			}
 			var other struct {
 				CacheTokens int64 `json:"cache_tokens"`
@@ -492,6 +516,9 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		} else if len(items) < cmp.Or(response.PageSize, pageSize) {
 			break
 		}
+	}
+	if auditReady != nil {
+		*auditReady = complete && rows == total
 	}
 	return status.QuotaPerUnit, ctx.Err()
 }

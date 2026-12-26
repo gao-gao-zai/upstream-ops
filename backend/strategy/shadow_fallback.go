@@ -3,6 +3,7 @@ package strategy
 import (
 	"math"
 	"sort"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -22,6 +23,8 @@ type shadowFallback struct {
 const shadowPairBudget = 32
 
 type routeComparison struct {
+	now                                         time.Time
+	audits                                      costAudits
 	group                                       string
 	channels                                    []downstream.RemoteChannel
 	candidates, selected                        []candidateInfo
@@ -33,13 +36,16 @@ type routeComparison struct {
 }
 
 type jointPreview struct {
-	Reason         string      `json:"reason"`
-	Eligible       int         `json:"eligible_channels"`
-	Checked        int         `json:"pairs_checked"`
-	Complete       bool        `json:"search_complete"`
-	GroupOnly      bool        `json:"group_only,omitempty"`
-	Incident       bool        `json:"incident,omitempty"`
-	Choice         *pairChoice `json:"choice,omitempty"`
+	CurrentStress  *shadowQuote `json:"current_pair_stress,omitempty"`
+	ContractOnly   int          `json:"contract_only_channels,omitempty"`
+	Restricted     int          `json:"cost_restricted_channels,omitempty"`
+	Reason         string       `json:"reason"`
+	Eligible       int          `json:"eligible_channels"`
+	Checked        int          `json:"pairs_checked"`
+	Complete       bool         `json:"search_complete"`
+	GroupOnly      bool         `json:"group_only,omitempty"`
+	Incident       bool         `json:"incident,omitempty"`
+	Choice         *pairChoice  `json:"choice,omitempty"`
 	incidentChoice *pairChoice
 }
 
@@ -162,6 +168,15 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 	pool := make([]pairRoute, 0, len(s.candidates))
 	for _, c := range s.candidates {
 		if route, ok := s.route(c, models, demand, total); ok {
+			if route.restrict {
+				j.Restricted++
+				if _, active := primary[route.id]; !active {
+					continue
+				}
+			}
+			if route.contractOnly {
+				j.ContractOnly++
+			}
 			pool = append(pool, route)
 		}
 	}
@@ -179,13 +194,16 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 		return a.id < b.id
 	})
 	j.Reason = "no_distinct_pair"
+	if j.Restricted > 0 && len(pool) < 2 {
+		j.Reason = "billing_review"
+	}
 	seen := map[[2]int64]bool{}
 	visit := func(a, b pairRoute) bool {
 		if a.id > b.id {
 			a, b = b, a
 		}
 		key := [2]int64{a.id, b.id}
-		if seen[key] || a.id == b.id {
+		if seen[key] || a.id == b.id || a.account == b.account {
 			return true
 		}
 		if j.Checked >= shadowPairBudget {
@@ -193,9 +211,7 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 		}
 		seen[key] = true
 		j.Checked++
-		if a.account != b.account {
-			j.comparePair(in, a, b, primary, cap)
-		}
+		j.comparePair(in, a, b, primary, cap)
 		return true
 	}
 	// Reserve the actual and legacy pairs, then the cheapest pair with
@@ -214,8 +230,10 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 			visit(pair[0], pair[1])
 		}
 	}
+	firstOther := len(pool)
 	for i := 1; i < len(pool); i++ {
 		if pool[i].account != pool[0].account {
+			firstOther = i
 			visit(pool[0], pool[i])
 			break
 		}
@@ -233,7 +251,14 @@ func (s routeComparison) search(in shadowPriceInput) *jointPreview {
 	// Advance the more expensive survivor first. This orders the remaining
 	// pairs by their takeover bound instead of exhausting the first row.
 	for i, b := range pool {
-		for _, a := range pool[:i] {
+		// Skip the leading same-account run in O(1). Such pairs cannot
+		// provide redundancy and must not exhaust the evaluation budget.
+		start := 0
+		if b.account == pool[0].account {
+			start = firstOther
+		}
+		for k := start; k < i; k++ {
+			a := pool[k]
 			if !visit(a, b) {
 				if j.Choice == nil {
 					j.Reason = "search_incomplete"

@@ -314,7 +314,41 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 			return nil, err
 		}
 	}
+	// Even excluded users can contribute to the supplier's bill. A long
+	// request can be charged in any hour between selection and completion.
+	// An identified request must not suppress checks on unrelated keys.
+	type billHour struct {
+		hour    int64
+		account uint
+		key     int64
+	}
+	uncertain := make(map[billHour]bool)
+	for _, row := range rows {
+		hour := row.CreatedAt / 3600
+		selected := hour
+		id := row.RelayKeyIdentity
+		if id == nil {
+			id = row.ExclusionIdentity
+		}
+		if id != nil && !id.SelectedAt.IsZero() {
+			selected = id.SelectedAt.Unix() / 3600
+		}
+		if selected == hour {
+			if len(excluded) == 0 {
+				continue
+			}
+			if _, skip := excluded[fmt.Sprint(row.UserID)]; !skip {
+				continue
+			}
+		}
+		owner := associations[row.ID]
+		first, last := max(start.Unix()/3600, min(selected, hour)), min(end.Unix()/3600, max(selected, hour))
+		for h := first; h <= last; h++ {
+			uncertain[billHour{h, owner.UpstreamChannelID, owner.UpstreamKeyID}] = true
+		}
+	}
 	logs := make([]MarginLog, 0, len(rows))
+	bases := make(map[uint]string)
 	for _, row := range rows {
 		userID := fmt.Sprint(row.UserID)
 		if _, skip := excluded[userID]; skip {
@@ -324,6 +358,16 @@ func (s *Service) nativeMarginLogs(ctx context.Context, start, end time.Time) ([
 		log.NativeBillingBasis = row.BillingBasis
 		log.NativeIdentityMissing = row.RelayKeyIdentity == nil && row.ExclusionIdentity == nil
 		if association, ok := associations[row.ID]; ok {
+			hour := row.CreatedAt / 3600
+			if row.RelayKeyIdentity != nil && !uncertain[billHour{hour: hour}] &&
+				!uncertain[billHour{hour, association.UpstreamChannelID, association.UpstreamKeyID}] && association.ID != 0 {
+				basis, cached := bases[association.ID]
+				if !cached {
+					basis = association.AuditBasis()
+					bases[association.ID] = basis
+				}
+				log.NativeAuditBasis = basis
+			}
 			log.NativeCostIsolated = isolated[row.ID]
 			log.NativeRechargeMultiplier = association.RechargeMultiplier
 			log.NativeRechargeMode = association.RechargeMode

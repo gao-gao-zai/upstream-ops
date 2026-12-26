@@ -112,6 +112,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		channelsByID[channel.ID] = channel
 	}
 
+	audits := auditCosts(facts24, channelsByID, now)
 	priorityProposals := map[int64][]controlProposal{}
 	weightProposals := map[int64][]controlProposal{}
 	routingGroups := map[string]routingGroupTransition{}
@@ -417,6 +418,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		candidateResult.shadow.price(shadowInput, selectedCandidates, routes, routesByModel, policy.MaxPrimaryShare, contractBasis,
 			healthAutoEligible && healthSignals != nil && !confidenceBlocksAuto)
 		candidateResult.shadow.compareRoutes(shadowInput, routeComparison{
+			audits: audits, now: now,
 			group: group, channels: state.Channels, candidates: candidates, selected: selectedCandidates,
 			models: requiredModels, facts: rows24, signals: healthSignals, policy: policy,
 			groupBillingUnknown: groupBillingUnknown, originalBillingUnknown: nonRatioBilling,
@@ -813,7 +815,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	if marshalErr != nil {
 		return nil, nil, nil, marshalErr
 	}
-	summaryJSON = appendShadow(summaryJSON, summary, shadowGroups, routingActions, s.repo.PlanDiagnosticBudget(len(summaryJSON)))
+	summaryJSON = appendShadow(summaryJSON, summary, shadowGroups, routingActions, s.repo.PlanDiagnosticBudget(len(summaryJSON)), audits)
 	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: plannerVersion, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: summaryJSON, BlockedReason: blockedReason}
 	return plan, actions, scenarioRows, nil
 }

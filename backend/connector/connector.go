@@ -174,6 +174,9 @@ type MarginUsageRecord struct {
 }
 
 type MarginUsageResult struct {
+	// Only explicit units, stable totals and unique row identities qualify
+	// for the independent hourly comparison. This does not attest pricing.
+	AuditReady      bool `json:"-"`
 	Records         []MarginUsageRecord
 	QuotaPerUnit    float64
 	CumulativeUsage *float64

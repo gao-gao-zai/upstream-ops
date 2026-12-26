@@ -367,6 +367,55 @@ func TestNativeBillingEvidencePreservesRevenueAndBills(t *testing.T) {
 	}
 }
 
+func TestNativeAuditPreservesLegacyPriceAndMatchesHour(t *testing.T) {
+	for _, tc := range []string{"ok", "wrong_count", "mixed_terms", "missing_evidence", "short_window", "no_receipt", "backfill", "mixed_units", "partial_start"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newSettlementSnapshot(t, true)
+			for i := range f.down.logs {
+				log := &f.down.logs[i]
+				log.NativeAuditBasis = "terms"
+				log.CreatedAt = f.start.Add(time.Minute)
+				// Each raw 0.00012 / 3 rounds to zero, together to .0001.
+				log.Quota = .016
+			}
+			u := &connector.MarginUsageResult{AuditReady: true, QuotaPerUnit: 1, Records: []connector.MarginUsageRecord{{CreatedAt: f.start, Quota: .00012}, {CreatedAt: f.start, Quota: .00012}}}
+			start, end := f.start, f.start.Add(time.Hour+storage.MarginAuditLag)
+			switch tc {
+			case "mixed_terms":
+				f.down.logs[0].NativeAuditBasis = "different"
+			case "missing_evidence":
+				f.down.logs[0].NativeAuditBasis = ""
+			case "wrong_count":
+				u.Records = append(u.Records, u.Records[0])
+			case "short_window":
+				end = end.Add(-time.Second)
+			case "partial_start":
+				start = start.Add(time.Second)
+			case "no_receipt":
+				u.AuditReady = false
+			case "mixed_units":
+				f.down.logs[1].NativeBillingBasis = "request"
+			}
+			req, err := nativeRevenue(1, f.down.pricing, f.down.logs, start, end)
+			require.NoError(t, err)
+			usage := map[usageKey]bindingUsage{{2, 20}: nativeRecords(u, start, end)}
+			rows, err := req.allocateCosts(usage, nativeRecharges(f.down.logs), tc == "backfill")
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			for _, row := range rows {
+				require.Zero(t, row.ExpectedCost)
+				if tc == "ok" || tc == "wrong_count" {
+					require.Equal(t, &storage.MarginAuditQuote{Basis: "terms", Dimensions: 2, Requests: 2, Charges: len(u.Records), Expected: .0001}, row.AuditQuote)
+					require.Equal(t, storage.NativeRatioCalculation, row.CalculationVersion)
+					require.True(t, row.CanCalibrateRate())
+				} else {
+					require.Nil(t, row.AuditQuote)
+				}
+			}
+		})
+	}
+}
+
 func TestSettlementSnapshotReadFailure(t *testing.T) {
 	for _, mode := range []string{"standalone", "native"} {
 		t.Run(mode, func(t *testing.T) {
