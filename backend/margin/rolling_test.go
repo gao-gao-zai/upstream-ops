@@ -124,7 +124,7 @@ func TestNativeCostOnlyBillsRemainSeparateFromOrdinaryHours(t *testing.T) {
 }
 
 func TestNativeCostOnlyReviewRetractsDisprovedReceipts(t *testing.T) {
-	for _, scenario := range []string{"extra_charge", "late_request", "cross_hour", "mixed_owner"} {
+	for _, scenario := range []string{"extra_charge", "empty_receipt", "late_request", "cross_hour", "mixed_owner"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSettlementSnapshot(t, true)
 			account, err := f.svc.channels.FindByID(2)
@@ -173,7 +173,20 @@ func TestNativeCostOnlyReviewRetractsDisprovedReceipts(t *testing.T) {
 			check(review, true, 4)
 			bill.AuditReady = true
 			revenue := 4.0
+			original := bill.Records
 			switch scenario {
+			case "empty_receipt":
+				bill.Records = nil
+				bill.AuditReady = false
+				check(review, true, 4)
+				bill.AuditReady = true
+				bill.UnstableRecords = true
+				check(review, true, 4)
+				bill.UnstableRecords = false
+				bill.QuotaPerUnit = 0
+				check(review, true, 4)
+				bill.QuotaPerUnit = 100
+				check(review.Add(-time.Second), true, 4)
 			case "extra_charge":
 				bill.Records = append(bill.Records, connector.MarginUsageRecord{CreatedAt: start, Quota: 15})
 			case "late_request":
@@ -189,6 +202,11 @@ func TestNativeCostOnlyReviewRetractsDisprovedReceipts(t *testing.T) {
 			check(review, false, revenue)
 			bill.AuditReady = false
 			check(review, false, revenue)
+			if scenario == "empty_receipt" {
+				bill.AuditReady = true
+				bill.Records = original
+				check(review, true, revenue)
+			}
 			if scenario == "late_request" {
 				bill.AuditReady = true
 				bill.Records = append(bill.Records, connector.MarginUsageRecord{CreatedAt: start, Quota: 15})

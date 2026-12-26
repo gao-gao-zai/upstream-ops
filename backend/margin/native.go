@@ -395,10 +395,15 @@ func (requests *nativeRequests) allocateCosts(usageByKey map[usageKey]bindingUsa
 			// Missing or unstable supplier pages are not counterevidence.
 			// A local ownership conflict is independent of supplier access.
 			contradicted := ambiguous || version == "conflict" || recharges[key].conflict
+			billed := usage.auditCounts[rows[0].BucketStart]
 			if version != usage.costAccount {
 				outcome = "cost_account_unverified"
+			} else if usage.quality == storage.MarginQualityExact && usage.auditCounts != nil && billed == 0 {
+				// A complete, pinned read with no charges contradicts the local
+				// requests even though there is no cost to allocate for this hour.
+				contradicted = true
 			}
-			outcome = requests.finishCostOnly(rows, usage.auditCounts[rows[0].BucketStart], outcome, contradicted, backfill)
+			outcome = requests.finishCostOnly(rows, billed, outcome, contradicted, backfill)
 		}
 		requests.outcomes[outcome]++
 	}
