@@ -644,6 +644,7 @@ type HealthStateTransition struct {
 func (HealthStateTransition) TableName() string { return "health_state_transitions" }
 
 type StrategyGroupPriceControl struct {
+	DecisionV2               bool     `json:"decision_v2,omitempty"`
 	TargetDeadband           *float64 `json:"target_deadband,omitempty"`
 	RaiseWindowMinutes       *int     `json:"raise_window_minutes,omitempty"`
 	LowerWindowMinutes       *int     `json:"lower_window_minutes,omitempty"`

@@ -1056,6 +1056,7 @@ export type StrategyMode = "observe" | "recommend" | "execute"
 export type StrategyPriceControlMode = "band" | "target"
 
 export interface StrategyGroupPriceControl {
+  decision_v2?: boolean
   target_deadband?: number
   raise_window_minutes?: number
   lower_window_minutes?: number
@@ -1181,6 +1182,9 @@ export interface StrategyGroupChannel {
 }
 
 export interface StrategyGroupSummary {
+  decision_v2?: boolean
+  decision_kind?: string
+  first_share_range?: number[]
   group_ratio_configured?: boolean
   group: string
   confidence: string
