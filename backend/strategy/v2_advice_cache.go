@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/downstream"
-	"github.com/bejix/upstream-ops/backend/storage"
 )
 
 // A single bounded background calculation per service. Publication uses a
