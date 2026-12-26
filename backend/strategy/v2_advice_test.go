@@ -140,6 +140,25 @@ func TestV2AdviceOverviewUsesLastEvaluationOnly(t *testing.T) {
 	require.Empty(t, svc.adviceForOverview(second, time.Now()).Groups)
 	first.Policy.HardFloor += .01
 	require.Equal(t, "changed", svc.adviceForOverview(first, time.Now()).Status)
+	// ListPlans still puts B first after A is reused by digest. Validate
+	// the advice against A without changing the host plan ordering.
+	control.state.GroupRatios["g"] = .21
+	b := evaluate()
+	require.NotEqual(t, first.LatestPlan.ID, b.LatestPlan.ID)
+	control.state.GroupRatios["g"] = .20
+	reused := evaluate()
+	require.Equal(t, b.LatestPlan.ID, reused.LatestPlan.ID)
+	require.Equal(t, first.LatestPlan.ID, reused.V2Advice.PlanID)
+	require.Equal(t, .20, *reused.V2Advice.Groups[0].CurrentRatio)
+	require.Equal(t, "expired", svc.adviceForOverview(reused, reused.V2Advice.ValidUntil).Status)
+	reused.LatestPlan.ObservationAt = reused.V2Advice.ObservedAt.Add(time.Second)
+	require.Equal(t, "changed", svc.adviceForOverview(reused, time.Now()).Status)
+	require.NoError(t, repo.UpdatePlanStatus(reused.V2Advice.PlanID, "conflicted", ""))
+	conflicted, err := svc.Overview()
+	require.NoError(t, err)
+	require.Equal(t, "changed", conflicted.V2Advice.Status)
+	require.Empty(t, conflicted.V2Advice.Groups)
+	require.NoError(t, repo.UpdatePlanStatus(reused.V2Advice.PlanID, first.LatestPlan.Status, ""))
 	item.Enabled = false
 	require.NoError(t, downstreams.Update(item))
 	view, err := svc.Overview()
@@ -184,4 +203,26 @@ func TestV2AdviceBoundedProjectionAndSnapshot(t *testing.T) {
 	raw, err = json.Marshal(result)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(raw), maxAdviceBytes)
+}
+
+func TestV2AdviceShowsUnboundGatewayPrimary(t *testing.T) {
+	now := time.Now()
+	p, state, signals := v2Fixture(now, .12, .15)
+	p.GroupPriceControls = nil
+	unbound := coverageChannel(3, "model")
+	unbound.Binding, unbound.Priority = nil, 100
+	disabled := coverageChannel(4, "model")
+	disabled.Status, disabled.Priority = 2, 200
+	state.Channels = append(state.Channels, unbound, disabled)
+	require.Equal(t, 10, maxPriorityForGroup(state.Channels, "g"))
+	input := adviceInputs{policy: p, signals: signals, contracts: observedContracts{1: .12, 2: .15}}
+	input.capture(state, nil)
+	result := V2Advice{ObservedAt: now, DownstreamID: 1}
+	input.solve(&result)
+	require.Len(t, result.Groups, 1)
+	row := result.Groups[0]
+	require.Equal(t, []int64{3}, row.CurrentPrimary)
+	require.Equal(t, "blocked", row.Kind)
+	require.Equal(t, "no_primary_contract", row.Reason)
+	require.Nil(t, row.Proposal)
 }
