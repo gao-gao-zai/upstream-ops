@@ -411,7 +411,15 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		return 0, fmt.Errorf("newapi margin status decode: %w", err)
 	}
 	complete := status.QuotaPerUnit > 0
-	if status.QuotaPerUnit <= 0 {
+	if !complete {
+		// The legacy display fallback is not evidence of the supplier's
+		// billing unit. A native batch cannot price even one row safely.
+		if evidence != nil {
+			if evidence.batch {
+				return 0, errors.New("newapi margin status: missing or invalid quota_per_unit")
+			}
+			evidence.unstable = true
+		}
 		status.QuotaPerUnit = 500000
 	}
 
