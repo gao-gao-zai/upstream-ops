@@ -890,6 +890,7 @@ type NotificationChannel struct {
 	Type          NotificationChannelType `gorm:"size:32;not null;index" json:"type"`
 	ConfigCipher  string                  `gorm:"type:text;not null" json:"-"`
 	Subscriptions string                  `gorm:"size:4096;not null;default:'[]'" json:"subscriptions"`
+	GroupAlerts   string                  `gorm:"type:text" json:"group_alerts,omitempty"`
 	Enabled       bool                    `gorm:"default:true" json:"enabled"`
 	ProxyEnabled  bool                    `gorm:"default:false" json:"proxy_enabled"`
 	CreatedAt     time.Time               `json:"created_at"`

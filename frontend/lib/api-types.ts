@@ -30,6 +30,8 @@ export type CaptchaProviderType =
 export type MonitorJob = "login" | "balance" | "rates"
 
 export type NotificationEvent =
+  | "downstream_group_fault"
+  | "downstream_group_recovered"
   | "balance_low"
   | "rate_changed"
   | "rate_structure_changed"
@@ -168,6 +170,7 @@ export interface NotificationSubscription {
 }
 
 export interface NotificationChannel {
+  group_alerts?: string
   id: number
   name: string
   type: NotificationChannelType

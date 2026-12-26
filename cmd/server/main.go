@@ -301,6 +301,8 @@ func runWorker(armDeadline func()) int {
 		return startupFailure("start strategy event trigger consumer failed", "err", err)
 	}
 	defer cleanup(strategyEventTriggers.Close)
+	closeGroupAlerts := notify.StartGroupAlerts(context.Background(), db, dispatcher, log)
+	defer cleanup(closeGroupAlerts)
 
 	// Establish consumer offsets before the first passive snapshot can commit.
 	closeNativeEvents, err := downstreamSvc.StartNativeLogEventsWithLogger(context.Background(), storage.NewNativeLogs(db), healthSvc.IngestNativeLogs, log)
@@ -587,6 +589,7 @@ func runWorker(armDeadline func()) int {
 	stepStarted = time.Now()
 	strategyEventTriggers.Close()
 	log.Info("strategy event triggers stopped", "duration_ms", time.Since(stepStarted).Milliseconds())
+	closeGroupAlerts()
 	if startupPublished != nil {
 		if err := <-startupPublished; err != nil {
 			log.Error("publish system.started failed", "err", err)

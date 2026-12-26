@@ -104,6 +104,7 @@ type notifyChannelInput struct {
 	Type          storage.NotificationChannelType `json:"type" binding:"required"`
 	Config        string                          `json:"config"` // JSON string；编辑时可留空保留原值
 	Subscriptions string                          `json:"subscriptions"`
+	GroupAlerts   *string                         `json:"group_alerts"`
 	Enabled       bool                            `json:"enabled"`
 	ProxyEnabled  bool                            `json:"proxy_enabled"`
 }
@@ -172,6 +173,14 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	var groupAlerts string
+	if in.GroupAlerts != nil {
+		groupAlerts, err = notify.NormalizeGroupAlerts(*in.GroupAlerts)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+	}
 	cipherCfg, err := d.Cipher.Encrypt(in.Config)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
@@ -182,6 +191,7 @@ func createNotifyChannel(c *gin.Context, d *Deps) {
 		Type:          in.Type,
 		ConfigCipher:  cipherCfg,
 		Subscriptions: subs,
+		GroupAlerts:   groupAlerts,
 		Enabled:       in.Enabled,
 		ProxyEnabled:  in.ProxyEnabled,
 	}
@@ -218,6 +228,14 @@ func updateNotifyChannel(c *gin.Context, d *Deps) {
 	ch.Enabled = in.Enabled
 	ch.ProxyEnabled = in.ProxyEnabled
 	ch.Subscriptions = subs
+	// Older clients omit this field. Only an explicit update may clear it.
+	if in.GroupAlerts != nil {
+		ch.GroupAlerts, err = notify.NormalizeGroupAlerts(*in.GroupAlerts)
+		if err != nil {
+			fail(c, http.StatusBadRequest, err)
+			return
+		}
+	}
 	if in.Config != "" {
 		cipherCfg, err := d.Cipher.Encrypt(in.Config)
 		if err != nil {

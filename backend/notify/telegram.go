@@ -46,13 +46,15 @@ func (t *telegram) SetProxy(proxyURL string) {
 func (t *telegram) Send(ctx context.Context, msg Message) error {
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", t.cfg.BotToken)
 	text := fmt.Sprintf("*%s*\n%s", msg.Subject, msg.Body)
+	payload := map[string]any{"chat_id": t.cfg.ChatID, "text": text, "parse_mode": "Markdown"}
+	if msg.Event == storage.EventGroupFault || msg.Event == storage.EventGroupRecovered {
+		// Group names often contain Markdown delimiters such as underscores.
+		payload["text"] = msg.Subject + "\n" + msg.Body
+		delete(payload, "parse_mode")
+	}
 	resp, err := t.http.R().
 		SetContext(ctx).
-		SetBody(map[string]any{
-			"chat_id":    t.cfg.ChatID,
-			"text":       text,
-			"parse_mode": "Markdown",
-		}).
+		SetBody(payload).
 		Post(url)
 	if err != nil {
 		return err
