@@ -26,7 +26,7 @@ func v2Fixture(at time.Time, costs ...float64) (storage.StrategyPolicy, *downstr
 		ch := coverageChannel(id, "model")
 		ch.Weight = 50
 		ch.Binding.UpstreamRatio, ch.Binding.UpstreamChannelID = cost, uint(id)
-		ch.NativeConfigurationVersion = strings.Repeat("a", 64)
+		ch.Binding.DownstreamID, ch.Binding.UpstreamKeyID = 1, id
 		if i >= 2 {
 			ch.Priority--
 		}
@@ -34,6 +34,23 @@ func v2Fixture(at time.Time, costs ...float64) (storage.StrategyPolicy, *downstr
 		signals[id] = channelHealth{state: storage.HealthStateHealthy, rawState: storage.HealthStateHealthy, fresh: true, stateSince: at.Add(-time.Hour)}
 	}
 	return p, state, signals
+}
+
+func v2NativeBindings(state *downstream.ControlState, downstreamID uint, now time.Time) {
+	until := now.Add(time.Hour)
+	for i := range state.Channels {
+		ch := &state.Channels[i]
+		ch.NativeConfigurationVersion = strings.Repeat("a", 64)
+		ch.NativeAssociationStatus = "manual_binding"
+		b := ch.Binding
+		b.DownstreamID = downstreamID
+		ch.NativeCostAssociations = []storage.NativeKeyAssociation{{
+			DownstreamID: downstreamID, ChannelID: ch.ID, UpstreamChannelID: b.UpstreamChannelID,
+			UpstreamKeyID: b.UpstreamKeyID, GroupName: b.UpstreamKeyGroup, Ratio: b.UpstreamRatio,
+			Active: true, Reason: "matched", Epoch: "epoch", Fingerprint: digest(ch.ID), CredentialVersion: "v1",
+			ValidFrom: now.Add(-time.Hour), ValidUntil: &until,
+		}}
+	}
 }
 
 func v2Build(t *testing.T, p storage.StrategyPolicy, state *downstream.ControlState, signals map[int64]channelHealth, facts ...storage.MarginFact) (map[string]any, []storage.RecommendationAction, []storage.StrategyScenarioResult) {
@@ -187,6 +204,7 @@ func TestDecisionV2NativeAtomicExecution(t *testing.T) {
 	require.NoError(t, repo.SavePolicy(&p))
 	instance := &storage.Downstream{Enabled: true}
 	require.NoError(t, downstreams.Create(instance))
+	v2NativeBindings(state, instance.ID, now)
 	require.NoError(t, health.SyncTargets(instance.ID, []storage.HealthTarget{
 		{DownstreamChannelID: 1, Name: "a", RemoteStatus: 1, Enabled: true},
 		{DownstreamChannelID: 2, Name: "b", RemoteStatus: 1, Enabled: true},
@@ -220,6 +238,15 @@ func TestDecisionV2NativeAtomicExecution(t *testing.T) {
 	require.NoError(t, err)
 	_, err = control.ConfigureNativeAutomation(ctx, []byte(routing.EnableBody))
 	require.NoError(t, err)
+	owner := &control.state.Channels[1].NativeCostAssociations[0]
+	owner.UpstreamChannelID = 1
+	require.Error(t, svc.executeNativeAutomatically(ctx, *saved, plan.ID))
+	require.Zero(t, control.writes, "legacy binding no longer matches the live supplier")
+	owner.UpstreamChannelID = 2
+	owner.CredentialVersion = "v2"
+	require.Error(t, svc.executeNativeAutomatically(ctx, *saved, plan.ID))
+	require.Zero(t, control.writes, "credential generation changed after planning")
+	owner.CredentialVersion = "v1"
 	save(targets[0].ID, storage.HealthStateOpen)
 	require.Error(t, svc.executeNativeAutomatically(ctx, *saved, plan.ID))
 	require.Zero(t, control.writes, "health changed after planning")
