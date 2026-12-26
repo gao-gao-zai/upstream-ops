@@ -32,7 +32,7 @@ func newTelegram(raw string) (*telegram, error) {
 	if cfg.BotToken == "" || cfg.ChatID == "" {
 		return nil, errors.New("telegram bot_token and chat_id are required")
 	}
-	return &telegram{cfg: cfg, http: egressGuard.ApplyToResty(nil),}, nil
+	return &telegram{cfg: cfg, http: egressGuard.ApplyToResty(nil)}, nil
 }
 
 func (t *telegram) Type() storage.NotificationChannelType { return storage.NotifyTelegram }
