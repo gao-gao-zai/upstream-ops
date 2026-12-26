@@ -35,6 +35,56 @@ func openHealthTestDB(t *testing.T) *Health {
 	return NewHealth(db)
 }
 
+func TestHealthSyncCannotRestoreARevokedDemandPlan(t *testing.T) {
+	repo := openHealthTestDB(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	planID := uint(123)
+	row := HealthTarget{
+		DownstreamID: 1, DownstreamChannelID: 10, Name: "old", RemoteStatus: 1, Enabled: true,
+		DemandProbePlanID: &planID, DemandProbeGroup: "g", UpstreamChannelID: 8, UpstreamKeyID: 11,
+		UpstreamGroup: "old", LastSeenAt: now, RetiredAt: &now,
+	}
+	require.NoError(t, repo.db.Create(&row).Error)
+	// Deterministically interleave a settings write after the inventory
+	// read. Use the same transaction so this also works with SQLite.
+	changed := false
+	const hook = "test:withdraw_demand_after_inventory_read"
+	require.NoError(t, repo.db.Callback().Query().After("gorm:query").Register(hook, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*[]HealthTarget); !ok || changed {
+			return
+		}
+		changed = true
+		err := tx.Session(&gorm.Session{NewDB: true}).Model(&HealthTarget{}).Where("id = ?", row.ID).
+			UpdateColumns(map[string]any{
+				"enabled": false, "demand_probe_plan_id": nil, "demand_probe_group": "",
+				"poll_interval_seconds": 121, "last_collected_at": now,
+			}).Error
+		if err != nil {
+			tx.AddError(err)
+		}
+	}))
+	defer repo.db.Callback().Query().Remove(hook)
+	require.NoError(t, repo.SyncTargets(1, []HealthTarget{{
+		DownstreamChannelID: 10, Name: "new", DownstreamGroups: EncodeHealthTargetGroups([]string{"new"}),
+	}}, now.Add(time.Minute)))
+	require.True(t, changed)
+	var got HealthTarget
+	require.NoError(t, repo.db.First(&got, row.ID).Error)
+	require.False(t, got.Enabled)
+	require.Nil(t, got.DemandProbePlanID)
+	require.Empty(t, got.DemandProbeGroup)
+	require.Equal(t, 121, got.PollIntervalSeconds)
+	require.NotNil(t, got.LastCollectedAt)
+	require.True(t, got.LastCollectedAt.Equal(now))
+	require.Equal(t, "new", got.Name)
+	require.Equal(t, []string{"new"}, HealthTargetGroups(got))
+	require.Zero(t, got.UpstreamChannelID)
+	require.Zero(t, got.UpstreamKeyID)
+	require.Empty(t, got.UpstreamGroup)
+	require.Zero(t, got.RemoteStatus)
+	require.Nil(t, got.RetiredAt)
+}
+
 func TestHealthAutoMigrateCreatesDetailQueryIndexes(t *testing.T) {
 	repo := openHealthTestDB(t)
 	for _, index := range []string{

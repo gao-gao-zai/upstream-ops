@@ -413,35 +413,20 @@ func (r *Health) SyncTargets(downstreamID uint, incoming []HealthTarget, at time
 			target.RetiredAt = nil
 			seen[target.DownstreamChannelID] = struct{}{}
 			if current, ok := byRemote[target.DownstreamChannelID]; ok {
-				target.ID = current.ID
-				target.Enabled = current.Enabled
-				target.BackfillDelaySeconds = current.BackfillDelaySeconds
-				target.StaleAfterSeconds = current.StaleAfterSeconds
-				target.AvailabilityDegraded = current.AvailabilityDegraded
-				target.AvailabilityOpen = current.AvailabilityOpen
-				target.TTFTDegradedMS = current.TTFTDegradedMS
-				target.PollIntervalSeconds = current.PollIntervalSeconds
-				target.BackfillDelaySecondsOverride = current.BackfillDelaySecondsOverride
-				target.StaleAfterSecondsOverride = current.StaleAfterSecondsOverride
-				target.AvailabilityDegradedOverride = current.AvailabilityDegradedOverride
-				target.AvailabilityOpenOverride = current.AvailabilityOpenOverride
-				target.TTFTDegradedMSOverride = current.TTFTDegradedMSOverride
-				target.PollIntervalSecondsOverride = current.PollIntervalSecondsOverride
-				target.ThresholdOverridesJSON = current.ThresholdOverridesJSON
-				target.StrategyHealthyStatesJSON = current.StrategyHealthyStatesJSON
-				target.ProbePlanID = current.ProbePlanID
-				target.DemandProbePlanID = current.DemandProbePlanID
-				target.DemandProbeGroup = current.DemandProbeGroup
-				target.AutoBackfillEnabled = current.AutoBackfillEnabled
-				target.BackfillModel = current.BackfillModel
-				target.BackfillAPIFormat = current.BackfillAPIFormat
-				target.BackfillProbeGroup = current.BackfillProbeGroup
-				target.LastCollectedAt = current.LastCollectedAt
-				target.CreatedAt = current.CreatedAt
-			} else {
-				applyHealthTargetDefaults(&target, *settings)
+				// Configuration and collection timestamps have independent
+				// writers. A whole-row Save can re-enable a revoked plan when
+				// its owner was changed after the read above.
+				if err := tx.Model(&HealthTarget{}).Where("id = ?", current.ID).
+					Select("name", "downstream_groups", "remote_status",
+						"upstream_channel_id", "upstream_channel_name", "upstream_key_id",
+						"upstream_key_name", "upstream_group", "last_seen_at", "retired_at").
+					Updates(&target).Error; err != nil {
+					return err
+				}
+				continue
 			}
-			if err := tx.Save(&target).Error; err != nil {
+			applyHealthTargetDefaults(&target, *settings)
+			if err := tx.Create(&target).Error; err != nil {
 				return err
 			}
 		}
