@@ -191,7 +191,25 @@ func (s *Service) Settle(ctx context.Context, start, end time.Time, backfill boo
 	if backfill {
 		name = "backfill"
 	}
-	return s.runJob(ctx, name, func() error { return s.settle(ctx, start, end, backfill) })
+	return s.runJob(ctx, name, func() error { return s.settle(ctx, start, end, backfill, end) })
+}
+
+// SettleHourly commits the latest hour first. A slow or failed review must
+// never roll it back. Only native logs carry request-time billing evidence.
+func (s *Service) SettleHourly(ctx context.Context, end time.Time) error {
+	end = end.Truncate(time.Hour)
+	if !s.nativeEnabled() {
+		return s.Settle(ctx, end.Add(-time.Hour), end, false)
+	}
+	return s.runJob(ctx, "settle", func() error {
+		latest := s.settle(ctx, end.Add(-time.Hour), end, false, end)
+		if ctx.Err() != nil {
+			return errors.Join(latest, ctx.Err())
+		}
+		reviewEnd := end.Add(-storage.MarginAuditLag).Truncate(time.Hour)
+		review := s.settle(ctx, reviewEnd.Add(-time.Hour), reviewEnd, false, end)
+		return errors.Join(latest, review)
+	})
 }
 
 func (s *Service) Backfill(ctx context.Context) error {
@@ -209,7 +227,7 @@ func (s *Service) Backfill(ctx context.Context) error {
 func (s *Service) Reconcile(ctx context.Context) error {
 	now := time.Now().In(shanghai)
 	start := dayStart(now.AddDate(0, 0, -3))
-	return s.runJob(ctx, "reconcile", func() error { return s.settle(ctx, start, now, false) })
+	return s.runJob(ctx, "reconcile", func() error { return s.settle(ctx, start, now, false, now) })
 }
 
 func (s *Service) Refresh(ctx context.Context) error {
@@ -237,12 +255,13 @@ func settlementWindow(start, end, now time.Time) (time.Time, time.Time) {
 	return start, end
 }
 
-func (s *Service) settle(ctx context.Context, start, end time.Time, backfill bool) error {
+func (s *Service) settle(ctx context.Context, start, end time.Time, backfill bool, readThrough time.Time) error {
 	item, err := s.downstream.Get()
 	if err != nil {
 		return err
 	}
-	start, end = settlementWindow(start, end, time.Now())
+	now := time.Now()
+	start, end = settlementWindow(start, end, now)
 	if !s.nativeEnabled() {
 		// Standalone NewAPI pages end at the last completed second.
 		// Use the same half-open window for the upstream charges.
@@ -255,12 +274,19 @@ func (s *Service) settle(ctx context.Context, start, end time.Time, backfill boo
 	if err != nil {
 		return err
 	}
-	logs, err := s.downstream.MarginLogs(ctx, start, end)
+	// Only extend the local log read. nativeMarginLogs considers all late
+	// completions when invalidating cross-hour and excluded-user evidence.
+	if !s.nativeEnabled() || !readThrough.After(end) {
+		readThrough = end
+	} else if readThrough.After(now) {
+		readThrough = now
+	}
+	logs, err := s.downstream.MarginLogs(ctx, start, readThrough)
 	if err != nil {
 		return err
 	}
 	if s.nativeEnabled() {
-		return s.settleNative(ctx, item, pricing, logs, start, end, backfill)
+		return s.settleNative(ctx, item, pricing, logs, start, end, readThrough, backfill)
 	}
 	return s.settleStandalone(ctx, item.ID, pricing, logs, start, end, backfill)
 }

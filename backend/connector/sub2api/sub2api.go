@@ -395,7 +395,8 @@ func (c *Client) getMarginUsageRecords(ctx context.Context, ch *connector.Channe
 			break
 		}
 	}
-	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: 1, AuditReady: complete && total > 0 && rows == total}, nil
+	return &connector.MarginUsageResult{Records: records, QuotaPerUnit: 1,
+		AuditReady: complete && total > 0 && rows == total, UnstableRecords: !complete || rows != total}, nil
 }
 
 func (c *Client) getCumulativeMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, keyID int64) (*connector.MarginUsageResult, error) {

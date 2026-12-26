@@ -1,0 +1,203 @@
+package margin
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/bejix/upstream-ops/backend/downstream"
+	"github.com/bejix/upstream-ops/backend/storage"
+	"github.com/stretchr/testify/require"
+)
+
+type rollingLogs struct {
+	*fakeDownstream
+	windows [][2]time.Time
+	failAt  time.Time
+}
+
+func (l *rollingLogs) MarginLogs(_ context.Context, start, end time.Time) ([]downstream.MarginLog, error) {
+	l.windows = append(l.windows, [2]time.Time{start, end})
+	if l.failAt.Equal(start) {
+		return nil, errors.New("log feed incomplete")
+	}
+	return l.logs, nil
+}
+
+type rollingUsage struct {
+	*fakeUpstream
+	scan func(uint, string, time.Time, time.Time, []int64) (map[int64]*connector.MarginUsageResult, error)
+}
+
+func (u *rollingUsage) GetMarginUsageByKey(_ context.Context, id uint, version string, start, end time.Time, keys []int64) (map[int64]*connector.MarginUsageResult, error) {
+	return u.scan(id, version, start, end, keys)
+}
+
+func TestHourlyReviewIsolatedAndIdempotent(t *testing.T) {
+	f := newSettlementSnapshot(t, true)
+	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+	end := start.Add(3 * time.Hour)
+	first := f.down.logs[0]
+	first.CreatedAt, first.NativeAuditBasis = start, "terms"
+	other := first
+	b := *first.NativeBinding
+	b.UpstreamKeyID = 21
+	other.NativeBinding = &b
+	middle := first
+	m := b
+	m.UpstreamKeyID = 22
+	middle.NativeBinding, middle.CreatedAt = &m, start.Add(time.Hour)
+	latest := first
+	latest.CreatedAt = end.Add(-time.Hour)
+	f.down.logs = []downstream.MarginLog{first, other, middle, latest}
+	logs := &rollingLogs{fakeDownstream: f.down}
+	f.svc.downstream = logs
+	round, scans := 0, 0
+	f.svc.upstream = &rollingUsage{f.up, func(id uint, version string, from, until time.Time, keys []int64) (map[int64]*connector.MarginUsageResult, error) {
+		scans++
+		require.Equal(t, uint(2), id)
+		require.NotEmpty(t, version)
+		require.Equal(t, time.Hour, until.Sub(from))
+		bill := func(cost float64) *connector.MarginUsageResult {
+			return &connector.MarginUsageResult{AuditReady: true, QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{{CreatedAt: from, Quota: cost}, {CreatedAt: until, Quota: 9000}}}
+		}
+		if from.Equal(end.Add(-time.Hour)) {
+			require.Equal(t, []int64{20}, keys)
+			return map[int64]*connector.MarginUsageResult{20: bill(30)}, nil
+		}
+		require.True(t, from.Equal(start))
+		require.ElementsMatch(t, []int64{20, 21}, keys)
+		results := map[int64]*connector.MarginUsageResult{20: bill(60), 21: bill(30)}
+		switch round {
+		case 1:
+			delete(results, 20)
+			results[21] = bill(90)
+		case 2:
+			results[20].UnstableRecords = true
+			results[20].Records = append(results[20].Records, results[20].Records[0])
+			results[21].Records = nil
+		case 3:
+			return results, errors.New("page failed")
+		}
+		return results, nil
+	}}
+	for round = 0; round < 4; round++ {
+		require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+		require.Equal(t, (round+1)*2, scans)
+		require.Empty(t, f.up.calls)
+		require.Equal(t, [][2]time.Time{{end.Add(-time.Hour), end}, {start, end}}, logs.windows[2*round:])
+		rows, err := f.svc.repo.ListFacts(1, start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 3)
+		for _, row := range rows {
+			require.Equal(t, 1.0, row.Revenue)
+			require.Equal(t, storage.MarginQualityExact, row.Quality)
+			if row.BucketStart.Equal(latest.CreatedAt) {
+				require.Nil(t, row.AuditQuote)
+				continue
+			}
+			require.True(t, row.BucketStart.Equal(start))
+			require.NotNil(t, row.AuditQuote)
+			require.Equal(t, 1, row.AuditQuote.Charges)
+			want := .2
+			if row.UpstreamKeyID == 21 {
+				want = .1
+				if round > 0 {
+					want = .3
+				}
+			}
+			require.InDelta(t, want, row.Cost, 1e-10)
+		}
+	}
+	// A local reread failure cannot roll back a successful fresh hour.
+	logs.failAt = start
+	f.down.logs[3].Quota = 200
+	require.ErrorContains(t, f.svc.SettleHourly(t.Context(), end), "log feed incomplete")
+	rows, err := f.svc.repo.ListFacts(1, start, end)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	require.Equal(t, 2.0, rows[2].Revenue)
+	require.NotNil(t, rows[0].AuditQuote)
+}
+
+func TestHourlyStandaloneKeepsOriginalWindow(t *testing.T) {
+	f := newSettlementSnapshot(t, false)
+	logs := &rollingLogs{fakeDownstream: f.down}
+	f.svc.downstream = logs
+	end := f.start.Add(time.Hour)
+	require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+	require.Equal(t, [][2]time.Time{{f.start, end}}, logs.windows)
+	require.Equal(t, []int64{20}, f.up.calls)
+}
+
+func TestNativeBillProtectionAcrossOverlappingWindows(t *testing.T) {
+	f := newSettlementSnapshot(t, true)
+	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+	end := start.Add(3 * time.Hour)
+	for i := range f.down.logs {
+		f.down.logs[i].CreatedAt = start
+		f.down.logs[i].NativeAuditBasis = "terms"
+	}
+	f.up.result = &connector.MarginUsageResult{AuditReady: true, QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{{CreatedAt: start, Quota: 60}, {CreatedAt: start, Quota: 30}}}
+	require.NoError(t, f.svc.Settle(t.Context(), start, end, false))
+	check := func() {
+		t.Helper()
+		rows, err := f.svc.repo.ListFacts(1, start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		require.InDelta(t, .3, rows[0].Cost+rows[1].Cost, 1e-10)
+		require.Equal(t, 4.0, rows[0].Revenue+rows[1].Revenue)
+		for _, row := range rows {
+			require.NotNil(t, row.AuditQuote)
+			require.Equal(t, 2, row.AuditQuote.Charges)
+		}
+	}
+	check()
+	require.NoError(t, f.svc.Settle(t.Context(), start, start.Add(time.Hour), false))
+	check()
+	f.up.result.Records = f.up.result.Records[:1]
+	require.NoError(t, f.svc.Settle(t.Context(), start, end, false))
+	check()
+	f.down.logs[1].NativeBinding = nil
+	require.NoError(t, f.svc.Settle(t.Context(), start, end, false))
+	check()
+	f.down.logs = nil
+	require.NoError(t, f.svc.Settle(t.Context(), start, end, false))
+	check()
+}
+
+func TestReviewRequiresComparableEvidenceToReduceInitialBill(t *testing.T) {
+	f := newSettlementSnapshot(t, true)
+	start := time.Now().In(shanghai).Truncate(time.Hour).Add(-6 * time.Hour)
+	end := start.Add(3 * time.Hour)
+	for i := range f.down.logs {
+		f.down.logs[i].CreatedAt = start
+		f.down.logs[i].NativeAuditBasis = "terms"
+	}
+	bill := &connector.MarginUsageResult{AuditReady: true, QuotaPerUnit: 100, Records: []connector.MarginUsageRecord{{CreatedAt: start, Quota: 60}, {CreatedAt: start, Quota: 30}}}
+	f.up.result = bill
+	check := func(cost float64, audited bool) {
+		t.Helper()
+		rows, err := f.svc.repo.ListFacts(1, start, end)
+		require.NoError(t, err)
+		require.Len(t, rows, 2)
+		require.InDelta(t, cost, rows[0].Cost+rows[1].Cost, 1e-10)
+		for _, row := range rows {
+			require.Equal(t, audited, row.AuditQuote != nil)
+		}
+	}
+	require.NoError(t, f.svc.SettleHourly(t.Context(), start.Add(time.Hour)))
+	check(.3, false)
+	bill.Records = bill.Records[:1]
+	require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+	check(.3, false)
+	bill.Records = append(bill.Records, connector.MarginUsageRecord{CreatedAt: start, Quota: 15})
+	require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+	check(.25, true)
+	// A late cross-hour request makes the original comparison unsafe.
+	f.down.logs[0].NativeAuditBasis = ""
+	require.NoError(t, f.svc.SettleHourly(t.Context(), end))
+	check(.25, false)
+}

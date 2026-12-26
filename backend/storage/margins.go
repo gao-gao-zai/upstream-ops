@@ -222,38 +222,138 @@ func (r *Margins) ReplaceStandaloneFacts(downstreamID uint, start, end time.Time
 // Native recomputation replaces a full hourly window atomically. Failed writes
 // preserve previously visible facts, including their coverage information.
 func (r *Margins) ReplaceFacts(downstreamID uint, start, end time.Time, facts []MarginFact) error {
+	return r.ReplaceNativeFacts(downstreamID, start, end, end, facts)
+}
+
+// readThrough is the actual extent of the local request log scan. An
+// overlapping short settlement cannot retract a mature audit. A later full
+// read can legitimately discover a disqualifying cross-hour request.
+func (r *Margins) ReplaceNativeFacts(downstreamID uint, start, end, readThrough time.Time, facts []MarginFact) error {
+	for _, fact := range facts {
+		if fact.DownstreamID != downstreamID || fact.BucketStart.Before(start) || !fact.BucketStart.Before(end) {
+			return errors.New("结算记录超出替换范围")
+		}
+	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		repo := NewMargins(tx)
 		previous, err := repo.ListFacts(downstreamID, start, end)
 		if err != nil {
 			return err
 		}
-		legacy := map[int64]bool{}
-		retainedFrom := time.Now().Add(-NativeLogRetention)
-		for _, row := range previous {
-			covered := row.Quality == MarginQualityExact || row.Quality == MarginQualityEstimated || row.Quality == MarginQualityBackfilledEstimate
-			if row.SettlementStatus == "settled" && (row.CalculationVersion == 1 || row.BucketEnd.Before(retainedFrom) && covered) {
-				legacy[row.BucketStart.Unix()] = true
-			}
-		}
-		// Imported hours and covered hours outside evidence retention retain
-		// their calculation basis. Expired evidence cannot disprove old costs.
-		filtered := make([]MarginFact, 0, len(facts)+len(previous))
-		for _, row := range facts {
-			if !legacy[row.BucketStart.Unix()] {
-				filtered = append(filtered, row)
-			}
-		}
-		for _, row := range previous {
-			if legacy[row.BucketStart.Unix()] {
-				filtered = append(filtered, row)
-			}
-		}
+		filtered := protectNativeBills(previous, facts, time.Now().Add(-NativeLogRetention), readThrough)
 		if err := repo.DeleteFactsForBucket(downstreamID, start, end); err != nil {
 			return err
 		}
 		return repo.UpsertFacts(filtered)
 	})
+}
+
+type billHour struct {
+	hour, key int64
+	account   uint
+}
+
+func nativeBill(row MarginFact) billHour {
+	return billHour{row.BucketStart.Unix(), row.UpstreamKeyID, row.UpstreamChannelID}
+}
+
+// A supplier bill is allocated across the whole key-hour. Never splice one
+// old allocation into a revised bill. If ownership or revenue has moved, even
+// merging two key-hours risks counting the same income twice: keep that hour.
+func protectNativeBills(previous, next []MarginFact, retainedFrom, readThrough time.Time) []MarginFact {
+	if len(previous) == 0 {
+		return next
+	}
+	type dimension struct {
+		bill         billHour
+		channel      int64
+		group, model string
+	}
+	index := func(row MarginFact) dimension {
+		return dimension{nativeBill(row), row.DownstreamChannelID, row.DownstreamGroup, row.ModelName}
+	}
+	type revision struct {
+		remaining               int
+		oldCost, newCost        float64
+		changed, keep, complete bool
+	}
+	incoming := make(map[dimension]*MarginFact, len(next))
+	revisions := map[billHour]*revision{}
+	for i := range next {
+		d := index(next[i])
+		incoming[d] = &next[i]
+		if revisions[d.bill] == nil {
+			revisions[d.bill] = &revision{}
+		}
+		r := revisions[d.bill]
+		r.remaining++
+		r.newCost += next[i].Cost
+		q := next[i].AuditQuote
+		r.complete = q != nil && q.Requests == q.Charges
+	}
+	keepHour := map[int64]bool{}
+	for _, old := range previous {
+		d := index(old)
+		k := d.bill
+		r := revisions[k]
+		if r != nil {
+			r.remaining--
+		}
+		if old.SettlementStatus != "settled" {
+			continue
+		}
+		covered := old.Quality == MarginQualityExact || old.Quality == MarginQualityEstimated || old.Quality == MarginQualityBackfilledEstimate
+		if old.CalculationVersion == 1 || covered && old.BucketEnd.Before(retainedFrom) {
+			keepHour[k.hour] = true
+			continue
+		}
+		if !covered {
+			continue
+		}
+		f := incoming[d]
+		if f == nil || f.DownstreamQuota < old.DownstreamQuota {
+			keepHour[k.hour] = true
+			continue
+		}
+		if f.DownstreamQuota != old.DownstreamQuota || f.Revenue != old.Revenue {
+			r.changed = true
+		}
+		if old.Quality == MarginQualityExact {
+			r.oldCost += old.Cost
+		}
+		if f.SettlementStatus != "settled" || worstMarginQuality([]MarginQuality{old.Quality, f.Quality}) != old.Quality ||
+			old.Quality == MarginQualityExact && old.Cost > 0 && f.Cost == 0 ||
+			old.AuditQuote != nil && (f.AuditQuote == nil && readThrough.Before(old.BucketEnd.Add(MarginAuditLag)) ||
+				f.AuditQuote != nil && f.AuditQuote.Charges < old.AuditQuote.Charges) {
+			r.keep = true
+		}
+	}
+	for k, r := range revisions {
+		// A first-pass bill has no comparable count yet. Do not let a
+		// partial reread silently lower its total, even after reallocation.
+		if !r.complete && r.newCost < r.oldCost && !sameMarginRevenue(r.oldCost, r.newCost) {
+			r.keep = true
+		}
+		if r.keep && (r.changed || r.remaining != 0) {
+			keepHour[k.hour] = true
+		}
+	}
+	keep := func(row MarginFact) bool {
+		k := nativeBill(row)
+		return keepHour[k.hour] || revisions[k] != nil && revisions[k].keep
+	}
+	filtered := make([]MarginFact, 0, len(next))
+	for _, row := range next {
+		if !keep(row) {
+			filtered = append(filtered, row)
+		}
+	}
+	for _, row := range previous {
+		if keep(row) {
+			filtered = append(filtered, row)
+		}
+	}
+	return filtered
 }
 
 func (r *Margins) ListFacts(downstreamID uint, start, end time.Time) ([]MarginFact, error) {

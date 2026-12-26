@@ -57,35 +57,41 @@ func nativeCollectionBindings(id uint, channels []downstream.RemoteChannel) []st
 	return out
 }
 
-func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end time.Time, backfill bool) error {
-	requests, err := nativeRevenue(item.ID, pricing, logs, start, end)
+func (s *Service) settleNative(ctx context.Context, item *storage.Downstream, pricing *downstream.MarginPricing, logs []downstream.MarginLog, start, end, readThrough time.Time, backfill bool) error {
+	if readThrough.After(end) {
+		// Local evidence spans the lag. Only the target hour can contribute
+		// revenue, trigger supplier reads or replace previously settled rows.
+		target := make([]downstream.MarginLog, 0)
+		for _, entry := range logs {
+			if !entry.NativeCoverageComplete {
+				return errors.New("原生请求日志覆盖不完整，保留原结算结果")
+			}
+			if entry.CreatedAt.Before(end) {
+				target = append(target, entry)
+			}
+		}
+		logs = target
+	}
+	requests, err := nativeRevenue(item.ID, pricing, logs, start, readThrough)
 	if err != nil {
 		return err
 	}
-	usageByKey := make(map[usageKey]bindingUsage, len(requests.keyChannels))
-	sources := map[string]int{}
-	for key, channels := range requests.keyChannels {
-		if len(channels) > 1 {
-			sources["shared_key"]++
-			usageByKey[key] = bindingUsage{quality: storage.MarginQualityUnavailable}
-			continue
-		}
-		usage, source, err := s.nativeUsage(ctx, key, start, end)
-		if err != nil {
-			return err
-		}
-		usageByKey[key] = usage
-		sources[source]++
+	usageByKey, sources, err := s.nativeUsage(ctx, requests, start, end)
+	if err != nil {
+		return err
 	}
 	out, err := requests.allocateCosts(usageByKey, nativeRecharges(logs), backfill)
 	if err != nil {
 		return err
 	}
-	if err := s.repo.ReplaceFacts(item.ID, start, end, out); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.repo.ReplaceNativeFacts(item.ID, start, end, readThrough, out); err != nil {
 		return err
 	}
 	if s.log != nil {
-		s.log.Info("native margin allocation evidence", "start", start, "end", end,
+		s.log.Info("native margin allocation evidence", "start", start, "end", end, "read_through", readThrough,
 			"unattributed_hours", len(requests.unknownHours), "unattributed_requests", requests.unknownCount,
 			"missing_identity_requests", requests.missingIdentity, "key_sources", sources, "key_hours", requests.outcomes)
 	}
@@ -182,15 +188,71 @@ func nativeRevenue(downstreamID uint, pricing *downstream.MarginPricing, logs []
 	return requests, nil
 }
 
-func (s *Service) nativeUsage(ctx context.Context, key usageKey, start, end time.Time) (bindingUsage, string, error) {
-	incomplete := bindingUsage{quality: storage.MarginQualityIncomplete}
-	// Deleted accounts leave revenue visible without calling the provider.
-	if _, err := s.channels.FindByID(key.account); err != nil {
-		return incomplete, "account_unavailable", nil
+type accountUsageSource interface {
+	GetMarginUsageByKey(context.Context, uint, string, time.Time, time.Time, []int64) (map[int64]*connector.MarginUsageResult, error)
+}
+
+func (s *Service) nativeUsage(ctx context.Context, requests *nativeRequests, start, end time.Time) (map[usageKey]bindingUsage, map[string]int, error) {
+	usage := make(map[usageKey]bindingUsage, len(requests.keyChannels))
+	sources := map[string]int{}
+	accounts := map[uint][]int64{}
+	for key, channels := range requests.keyChannels {
+		if len(channels) > 1 {
+			sources["shared_key"]++
+			usage[key] = bindingUsage{quality: storage.MarginQualityUnavailable}
+			continue
+		}
+		accounts[key.account] = append(accounts[key.account], key.key)
 	}
-	result, err := s.upstream.GetMarginUsage(ctx, key.account, connector.MarginUsageQuery{Start: start, End: end, KeyID: key.key})
-	if err != nil || result == nil {
+	batch, canBatch := s.upstream.(accountUsageSource)
+	for id, keys := range accounts {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		account, err := s.channels.FindByID(id)
+		if err != nil {
+			sources["account_unavailable"] += len(keys)
+			for _, key := range keys {
+				usage[usageKey{id, key}] = bindingUsage{quality: storage.MarginQualityIncomplete}
+			}
+			continue
+		}
+		grouped := canBatch && account.Type == storage.ChannelTypeNewAPI
+		var results map[int64]*connector.MarginUsageResult
+		if grouped {
+			results, err = batch.GetMarginUsageByKey(ctx, id, storage.ProbeAccountVersion(account), start, end, keys)
+			if err != nil {
+				// Never retry an uncertain page once per key.
+				results = nil
+			}
+		}
+		for _, key := range keys {
+			result := results[key]
+			if !grouped {
+				result, err = s.upstream.GetMarginUsage(ctx, id, connector.MarginUsageQuery{Start: start, End: end, KeyID: key})
+				if err != nil {
+					result = nil
+				}
+			}
+			k := usageKey{id, key}
+			value, source, err := s.nativeUsageResult(k, result, start, end)
+			if err != nil {
+				return nil, nil, err
+			}
+			usage[k] = value
+			sources[source]++
+		}
+	}
+	return usage, sources, ctx.Err()
+}
+
+func (s *Service) nativeUsageResult(key usageKey, result *connector.MarginUsageResult, start, end time.Time) (bindingUsage, string, error) {
+	incomplete := bindingUsage{quality: storage.MarginQualityIncomplete}
+	if result == nil {
 		return incomplete, "usage_unavailable", nil
+	}
+	if result.UnstableRecords {
+		return incomplete, "unstable_records", nil
 	}
 	if result.CumulativeUsage == nil {
 		return nativeRecords(result, start, end), "records", nil

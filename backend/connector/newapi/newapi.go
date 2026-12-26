@@ -311,7 +311,8 @@ var _ connector.ProbeUsageBatchProvider = (*Client)(nil)
 
 func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.MarginUsageQuery) (*connector.MarginUsageResult, error) {
 	result := &connector.MarginUsageResult{Records: []connector.MarginUsageRecord{}}
-	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, &result.AuditReady, func(id int64) *connector.MarginUsageResult {
+	var evidence marginRead
+	unit, err := c.readMarginUsage(ctx, ch, session, query.Start, query.End, &evidence, func(id int64) *connector.MarginUsageResult {
 		if query.KeyID > 0 && id != query.KeyID {
 			return nil
 		}
@@ -321,8 +322,36 @@ func (c *Client) GetMarginUsage(ctx context.Context, ch *connector.Channel, sess
 		return nil, err
 	}
 	result.QuotaPerUnit = unit
-	result.AuditReady = result.AuditReady && query.KeyID > 0
+	result.AuditReady = evidence.ready && query.KeyID > 0
+	result.UnstableRecords = evidence.unstable
 	return result, nil
+}
+
+func (c *Client) GetMarginUsageByKey(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, ids []int64) (map[int64]*connector.MarginUsageResult, error) {
+	results := make(map[int64]*connector.MarginUsageResult, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			results[id] = &connector.MarginUsageResult{}
+		}
+	}
+	if len(results) == 0 || !end.After(start) {
+		return nil, errors.New("invalid margin usage batch")
+	}
+	// The scheduled native reader uses whole, completed seconds. Unlike a
+	// live read it must exclude the moving boundary before pagination.
+	evidence := marginRead{batch: true}
+	unit, err := c.readMarginUsage(ctx, ch, session, start, end, &evidence, func(id int64) *connector.MarginUsageResult {
+		return results[id]
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, result := range results {
+		result.QuotaPerUnit = unit
+		result.UnstableRecords = result.UnstableRecords || evidence.unstable
+		result.AuditReady = evidence.ready && !result.UnstableRecords
+	}
+	return results, nil
 }
 
 func (c *Client) GetProbeUsageByKey(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.ProbeUsageQuery) (map[int64]*connector.MarginUsageResult, error) {
@@ -363,9 +392,13 @@ type marginLog struct {
 	Other            string   `json:"other"`
 }
 
+type marginRead struct {
+	batch, ready, unstable bool
+}
+
 // readMarginUsage 分页读取同一账号的消费日志。只为调用方选中的 Key 保留记录。
-func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, auditReady *bool, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
-	probeBatch := auditReady == nil
+func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, start, end time.Time, evidence *marginRead, resultFor func(int64) *connector.MarginUsageResult) (float64, error) {
+	probeBatch := evidence == nil
 	site := strings.TrimRight(ch.SiteURL, "/")
 	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
 	if err != nil {
@@ -390,11 +423,12 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 	// NewAPI includes the end second. Probe charges use only completed
 	// seconds to keep the current second from moving page boundaries.
 	until := end.Unix()
-	if probeBatch && until > 0 {
+	if (probeBatch || evidence.batch && end.Nanosecond() == 0) && until > 0 {
 		until--
 	}
 	params.Set("end_timestamp", strconv.FormatInt(until, 10))
 	total, rows := 0, 0
+	unidentified := false
 	// A supplier may renumber an overlapping page even if the count has not
 	// changed yet. Request IDs, when present, let us reject these snapshots.
 	type requestKey struct {
@@ -435,8 +469,14 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		// partial snapshot as evidence of a billing discrepancy.
 		if response.Total == nil || *response.Total < 0 || page > 1 && *response.Total != total {
 			complete = false
+			if !probeBatch {
+				evidence.unstable = true
+			}
 		}
 		if response.Total != nil {
+			if !probeBatch && *response.Total == 0 && len(items) > 0 {
+				evidence.unstable = true
+			}
 			if probeBatch && total > 0 && *response.Total != total {
 				return 0, fmt.Errorf("newapi margin logs: total changed from %d to %d", total, *response.Total)
 			}
@@ -468,12 +508,16 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			if !probeBatch {
 				requestID = strings.TrimSpace(requestID)
 				complete = complete && requestID != ""
+				unidentified = unidentified || requestID == "" || item.TokenID <= 0 || item.CreatedAt <= 0
 			}
 			if requestID != "" {
 				key := requestKey{item.TokenID, sha256.Sum256([]byte(requestID))}
 				if prior := requestPages[key]; prior != 0 {
 					if probeBatch && prior != page {
 						return 0, fmt.Errorf("newapi margin logs: overlapping pages %d and %d", prior, page)
+					}
+					if !probeBatch {
+						evidence.unstable = true
 					}
 					complete = false
 				}
@@ -492,6 +536,10 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 				if item.CreatedAt != 0 && (at.Before(start) || !end.IsZero() && !at.Before(end)) {
 					continue
 				}
+				if evidence.batch {
+					result.UnstableRecords = true
+					continue
+				}
 				return 0, errors.New("newapi margin logs missing quota")
 			}
 			var other struct {
@@ -506,6 +554,13 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 		}
 		// 上游可能限制每页条数。total 包含所有 Key，必须按过滤前的实际行数累计。
 		rows += len(items)
+		if !probeBatch && page > 1 && unidentified {
+			evidence.unstable = true
+		}
+		if !probeBatch && evidence.batch && evidence.unstable {
+			// No later page repairs an already invalid account snapshot.
+			break
+		}
 		if total > 0 {
 			if probeBatch && rows > total {
 				return 0, fmt.Errorf("newapi margin logs: received %d rows, expected %d", rows, total)
@@ -517,8 +572,9 @@ func (c *Client) readMarginUsage(ctx context.Context, ch *connector.Channel, ses
 			break
 		}
 	}
-	if auditReady != nil {
-		*auditReady = complete && rows == total
+	if evidence != nil {
+		evidence.unstable = evidence.unstable || total > 0 && rows != total
+		evidence.ready = complete && rows == total && !evidence.unstable
 	}
 	return status.QuotaPerUnit, ctx.Err()
 }

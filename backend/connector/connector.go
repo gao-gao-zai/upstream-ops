@@ -176,7 +176,10 @@ type MarginUsageRecord struct {
 type MarginUsageResult struct {
 	// Only explicit units, stable totals and unique row identities qualify
 	// for the independent hourly comparison. This does not attest pricing.
-	AuditReady      bool `json:"-"`
+	AuditReady bool `json:"-"`
+	// Native settlement cannot book a partial or overlapping supplier page.
+	// A legacy site can lack audit metadata even on a clean single page.
+	UnstableRecords bool `json:"-"`
 	Records         []MarginUsageRecord
 	QuotaPerUnit    float64
 	CumulativeUsage *float64
@@ -453,6 +456,12 @@ type ProxySetter interface {
 
 type MarginUsageProvider interface {
 	GetMarginUsage(ctx context.Context, channel *Channel, session *AuthSession, query MarginUsageQuery) (*MarginUsageResult, error)
+}
+
+// MarginUsageBatchProvider reads an account-wide log once, keeping only the
+// selected keys. Probe usage has different evidence and pagination rules.
+type MarginUsageBatchProvider interface {
+	GetMarginUsageByKey(ctx context.Context, channel *Channel, session *AuthSession, start, end time.Time, ids []int64) (map[int64]*MarginUsageResult, error)
 }
 
 const (

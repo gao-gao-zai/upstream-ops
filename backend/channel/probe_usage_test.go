@@ -53,6 +53,8 @@ func TestProbeUsageBatchGuardsAccountBeforeAndAfterAuth(t *testing.T) {
 	query := connector.ProbeUsageQuery{Start: time.Unix(1, 0), End: time.Unix(100, 0), KeyIDs: []int64{8, 9}, AccountVersion: "stale"}
 	_, err = svc.GetProbeUsageByKey(ctx, account.ID, query)
 	require.ErrorIs(t, err, errProbeAccountChanged)
+	_, err = svc.GetMarginUsageByKey(ctx, account.ID, query.AccountVersion, query.Start, query.End, query.KeyIDs)
+	require.ErrorIs(t, err, errProbeAccountChanged)
 	_, err = svc.GetProbeUsageForKey(ctx, account.ID, query.AccountVersion, connector.MarginUsageQuery{Start: query.Start, End: query.End, KeyID: 9})
 	require.ErrorIs(t, err, errProbeAccountChanged)
 	require.Zero(t, auth.Load())
