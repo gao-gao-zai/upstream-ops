@@ -173,6 +173,9 @@ func (s *Service) nativeExecutionProposal(ctx context.Context, control nativeStr
 	if state.Hash != expected {
 		return nil, nil, nil, command, "", errors.New("下游配置已变化，请重新生成建议")
 	}
+	if err := s.recheckV2(plan, selection.actions, state, mode.Automatic); err != nil {
+		return nil, nil, nil, command, "", err
+	}
 	controls, err := control.ReadNativeChannelControls(ctx)
 	if err != nil {
 		return nil, nil, nil, command, "", err

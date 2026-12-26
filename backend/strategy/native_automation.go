@@ -239,7 +239,7 @@ func (s *Service) validateNativeAutomaticPolicy(plan *storage.RecommendationPlan
 	for _, action := range actions {
 		hasRouting = hasRouting || action.ActionType != "set_group_ratio"
 	}
-	if !hasRouting {
+	if !hasRouting || hasV2Groups(*policy) {
 		return nil
 	} // pure prices retain their original per-direction cooldowns
 	// A DB outage must not turn a cooldown check into permission to write.
@@ -371,6 +371,13 @@ func (s *Service) nativeAutomaticPricingActions(ctx context.Context, actions []s
 			}
 			if action.BlockedReason != "" || (action.ActionType != "set_group_ratio" && action.ActionType != "set_priority" && action.ActionType != "set_weight" && action.ActionType != "set_group_routing") {
 				supported = false
+			}
+		}
+		if !allowRouting {
+			for _, a := range bundle {
+				if a.ActionType != "set_group_ratio" && decodeMap(a.ImpactJSON)["decision_v2"] == true {
+					supported = false
+				}
 			}
 		}
 		if supported && (price || allowRouting) {

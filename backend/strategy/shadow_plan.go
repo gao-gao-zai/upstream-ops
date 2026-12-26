@@ -89,8 +89,8 @@ func (g *shadowGroup) finalize(eligible []candidateInfo) {
 	g.QuoteRevision = digest(prices)
 }
 
-// Preview v2 only on the comparable contract routes. Status and action
-// generation remain exclusively under the legacy planner's control.
+// Preview only comparable contract routes. Diagnostic output cannot change
+// action eligibility or authorize a write in either planner.
 func (g *shadowGroup) price(input shadowPriceInput, selected []candidateInfo, routes []simulator.Route, byModel map[string][]simulator.Route, cap float64, contract, healthy bool) {
 	ids := make(map[int64]bool, len(selected))
 	for _, c := range selected {

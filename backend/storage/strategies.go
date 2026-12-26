@@ -672,6 +672,15 @@ func (r *Strategies) MarkPlanExecuted(id uint, status string, at time.Time) erro
 		Updates(map[string]any{"status": status, "executed_at": at, "updated_at": at}).Error
 }
 
+// RecentRoutingChanges includes applied actions in partially applied plans.
+func (r *Strategies) RecentRoutingChanges(since time.Time) ([]RecommendationAction, error) {
+	var rows []RecommendationAction
+	err := r.db.Select("action_type", "scope_type", "scope_id", "reason_code", "impact_json", "after_json", "executed_at").
+		Where("status = ? AND executed_at >= ? AND action_type IN ?", "applied", since, []string{"set_group_routing", "set_weight", "set_priority"}).
+		Find(&rows).Error
+	return rows, err
+}
+
 func (r *Strategies) LastSuccessfulExecution() (*StrategyExecutionRun, error) {
 	var run StrategyExecutionRun
 	err := r.db.Where("status = ?", "applied").Order("finished_at DESC, id DESC").First(&run).Error

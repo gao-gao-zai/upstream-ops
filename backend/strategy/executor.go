@@ -167,6 +167,9 @@ func (s *Service) execute(ctx context.Context, planID, actionID uint, actor stri
 		_ = s.repo.UpdatePlanStatus(planID, "conflicted", "下游配置已变化")
 		return nil, errors.New("下游配置已变化，请重新生成建议")
 	}
+	if err := s.recheckV2(plan, executable, state, automatic); err != nil {
+		return nil, err
+	}
 	for _, confirmationAction := range selection.confirmations {
 		confirmedAt := time.Now()
 		if err := s.repo.ConfirmAction(confirmationAction.ID, actor, confirmationReason, confirmedAt); err != nil {

@@ -99,8 +99,8 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	}
 	// Configured groups must be priced even before their first request.
 	for _, channel := range state.Channels {
-		if channel.Status == 1 {
-			for _, group := range channel.Groups {
+		for _, group := range channel.Groups {
+			if channel.Status == 1 || policy.GroupPriceControls[group].DecisionV2 {
 				if _, exists := groups24[group]; !exists {
 					groups24[group] = nil
 				}
@@ -122,6 +122,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	scenarioRows := []storage.StrategyScenarioResult{}
 	groupSummaries := []map[string]any{}
 	shadowGroups := map[string]*shadowGroup{}
+	decisions := map[string]*liveDecision{}
 	channelModels := channelModelPolicy{ignoreAll: policy.IgnoreChannelModels, exclusions: strategyModelExclusionSets(policy.ModelExclusions)}
 	weightedMargin, weightedRevenue := 0.0, 0.0
 	totalRevenue, modeledRevenue := 0.0, 0.0
@@ -134,6 +135,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		_, controlLow, controlHigh := storage.StrategyPriceControlBandForGroup(policy, group)
 		priceControl := storage.EffectiveStrategyPriceControlForGroup(policy, group)
 		rows24 := groups24[group]
+		v2 := policy.GroupPriceControls[group].DecisionV2
 		nonRatioBilling := false
 		for _, row := range rows24 {
 			if row.CalculationVersion == storage.NativeNonRatioCalculation {
@@ -194,12 +196,22 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			if configured && currentRatio == 0 {
 				summary["current_ratio"], summary["proposed_ratio"] = 0.0, 0.0
 			}
+			if v2 {
+				summary["decision_v2"], summary["decision_kind"] = true, "blocked"
+			}
 			groupSummaries = append(groupSummaries, summary)
 			shadowGroups[group] = skippedShadow(group, reason, state.Channels, healthSignals)
 			continue
 		}
 		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, state.Channels, rows24, now)
 		contractPricing := contractMargin != nil
+		if v2 && !contractPricing {
+			notice, view := blockedV2(group, currentRatio, "no_primary_contract", "当前主路未绑定或合同价缺失")
+			notices, groupSummaries = append(notices, notice), append(groupSummaries, view)
+			shadowGroups[group] = skippedShadow(group, notice.reason, state.Channels, healthSignals)
+			scenarioCoverageComplete = false
+			continue
+		}
 		if contractPricing {
 			currentMargin = contractMargin
 		} else if aggregate24.Revenue <= 0 {
@@ -261,6 +273,11 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if contractPricing {
 			raiseEvidence = *currentMargin < controlLow
 			lowerEvidence = *currentMargin > controlHigh
+			if v2 {
+				// Keep equality inside the band even after weighted sums.
+				raiseEvidence = *currentMargin < controlLow-1e-12
+				lowerEvidence = *currentMargin > controlHigh+1e-12
+			}
 		}
 		pricingRows := rows24
 		if !contractPricing && raiseEvidence && len(raiseRows) > 0 {
@@ -274,6 +291,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if len(candidates) == 0 {
 			candidateResult.shadow.Preview.Reason = "no_candidate"
 			reason, blocked := candidateBlockedReason(candidateResult)
+			if v2 {
+				notice, view := blockedV2(group, currentRatio, reason, blocked)
+				notices, groupSummaries = append(notices, notice), append(groupSummaries, view)
+				scenarioCoverageComplete = false
+				continue
+			}
 			impact := map[string]any{
 				"current_margin":            *currentMargin,
 				"required_models":           sortedModelKeys(requiredModels),
@@ -324,6 +347,27 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			}
 		}
 		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount, policy.EnforceModelCoverage)
+		var decision *liveDecision
+		if v2 {
+			scope := routeComparison{
+				audits: audits, now: now, group: group, channels: state.Channels, candidates: candidates,
+				selected: selectedCandidates, models: requiredModels, facts: rows24, signals: healthSignals,
+				policy: policy, groupBillingUnknown: groupBillingUnknown,
+			}
+			var code, why string
+			decision, code, why = scope.decide(shadowPriceInput{
+				Current: currentRatio, Target: targetMargin, Tolerance: priceControl.TargetDeadband, Floor: policy.HardFloor,
+				MaxRaise: policy.MaxRaisePct, MaxLower: policy.MaxLowerPct, Precision: optimizer.NormalizeRatioPrecision(policy.RatioPrecision),
+			})
+			if decision == nil {
+				notice, view := blockedV2(group, currentRatio, code, why)
+				notices, groupSummaries = append(notices, notice), append(groupSummaries, view)
+				candidateResult.shadow.Preview.Reason = code
+				scenarioCoverageComplete = false
+				continue
+			}
+			selectedCandidates = decision.selected
+		}
 		selectedRaw := make([]optimizer.Candidate, 0, len(selectedCandidates))
 		candidateByID := map[int64]candidateInfo{}
 		for _, candidate := range candidates {
@@ -333,6 +377,12 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			selectedRaw = append(selectedRaw, optimizer.Candidate{ID: candidate.channel.ID, CostRate: candidate.costRate, CurrentPrimary: candidate.currentPrimary, HealthRank: candidate.healthRank, ScoreWeight: candidate.healthWeight, MaxShare: candidate.healthMaxShare})
 		}
 		allocation := optimizer.Allocate(selectedRaw, policy.MaxPrimaryShare)
+		if decision != nil {
+			allocation = decision.allocation
+			for _, candidate := range selectedCandidates {
+				candidateByID[candidate.channel.ID] = candidate
+			}
+		}
 		routes, modelRoutes, routesByModel := modelAwareRoutes(selectedCandidates, allocation.Weights, rows24, requiredModels)
 		weightedCostBase := routeWeightedCost(routes)
 		selectedIDs := map[int64]struct{}{}
@@ -406,6 +456,10 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		emergencyRaise := priceControl.EmergencyRaiseEnabled && raiseMargin != nil && *raiseMargin <= priceControl.EmergencyMargin &&
 			currentRouteMargin != nil && *currentRouteMargin < controlLow
 		maxRaisePct := raiseLimit(policy, priceControl, emergencyRaise)
+		if decision != nil {
+			// A V2 plan never borrows the emergency bypass of daily limits.
+			emergencyRaise, maxRaisePct = false, policy.MaxRaisePct
+		}
 		gain := policy.PriceGain
 		if emergencyRaise {
 			gain = 1
@@ -452,6 +506,21 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			// 必要涨价、把渠道切换锁死的原因）。
 			proposedRatio, results = costFloorRaise(routes, routesByModel, costFloorGrid, ratioPrecision, policy.HardFloor, policy.MaxPrimaryShare)
 		}
+		if decision != nil {
+			quote := decision.price(shadowInput, routes, routesByModel, policy.MaxPrimaryShare,
+				raiseEvidence && currentRouteMargin != nil && *currentRouteMargin < controlLow, lowerProposalAllowed)
+			if quote.Ratio <= 0 {
+				notice, view := blockedV2(group, currentRatio, quote.Reason, "重新核算后没有通过全部压力检查的价格档位")
+				notices, groupSummaries = append(notices, notice), append(groupSummaries, view)
+				scenarioCoverageComplete = false
+				modeledRevenue -= aggregate24.Revenue
+				continue
+			}
+			costFloorGrid = quote.Minimum
+			costFloorBreach = currentRatio < costFloorGrid && !matchesFloorRatio(currentRatio, costFloorGrid)
+			proposedRatio, rawProposedRatio = quote.Ratio, quote.Ratio
+			results = simulator.Evaluate(routes, proposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
+		}
 		ratioMovePct := 0.0
 		if currentRatio > 0 {
 			ratioMovePct = math.Abs(proposedRatio-currentRatio) / currentRatio
@@ -467,6 +536,13 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			ratioMovePct = 0
 		}
 		ratioChanged := proposedRatio != currentRatio
+		if decision != nil {
+			if ratioChanged && decision.kind == "hold" {
+				decision.kind = "price"
+			}
+			decisions[group] = decision
+			results = append(results, decision.scenario(proposedRatio, policy.HardFloor))
+		}
 		quantizationBlocked := !ratioChanged && math.Abs(rawProposedRatio-currentRatio) > 1e-9
 		rawResults := simulator.Evaluate(routes, rawProposedRatio, policy.HardFloor, policy.MaxPrimaryShare)
 		rawProposedMargin := rawResults[0].Margin
@@ -546,6 +622,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"cost_floor_ratio":   costFloorGrid,
 			"cost_floor_breach":  costFloorBreach,
 			"weighted_cost_base": weightedCostBase,
+		}
+		if decision != nil {
+			decision.annotate(impact)
 		}
 		impact["pricing_evidence_source"] = "usage"
 		if contractBasis {
@@ -724,6 +803,9 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			"ratio_quantization_blocked": quantizationBlocked,
 			"passed":                     passed, "health_auto_eligible": healthAutoEligible, "channels": channelViews,
 		}
+		if decision != nil {
+			decision.annotate(groupSummary)
+		}
 		if !ratioChanged && !modelsPassed && scenarioResultsPassed(results) {
 			// A passing aggregate is not authority to raise the price for a
 			// single model. Keep the actual model failure visible even when
@@ -736,11 +818,40 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 	}
 
 	routingActions := s.routingActions(policy, channelsByID, priorityProposals, weightProposals, healthSignals, routingGroups)
+	for i := range routingActions {
+		action := &routingActions[i]
+		if len(action.affectedGroups) == 1 {
+			if d := decisions[action.affectedGroups[0]]; d != nil {
+				d.annotate(action.impact)
+				if !action.autoEligible && action.blockedReason == "" {
+					action.impact["automation_block_reasons"] = []string{"当前路由动作未获得策略自动授权"}
+				}
+				if s.control != nil && !s.NativeRoutingReady() && len(action.affectedChannels) > 1 {
+					action.autoEligible, action.manualOverrideAllowed = false, false
+					action.blockedReason = "当前网关无法原子提交多渠道切换，逐条写入可能短暂越过占比或冗余限制"
+				}
+			}
+		}
+		// Global fields on a shared standby can also be changed by a
+		// legacy group's proposal. Block the entire connected bundle.
+		for _, id := range action.affectedChannels {
+			ch := channelsByID[id]
+			for _, group := range ch.Groups {
+				if len(ch.Groups) > 1 && policy.GroupPriceControls[group].DecisionV2 {
+					action.autoEligible, action.manualOverrideAllowed = false, false
+					action.blockedReason = "共享渠道变更影响 V2 分组，需联合核对全部关联组"
+					action.reason = "shared_channel"
+					action.affectedGroups = uniqueSortedStrings(append(action.affectedGroups, ch.Groups...))
+				}
+			}
+		}
+	}
 	pending := append([]pendingAction{}, ratioRaises...)
 	pending = append(pending, routingActions...)
 	pending = append(pending, ratioLowers...)
 	pending = append(pending, notices...)
 	pending = assignPendingExecutionGroups(pending)
+	s.applyV2Cooldowns(policy, pending, now)
 	actions := make([]storage.RecommendationAction, 0, len(pending))
 	executable, blocked := 0, 0
 	for index, action := range pending {
@@ -805,7 +916,18 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		"health_signals_used":        health.used,
 		"health_summary":             map[string]any{"configured": health.configured, "healthy": health.healthy, "degraded": health.degraded, "half_open": health.halfOpen, "open": health.open, "unknown": health.unknown, "manual_off": health.manualOff},
 	}
-	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": plannerVersion, "facts24": facts24, "facts1": facts1, "health": healthSignals})
+	version := plannerVersion
+	if hasV2Groups(policy) {
+		version = plannerV2Version
+		summary["decision_v2"] = true
+		summary["downstream_id"] = health.downstreamID
+	}
+	inputDigest := digest(map[string]any{"state": state.Hash, "policy_version": policy.Version, "planner_version": version, "facts24": facts24, "facts1": facts1, "health": healthSignals})
+	if version == plannerV2Version {
+		// The health map uses private fields. Bind the V2 result explicitly
+		// so no-action plans cannot hide a later hold or blocked reason.
+		inputDigest = digest([]any{inputDigest, health.downstreamID, groupSummaries})
+	}
 	planDigest := digest(map[string]any{"input": inputDigest, "actions": actions, "scenarios": scenarioRows})
 	blockedReason := ""
 	if blocked > 0 {
@@ -816,7 +938,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		return nil, nil, nil, marshalErr
 	}
 	summaryJSON = appendShadow(summaryJSON, summary, shadowGroups, routingActions, s.repo.PlanDiagnosticBudget(len(summaryJSON)), audits)
-	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: plannerVersion, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: summaryJSON, BlockedReason: blockedReason}
+	plan := &storage.RecommendationPlan{PolicyID: policy.ID, Status: status, Trigger: trigger, PlannerVersion: version, ObservationAt: now, ValidUntil: now.Add(30 * time.Minute), BaseStateHash: state.Hash, InputDigest: inputDigest, PlanDigest: planDigest, ExpectedMargin: expectedMargin, WorstMargin: worstMargin, Confidence: planConfidence, SummaryJSON: summaryJSON, BlockedReason: blockedReason}
 	return plan, actions, scenarioRows, nil
 }
 
