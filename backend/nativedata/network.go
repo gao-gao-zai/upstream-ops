@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -210,6 +211,13 @@ func (n *networkClient) RoundTrip(request *http.Request) (*http.Response, error)
 		if err == nil {
 			if notifying && index+1 < len(origins) {
 				switch response.StatusCode {
+				case http.StatusBadRequest:
+					// V1 gateways reject a V2 envelope before storing receipts.
+					// Keep deterministic V1 rejections on their original gateway.
+					if !groupNotifyBatch(request) {
+						break
+					}
+					fallthrough
 				case http.StatusUnauthorized, http.StatusNotFound, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 					// Disabled or older gateways may reject notifications;
 					// every alternate still authenticates the same request.
@@ -234,6 +242,18 @@ func (n *networkClient) RoundTrip(request *http.Request) (*http.Response, error)
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+func groupNotifyBatch(request *http.Request) bool {
+	body, err := request.GetBody()
+	if err != nil {
+		return false
+	}
+	defer body.Close()
+	var envelope struct {
+		Version int `json:"version"`
+	}
+	return json.NewDecoder(io.LimitReader(body, MaxNotifyBody)).Decode(&envelope) == nil && envelope.Version == 2
 }
 
 // The caller may still read the body after RoundTrip returns; keep the

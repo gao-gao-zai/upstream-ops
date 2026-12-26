@@ -130,6 +130,7 @@ func TestNetworkNotifyFailsOverWithUnchangedBatch(t *testing.T) {
 		status     int
 		nextStatus int
 		retry      bool
+		group      bool
 	}{
 		{name: "network error", retry: true},
 		{name: "response lost", status: -1, retry: true},
@@ -138,6 +139,7 @@ func TestNetworkNotifyFailsOverWithUnchangedBatch(t *testing.T) {
 		{name: "lease unavailable", status: 503, retry: true},
 		{name: "gateway timeout", status: 504, retry: true},
 		{name: "bad request", status: 400},
+		{name: "old gateway rejects group envelope", status: 400, retry: true, group: true},
 		{name: "unauthorized", status: 401, retry: true},
 		{name: "forbidden", status: 403},
 		{name: "not found", status: 404, retry: true},
@@ -155,6 +157,9 @@ func TestNetworkNotifyFailsOverWithUnchangedBatch(t *testing.T) {
 				nextStatus = http.StatusNoContent
 			}
 			body := `{"version":1,"source":"fixture-source","events":[{"id":"same-event-id","sequence":17}]}`
+			if test.group {
+				body = `{"version":2,"source":"fixture-source","events":[{"id":"group-event-id","sequence":1,"type":"downstream.group.fault"}]}`
+			}
 			firstBodies, secondBodies := make(chan string, 2), make(chan string, 2)
 			first := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				data, err := io.ReadAll(r.Body)

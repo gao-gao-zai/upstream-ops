@@ -267,7 +267,9 @@ func runWorker(armDeadline func()) int {
 	// The host issues the notification capability only in native mode
 	// with its bridge switched on; delegated events suppress Ops' own channels
 	// only while this forwarder is active.
+	var groupBridge notify.GroupBridge
 	if nativeDataClient != nil && nativeDataClient.CanNotify() {
+		groupBridge = notify.GroupBridge{DownstreamID: downstreamSvc.NativeDownstreamID(), Client: nativeDataClient}
 		notifyForwarder, err := nativenotify.Start(context.Background(), nativenotify.Options{
 			OnChannelRecoveryRejected: monitorSvc.RearmChannelRecovery,
 			Events:                    events, Offsets: eventRecords, States: storage.NewNativeNotifyStates(db), Channels: channels,
@@ -301,7 +303,7 @@ func runWorker(armDeadline func()) int {
 		return startupFailure("start strategy event trigger consumer failed", "err", err)
 	}
 	defer cleanup(strategyEventTriggers.Close)
-	closeGroupAlerts := notify.StartGroupAlerts(context.Background(), db, dispatcher, log)
+	closeGroupAlerts := notify.StartGroupAlerts(context.Background(), db, dispatcher, groupBridge, log)
 	defer cleanup(closeGroupAlerts)
 
 	// Establish consumer offsets before the first passive snapshot can commit.
