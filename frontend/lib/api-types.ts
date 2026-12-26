@@ -1304,7 +1304,43 @@ export interface NativeAutomation {
   disable_body: string
 }
 
+export interface V2GroupAdvice {
+  group: string
+  live_v2?: boolean
+  decision_kind: string
+  reason_code?: string
+  blocked_reason?: string
+  current_ratio?: number
+  current_margin?: number
+  current_primary?: number[]
+  model_check: boolean
+  proposal?: {
+    channels: [number, number]
+    weights: [number, number]
+    first_share_range: [number, number]
+    ratio: number
+    minimum_ratio: number
+    proposed_margin: number
+    worst_margin: number
+    pairs_checked: number
+    search_complete: boolean
+  }
+}
+
+export interface V2Advice {
+  status: "ready" | "computing" | "changed" | "expired" | "busy" | "capacity_limit" | "unavailable"
+  observed_at: string
+  valid_until: string
+  policy_version: number
+  plan_id: number
+  downstream_id: number
+  execution_since_observation?: boolean
+  omitted_groups?: number
+  groups?: V2GroupAdvice[]
+}
+
 export interface StrategyOverview {
+  v2_advice?: V2Advice
   policy: StrategyPolicy
   latest_plan?: StrategyPlan
   pending_approvals: number

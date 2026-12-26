@@ -17,10 +17,16 @@ func (s *Service) v2EvidenceChannels(policy storage.StrategyPolicy, channels []d
 	}
 	control, ok := s.control.(interface{ NativeDataEnabled() bool })
 	native := ok && control.NativeDataEnabled()
+	return evidenceChannelsFor(channels, downstreamID, native, func(group string) bool {
+		return policy.GroupPriceControls[group].DecisionV2
+	})
+}
+
+func evidenceChannelsFor(channels []downstream.RemoteChannel, downstreamID uint, native bool, include func(string) bool) []downstream.RemoteChannel {
 	out := slices.Clone(channels)
 	for i := range out {
 		ch := &out[i]
-		if len(ch.Groups) != 1 || !policy.GroupPriceControls[ch.Groups[0]].DecisionV2 || ch.Binding == nil {
+		if len(ch.Groups) != 1 || !include(ch.Groups[0]) || ch.Binding == nil {
 			continue
 		}
 		if !native && !ch.NativeBinding && ch.NativeConfigurationVersion == "" && ch.NativeAssociationStatus == "" && len(ch.NativeCostAssociations) == 0 {

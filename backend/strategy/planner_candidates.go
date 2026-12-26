@@ -14,6 +14,10 @@ func (s *Service) candidatesForGroup(group string, currentRatio float64, maxPrio
 }
 
 func (s *Service) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy, now time.Time) groupCandidateResult {
+	return contractLookup(s.currentChannelCostBase).candidateResultForGroup(group, currentRatio, maxPriority, requiredModels, channels, facts, healthSignals, models, now)
+}
+
+func (s contractLookup) candidateResultForGroup(group string, currentRatio float64, maxPriority int, requiredModels map[string]struct{}, channels []downstream.RemoteChannel, facts []storage.MarginFact, healthSignals map[int64]channelHealth, models channelModelPolicy, now time.Time) groupCandidateResult {
 	indexed := indexCandidateFacts(facts)
 	result := groupCandidateResult{}
 	// 分别在绑定、成本和健康筛选后记录缺口，以便区分模型未声明和渠道不可用。
@@ -90,7 +94,7 @@ func indexCandidateFacts(facts []storage.MarginFact) candidateFacts {
 	return indexed
 }
 
-func (s *Service) costedCandidate(channel downstream.RemoteChannel, currentRatio float64, maxPriority int, supported map[string]struct{}, facts candidateFacts, now time.Time) (candidateInfo, bool) {
+func (s contractLookup) costedCandidate(channel downstream.RemoteChannel, currentRatio float64, maxPriority int, supported map[string]struct{}, facts candidateFacts, now time.Time) (candidateInfo, bool) {
 	basis, ok := s.channelCostBasisAt(channel, currentRatio, facts.byChannel[channel.ID], now)
 	if !ok || basis.Value <= 0 {
 		return candidateInfo{}, false

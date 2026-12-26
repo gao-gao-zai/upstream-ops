@@ -39,6 +39,7 @@ type Service struct {
 	control     controlClient
 	log         *slog.Logger
 	events      eventbus.Publisher
+	advice      adviceCache
 	evaluateMu  sync.Mutex
 	executeMu   sync.Mutex
 }
@@ -387,6 +388,7 @@ type PlanDetail struct {
 }
 
 type Overview struct {
+	V2Advice                *V2Advice                     `json:"v2_advice,omitempty"`
 	Policy                  *storage.StrategyPolicy       `json:"policy"`
 	LatestPlan              *PlanDetail                   `json:"latest_plan,omitempty"`
 	PendingApprovals        int                           `json:"pending_approvals"`
@@ -438,6 +440,7 @@ func (s *Service) Overview() (*Overview, error) {
 	if run, runErr := s.repo.LastSuccessfulExecution(); runErr == nil {
 		overview.LastExecution = run
 	}
+	overview.V2Advice = s.adviceForOverview(overview, time.Now())
 	return overview, nil
 }
 
@@ -509,6 +512,7 @@ func (s *Service) Plan(id uint) (*PlanDetail, error) {
 func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, error) {
 	s.evaluateMu.Lock()
 	defer s.evaluateMu.Unlock()
+	s.advice.latest.Store(nil)
 
 	policy, err := s.repo.Policy()
 	if err != nil {
@@ -545,14 +549,29 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 		return nil, err
 	}
 	healthSummary = summarizeChannelHealth(state.Channels, healthSignals, healthSummary)
-	plan, actions, scenarios, err := s.buildPlan(*policy, state, facts24, facts1, healthSignals, healthSummary, trigger, now)
+	input := adviceInputs{policy: *policy, facts: facts24, signals: healthSignals}
+	if len(state.Channels) <= 4096 && len(state.GroupRatios) <= 16384 && len(facts24) <= 100000 {
+		input.contracts = make(observedContracts)
+	}
+	plan, actions, scenarios, err := s.buildPlanWithCosts(input.contracts.record(s.currentChannelCostBase), *policy, state, facts24, facts1, healthSignals, healthSummary, trigger, now)
 	if err != nil {
 		return nil, err
+	}
+	finish := func(detail *PlanDetail) *PlanDetail {
+		input.capture(state, s.control)
+		detail = s.maybeExecuteAutomatically(ctx, *policy, detail, now)
+		if detail != nil {
+			s.advice.submit(input, adviceSnapshot{
+				view:              V2Advice{ObservedAt: now, ValidUntil: detail.ValidUntil, PlanID: detail.ID, PolicyVersion: policy.Version, DownstreamID: downstreamItem.ID},
+				downstreamUpdated: downstreamItem.UpdatedAt, baseHash: plan.BaseStateHash,
+			})
+		}
+		return detail
 	}
 	if existing, existingErr := s.preparePlanDigest(plan, now); existingErr != nil {
 		return nil, existingErr
 	} else if existing != nil {
-		return s.maybeExecuteAutomatically(ctx, *policy, existing, now), nil
+		return finish(existing), nil
 	}
 	if err := s.repo.CreatePlan(plan, actions, scenarios); err != nil {
 		return nil, err
@@ -575,7 +594,7 @@ func (s *Service) Evaluate(ctx context.Context, trigger string) (*PlanDetail, er
 	if err != nil {
 		return nil, err
 	}
-	return s.maybeExecuteAutomatically(ctx, *policy, detail, now), nil
+	return finish(detail), nil
 }
 
 func (s *Service) maybeExecuteAutomatically(ctx context.Context, policy storage.StrategyPolicy, detail *PlanDetail, now time.Time) *PlanDetail {

@@ -82,21 +82,13 @@ type pendingAction struct {
 }
 
 func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, healthSignals map[int64]channelHealth, health healthSummary, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
+	return s.buildPlanWithCosts(s.currentChannelCostBase, policy, state, facts24, facts1, healthSignals, health, trigger, now)
+}
+
+func (s *Service) buildPlanWithCosts(costs contractLookup, policy storage.StrategyPolicy, state *downstream.ControlState, facts24, facts1 []storage.MarginFact, healthSignals map[int64]channelHealth, health healthSummary, trigger string, now time.Time) (*storage.RecommendationPlan, []storage.RecommendationAction, []storage.StrategyScenarioResult, error) {
 	groups24 := groupFacts(facts24)
 	groups1 := groupFacts(facts1)
-	// A standby may have served the same model only in a different group.
-	// No prior traffic is required for a contract quote, but do not ignore
-	// an observed unit mismatch on that same channel and model.
-	nonRatioModels := map[int64]map[string]bool{}
-	for _, row := range facts24 {
-		if row.CalculationVersion == storage.NativeNonRatioCalculation {
-			id := row.DownstreamChannelID
-			if nonRatioModels[id] == nil {
-				nonRatioModels[id] = map[string]bool{}
-			}
-			nonRatioModels[id][strings.TrimSpace(row.ModelName)] = true
-		}
-	}
+	nonRatioModels := nonRatioBillingModels(facts24)
 	// Configured groups must be priced even before their first request.
 	for _, channel := range state.Channels {
 		for _, group := range channel.Groups {
@@ -208,7 +200,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		if v2 {
 			costRows = v2CostFacts(rows24, channelsByID, now)
 		}
-		contractMargin, contractConfidence := s.contractGroupMargin(group, currentRatio, evidenceChannels, costRows, now)
+		contractMargin, contractConfidence := costs.contractGroupMargin(group, currentRatio, evidenceChannels, costRows, now)
 		contractPricing := contractMargin != nil
 		if v2 && !contractPricing {
 			notice, view := blockedV2(group, currentRatio, "no_primary_contract", "当前主路未绑定或合同价缺失")
@@ -256,19 +248,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		// 一个自评 confidence=low 的计划照样执行了 35% 的自动降价。
 		// 这里按分组粒度阻断价格类动作的自动执行（人工仍可确认）。
 		confidenceBlocksAuto := confidence == "low"
-		requiredModels := modelsFromFacts(rows24)
-		if contractPricing && len(requiredModels) == 0 && !channelModels.ignoreAll {
-			for _, channel := range state.Channels {
-				if channel.Status != 1 || !contains(channel.Groups, group) {
-					continue
-				}
-				for _, model := range strings.Split(channel.Models, ",") {
-					if model = strings.TrimSpace(model); model != "" {
-						requiredModels[model] = struct{}{}
-					}
-				}
-			}
-		}
+		requiredModels := groupDemandModels(group, rows24, state.Channels, contractPricing, channelModels.ignoreAll)
 		currentMaxPriority := maxPriorityForGroup(state.Channels, group)
 		raiseMargin := preferredAggregateMargin(raiseAggregate)
 		lowerWindowMargin := lowerAggregate.GrossMarginRate
@@ -290,7 +270,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 		} else if !contractPricing && lowerEvidence && len(lowerRows) > 0 {
 			pricingRows = lowerRows
 		}
-		candidateResult := s.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, evidenceChannels, pricingRows, healthSignals, channelModels, now)
+		candidateResult := costs.candidateResultForGroup(group, currentRatio, currentMaxPriority, requiredModels, evidenceChannels, pricingRows, healthSignals, channelModels, now)
 		shadowGroups[group] = &candidateResult.shadow
 		candidates := candidateResult.candidates
 		if len(candidates) == 0 {
@@ -342,15 +322,7 @@ func (s *Service) buildPlan(policy storage.StrategyPolicy, state *downstream.Con
 			minimumCount = 1
 		}
 		groupBillingUnknown := nonRatioBilling
-		for i := range candidates {
-			c := &candidates[i]
-			for model := range nonRatioModels[c.channel.ID] {
-				if _, required := requiredModels[model]; required || model == "" || len(requiredModels) == 0 {
-					c.nonRatioBilling = true
-					break
-				}
-			}
-		}
+		markNonRatioCandidates(candidates, nonRatioModels, requiredModels)
 		selectedCandidates := selectCoveringCandidates(candidates, requiredModels, minimumCount, policy.EnforceModelCoverage)
 		var decision *liveDecision
 		if v2 {
@@ -1118,7 +1090,11 @@ func (s *Service) channelCostRateAt(channel downstream.RemoteChannel, currentRat
 // channelCostBasisAt 计算渠道的定价成本基准。这是定价链路的唯一入口，
 // 取代了过去 `currentCostBase * variance` 的裸乘法。
 func (s *Service) channelCostBasisAt(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact, now time.Time) (CostBasis, bool) {
-	contract, hasContract := s.currentChannelCostBase(channel)
+	return contractLookup(s.currentChannelCostBase).channelCostBasisAt(channel, currentRatio, facts, now)
+}
+
+func (lookup contractLookup) channelCostBasisAt(channel downstream.RemoteChannel, currentRatio float64, facts []storage.MarginFact, now time.Time) (CostBasis, bool) {
+	contract, hasContract := lookup(channel)
 	if hasContract && contract > 0 {
 		// 有合同成本时，观测只能申请一次受门禁约束的修正。
 		//
@@ -1372,4 +1348,54 @@ func (s *Service) routingActions(policy storage.StrategyPolicy, channels map[int
 		})
 	}
 	return out
+}
+
+// Record the contracts read by the deployed planner. Advice can then
+// regrade independently filtered facts without accessing the database.
+type contractLookup func(downstream.RemoteChannel) (float64, bool)
+
+func nonRatioBillingModels(facts24 []storage.MarginFact) map[int64]map[string]bool {
+	// A standby may have served the same model only in a different group.
+	// No prior traffic is required for a contract quote, but do not ignore
+	// an observed unit mismatch on that same channel and model.
+	nonRatioModels := map[int64]map[string]bool{}
+	for _, row := range facts24 {
+		if row.CalculationVersion == storage.NativeNonRatioCalculation {
+			id := row.DownstreamChannelID
+			if nonRatioModels[id] == nil {
+				nonRatioModels[id] = map[string]bool{}
+			}
+			nonRatioModels[id][strings.TrimSpace(row.ModelName)] = true
+		}
+	}
+	return nonRatioModels
+}
+
+func groupDemandModels(group string, rows24 []storage.MarginFact, channels []downstream.RemoteChannel, contractPricing, ignoreAll bool) map[string]struct{} {
+	requiredModels := modelsFromFacts(rows24)
+	if contractPricing && len(requiredModels) == 0 && !ignoreAll {
+		for _, channel := range channels {
+			if channel.Status != 1 || !contains(channel.Groups, group) {
+				continue
+			}
+			for _, model := range strings.Split(channel.Models, ",") {
+				if model = strings.TrimSpace(model); model != "" {
+					requiredModels[model] = struct{}{}
+				}
+			}
+		}
+	}
+	return requiredModels
+}
+
+func markNonRatioCandidates(candidates []candidateInfo, nonRatioModels map[int64]map[string]bool, requiredModels map[string]struct{}) {
+	for i := range candidates {
+		c := &candidates[i]
+		for model := range nonRatioModels[c.channel.ID] {
+			if _, required := requiredModels[model]; required || model == "" || len(requiredModels) == 0 {
+				c.nonRatioBilling = true
+				break
+			}
+		}
+	}
 }

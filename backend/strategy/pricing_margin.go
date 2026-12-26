@@ -12,6 +12,10 @@ import (
 // Require a known contract for every current primary, including unbound
 // channels. Omitting an expensive or unknown primary would overstate margin.
 func (s *Service) contractGroupMargin(group string, ratio float64, channels []downstream.RemoteChannel, facts []storage.MarginFact, now time.Time) (*float64, string) {
+	return contractLookup(s.currentChannelCostBase).contractGroupMargin(group, ratio, channels, facts, now)
+}
+
+func (s contractLookup) contractGroupMargin(group string, ratio float64, channels []downstream.RemoteChannel, facts []storage.MarginFact, now time.Time) (*float64, string) {
 	primary, found := 0, false
 	for _, channel := range channels {
 		if channel.Status == 1 && contains(channel.Groups, group) && (!found || channel.Priority > primary) {

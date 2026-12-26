@@ -33,6 +33,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { apiFetch } from "@/lib/api"
 import { isNativeAuth } from "@/lib/native-auth"
+import { StrategyAdvice } from "./strategy-advice"
 import { executeNativeRouting } from "@/lib/native-strategy"
 import type { NativeAutomation, DownstreamRemoteChannel, StrategyAction, StrategyExecution, StrategyPlan, StrategyPlanSummary, StrategyPolicy } from "@/lib/api-types"
 import { useStrategyExecutions, useStrategyOverview, useStrategyPlans } from "@/lib/queries"
@@ -724,6 +725,7 @@ function PolicySheet({ policy, discoveredGroups, open, onOpenChange, onSaved }: 
             </div>
             <div className="mt-3 space-y-3 rounded-md border border-border p-3">
               <p className="text-sm font-medium">{t("V2 dual-route decisions")}</p>
+              <p className="text-xs text-warning">只查看建议请使用「V2 建议」页签。勾选并保存会让 V2 接管对应组的实际决策，策略变更后需重新授权自动执行。</p>
               <p className="text-xs text-muted-foreground">{t("Check routing, capacity and billing compatibility before opting in. Existing permissions still apply. Uncheck to restore the previous planner.")}</p>
               <div className="grid max-h-48 gap-2 overflow-y-auto sm:grid-cols-2">
                 {decisionGroups.length === 0 ? <p className="text-xs text-muted-foreground">{t("No configured groups available")}</p> : decisionGroups.map((group) => (
@@ -1082,7 +1084,7 @@ export default function StrategyPage() {
       </div> : null}
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList><TabsTrigger value="plans">建议队列</TabsTrigger><TabsTrigger value="matrix">路由矩阵</TabsTrigger><TabsTrigger value="executions">执行记录</TabsTrigger></TabsList>
+        <TabsList><TabsTrigger value="plans">建议队列</TabsTrigger><TabsTrigger value="matrix">路由矩阵</TabsTrigger>{!nativePartialScope && <TabsTrigger value="advice">V2 建议</TabsTrigger>}<TabsTrigger value="executions">执行记录</TabsTrigger></TabsList>
         <TabsContent value="plans" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border">
             <Table className="min-w-[850px]"><TableHeader><TableRow><TableHead>计划</TableHead><TableHead>状态</TableHead><TableHead>预期 / 最差毛利</TableHead><TableHead>动作</TableHead><TableHead>可信度</TableHead><TableHead>生成时间</TableHead></TableRow></TableHeader><TableBody>
@@ -1098,6 +1100,11 @@ export default function StrategyPage() {
             {groups.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">生成计划后显示路由矩阵</TableCell></TableRow> : groups.map((group) => { const precision = group.ratio_precision || policy?.ratio_precision || 4; const channels = group.channels ?? []; return <TableRow key={group.group}><TableCell><p className="font-medium">{group.group}</p>{group.decision_v2 ? <Badge variant="outline">V2 · {v2Labels[group.decision_kind ?? ""] ?? group.decision_kind}</Badge> : null}<p className="text-xs text-muted-foreground">目标 {percent(group.target_margin)} · {group.blocked_reason || group.confidence}</p></TableCell><TableCell className="tabular-nums"><span title="过去 24 小时实际毛利">{percent(group.current_margin)}</span>{" -> "}<span title="建议路由保持当前倍率时的毛利">{percent(group.current_route_margin)}</span>{" -> "}<span className="font-semibold" title="应用建议路由和建议倍率后的毛利">{percent(group.proposed_margin)}</span></TableCell><TableCell>{strategyRatio(group.current_ratio, precision)}{" -> "}{strategyRatio(group.proposed_ratio, precision)}</TableCell><TableCell><div className="flex flex-wrap gap-1">{channels.length === 0 ? <span className="text-xs text-danger">{group.blocked_reason || "暂无可用渠道"}</span> : channels.map((channel) => <Badge key={channel.id} variant="outline" className={healthClass(channel.health_state)} title={channel.health_reason}>{channel.name} · {healthText[channel.health_state] || channel.health_state} · {percent(channel.share, 0)} · W{channel.weight}</Badge>)}</div>{group.decision_v2 && group.first_share_range?.length === 2 ? <p className="mt-1 text-xs text-muted-foreground">{t("First route share")} {percent(group.first_share_range[0], 2)} – {percent(group.first_share_range[1], 2)}</p> : null}</TableCell><TableCell className={group.passed ? "text-success" : "text-danger"}>{percent(group.worst_margin)}</TableCell></TableRow> })}
           </TableBody></Table></div>
         </TabsContent>
+        {!nativePartialScope && (
+          <TabsContent value="advice" className="mt-3">
+            <StrategyAdvice advice={overview.data?.v2_advice} policy={policy} labels={v2Labels} error={Boolean(overview.error)} />
+          </TabsContent>
+        )}
         <TabsContent value="executions" className="mt-3">
           <div className="overflow-x-auto rounded-md border border-border"><Table><TableHeader><TableRow><TableHead>执行</TableHead><TableHead>计划</TableHead><TableHead>状态</TableHead><TableHead>补偿</TableHead><TableHead>时间</TableHead></TableRow></TableHeader><TableBody>
             {executionRows.length === 0 ? <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">暂无执行记录</TableCell></TableRow> : executionRows.map((run: StrategyExecution) => <TableRow key={run.id}><TableCell className="font-medium">#{run.id}</TableCell><TableCell>#{run.plan_id}</TableCell><TableCell><StatusBadge status={run.status} /></TableCell><TableCell>{run.compensation_state || "-"}</TableCell><TableCell>{dateTime(run.started_at)}</TableCell></TableRow>)}
